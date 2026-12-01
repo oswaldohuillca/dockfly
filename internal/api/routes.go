@@ -257,6 +257,9 @@ func (s *Server) Handler() http.Handler {
 		})
 	})
 
+	// For AI agents: the same API as tools, with an API token (see mcp.go).
+	r.Mount("/mcp", s.mcpHandler(r))
+
 	r.Handle("/*", spaHandler(s.Frontend))
 	return r
 }

@@ -217,6 +217,21 @@ Binaries for Linux, macOS and Windows are attached to every release; you can als
 
 A token cannot change the password, manage two-step verification or create other tokens.
 
+### AI agents (MCP)
+
+The panel speaks the [Model Context Protocol](https://modelcontextprotocol.io) at `/mcp`. With an
+API token, an agent such as Claude Code or Cursor can create apps, deploy them, roll them back,
+set environment variables and read why a deployment failed:
+
+```sh
+claude mcp add --transport http dockfly https://dockfly.mydomain.com/mcp \
+  --header "Authorization: Bearer dfy_…"
+```
+
+Every tool goes through the same role checks as the API (a *viewer* token only reads). The agent
+never sees the values of environment variables, and it cannot delete apps, run commands in a
+container or touch users, tokens and backups.
+
 ### Docker security
 
 **Compose** apps are deployed with a helper container that carries the Docker CLI. That helper

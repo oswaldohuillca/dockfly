@@ -56,19 +56,19 @@ var (
 )
 
 type appInput struct {
-	Name         string            `json:"name"`
-	Source       string            `json:"source"`
-	Image        string            `json:"image"`
-	ConnectionID int64             `json:"connection_id"`
-	Repo         string            `json:"repo"`
+	Name         string            `json:"name" jsonschema:"lowercase letters, digits and dashes; also its hostname for other apps"`
+	Source       string            `json:"source" jsonschema:"image, git (builds a Dockerfile) or compose"`
+	Image        string            `json:"image" jsonschema:"for source image, e.g. postgres:17"`
+	ConnectionID int64             `json:"connection_id" jsonschema:"Git connection id, for source git or compose"`
+	Repo         string            `json:"repo" jsonschema:"owner/name"`
 	Branch       string            `json:"branch"`
 	RootDir      string            `json:"root_dir"`
 	Dockerfile   string            `json:"dockerfile"`
 	ComposeFile  string            `json:"compose_file"`
 	Service      string            `json:"compose_service"`
-	Port         int               `json:"port"`
-	Domains      []string          `json:"domains"`
-	SSL          bool              `json:"ssl"`
+	Port         int               `json:"port" jsonschema:"port the container listens on; 0 for no web traffic"`
+	Domains      []string          `json:"domains" jsonschema:"public domains routed to port"`
+	SSL          bool              `json:"ssl" jsonschema:"request a Let's Encrypt certificate for the domains"`
 	ForceHTTPS   bool              `json:"force_https"`
 	HSTS         bool              `json:"hsts"`
 	Env          map[string]string `json:"env"` // null = keep the current ones

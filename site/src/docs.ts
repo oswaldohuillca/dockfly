@@ -10,6 +10,7 @@ export const docs = [
   { href: '/docs/servers/', title: 'Multiple servers' },
   { href: '/docs/users-and-security/', title: 'Users, roles and security' },
   { href: '/docs/cli/', title: 'CLI and API tokens' },
+  { href: '/docs/ai-agents/', title: 'AI agents (MCP)' },
   { href: '/docs/notifications/', title: 'Notifications' },
   { href: '/docs/traffic-and-resources/', title: 'Traffic and resources' },
   { href: '/docs/configuration/', title: 'Configuration' },
