@@ -70,7 +70,10 @@ func NewManifest(name, panelURL, hookURL string) Manifest {
 		RedirectURL:   panelURL + "/api/git/github/manifest",
 		SetupURL:      panelURL + "/api/git/github/setup",
 		SetupOnUpdate: true,
-		Public:        false,
+		// Public so it can be installed on any account or organization, not
+		// only the one that created it. Installing it grants nothing to this
+		// panel: the setup callback only accepts installations it started.
+		Public: true,
 		// Read-only on the code: Dockfly never writes to your repos. It only
 		// marks the commits with the result of the build.
 		DefaultPermissions: map[string]string{"contents": "read", "metadata": "read", "statuses": "write"},

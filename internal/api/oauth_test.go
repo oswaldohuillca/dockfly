@@ -41,6 +41,8 @@ func fakeGHE(t *testing.T) *httptest.Server {
 			})
 		case p == "/app/installations/9" && strings.HasPrefix(auth, "Bearer ey"):
 			io.WriteString(w, `{"id":9,"account":{"login":"my-org","type":"Organization"},"html_url":"http://ghe/organizations/my-org/settings/installations/9"}`)
+		case p == "/app/installations/10" && strings.HasPrefix(auth, "Bearer ey"):
+			io.WriteString(w, `{"id":10,"account":{"login":"stranger","type":"User"},"html_url":"http://ghe/settings/installations/10"}`)
 		case p == "/app/installations/9/access_tokens" && strings.HasPrefix(auth, "Bearer ey"):
 			io.WriteString(w, `{"token":"ghs_1","expires_at":"2099-01-01T00:00:00Z"}`)
 		case p == "/app/hook/config" && r.Method == "PATCH":
@@ -139,6 +141,15 @@ func TestGitHubAppFlow(t *testing.T) {
 	if resp, body := browse(t, ts.URL+"/api/git/github/setup?installation_id=12345"); resp.StatusCode != 400 ||
 		!strings.Contains(body, "doesn't belong") {
 		t.Errorf("someone else's installation must be rejected: %d", resp.StatusCode)
+	}
+	// The app is public: a stranger installing it lands here without the
+	// panel's state and must not become a connection.
+	if resp, body := browse(t, ts.URL+"/api/git/github/setup?installation_id=10&setup_action=install"); resp.StatusCode != 400 ||
+		!strings.Contains(body, "from the Dockfly panel") {
+		t.Errorf("an installation not started from the panel must be rejected: %d %s", resp.StatusCode, body)
+	}
+	if _, conns := c.doList("GET", "/api/git/connections"); len(conns) != 1 {
+		t.Errorf("the stranger's installation must not be saved: %d connections", len(conns))
 	}
 
 	// 4. The repos are the installation's and the site uses the app's webhook.

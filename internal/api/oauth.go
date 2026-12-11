@@ -208,7 +208,8 @@ func (s *Server) handleGitHubSetup(w http.ResponseWriter, r *http.Request) {
 	// changed the repositories from GitHub) we look for it: only the app that
 	// owns the installation can query it, so this can't be forged.
 	var apps []*store.GitHubApp
-	if st, ok := s.oauthStates.take(q.Get("state"), "github_install"); ok {
+	st, fromPanel := s.oauthStates.take(q.Get("state"), "github_install")
+	if fromPanel {
 		if app, err := s.Store.GetGitHubApp(ctx, st.appID); err == nil {
 			apps = []*store.GitHubApp{app}
 		}
@@ -223,6 +224,15 @@ func (s *Server) handleGitHubSetup(w http.ResponseWriter, r *http.Request) {
 		inst, err := ghApp.Installation(ctx, instID)
 		if err != nil {
 			continue
+		}
+		// The app is public: anyone can install it on their own account and
+		// land here. Without the panel's state, only refresh a connection that
+		// already exists.
+		if !fromPanel {
+			if conns, err := s.Store.ConnectionsByInstallation(ctx, app.ID, inst.ID); err != nil || len(conns) == 0 {
+				writeCallback(w, false, "Add this account from the Dockfly panel: Integrations → Add account or organization.")
+				return
+			}
 		}
 		conn := &store.GitConnection{
 			Provider: gitprovider.GitHub, AuthType: store.AuthGitHubApp, BaseURL: app.APIURL,
