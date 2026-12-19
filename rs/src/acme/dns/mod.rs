@@ -70,8 +70,16 @@ pub(crate) fn url(base: &str, path: &str, params: &[(&str, &str)]) -> anyhow::Re
     Ok(u.into())
 }
 
+/// Per-request timeout: `RECORD_LOCK` is held across these calls, so one hung request must not block every challenge.
+const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Sends the request and returns the status and the body text.
 pub(crate) async fn send(req: reqwest::RequestBuilder) -> anyhow::Result<(u16, String)> {
+    send_within(req, REQUEST_TIMEOUT).await
+}
+
+async fn send_within(req: reqwest::RequestBuilder, timeout: std::time::Duration) -> anyhow::Result<(u16, String)> {
+    let req = req.timeout(timeout);
     // `without_url`: some providers carry credentials in the query string, and reqwest prints the URL in its errors.
     let resp = req.send().await.map_err(|e| e.without_url())?;
     let status = resp.status().as_u16();
@@ -176,6 +184,25 @@ mod tests {
     fn missing_variable_is_named() {
         let err = provider("cloudflare", &BTreeMap::new(), mock::client()).err().unwrap();
         assert_eq!(err.to_string(), "CLOUDFLARE_DNS_API_TOKEN is missing");
+    }
+
+    #[tokio::test]
+    async fn a_request_that_never_answers_times_out() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/?token=hunter2", l.local_addr().unwrap());
+        let _hold = tokio::spawn(async move {
+            let _conn = l.accept().await; // accepted, never answered
+            std::future::pending::<()>().await
+        });
+        let err = send_within(mock::client().get(&url), std::time::Duration::from_millis(200)).await.unwrap_err();
+        assert!(!format!("{err:#}").contains("hunter2"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn errors_never_print_the_url() {
+        let url = format!("{}/?token=hunter2", mock::closed_url());
+        let err = send(mock::client().get(&url)).await.unwrap_err();
+        assert!(!format!("{err:#}").contains("hunter2"), "{err:#}");
     }
 
     #[test]
