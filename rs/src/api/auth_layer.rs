@@ -1,7 +1,5 @@
 //! Who is calling (session cookie or API token) and what their role allows.
 
-use std::collections::HashMap;
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use axum::extract::{FromRequestParts, OriginalUri, Request, State};
@@ -180,10 +178,8 @@ async fn bearer_user(st: &AppState, headers: &HeaderMap) -> Result<Option<(user:
 /// Records the last use at most once a minute, so that a script doesn't
 /// write to the database on every single request.
 async fn touch_token(st: &AppState, id: i64) {
-    static TOUCHED: Mutex<Option<HashMap<i64, Instant>>> = Mutex::new(None);
     {
-        let mut m = TOUCHED.lock().unwrap();
-        let m = m.get_or_insert_with(HashMap::new);
+        let mut m = st.touched.lock().unwrap();
         if m.get(&id).is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
             return;
         }

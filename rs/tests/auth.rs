@@ -215,17 +215,14 @@ async fn go_admin_logs_in() {
 #[tokio::test]
 async fn go_session_cookie_and_api_token_work() {
     let app = common::start_seeded().await;
-    // The Go-issued cookie verifies with the fixture's secret.key until it expires (2026-12-26).
-    if now() < 1798243253 {
-        let r = reqwest::Client::new()
-            .get(format!("{}/api/auth/me", app.base))
-            .header(COOKIE, "__Host-dockfly_session=1.0.1798243253.BaRChb2DhA-sY5R-KOMAKOFGMViw_CSg0yImVsTGbjA")
-            .header("x-forwarded-proto", "https")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(r.status(), StatusCode::OK);
-    }
+    // The Go-issued cookie verifies with the fixture's secret.key; the clock is fixed because
+    // the cookie expires (2026-12-26 00:00:53 UTC). Fresh cookies are checked over HTTP elsewhere.
+    let signer = dockfly::auth::Signer::load_or_create(&app.dir.path().join("secret.key")).unwrap();
+    let go_cookie = "1.0.1798243253.BaRChb2DhA-sY5R-KOMAKOFGMViw_CSg0yImVsTGbjA";
+    let before_expiry = UNIX_EPOCH + Duration::from_secs(1798243253 - 3600);
+    assert_eq!(signer.verify_at(go_cookie, before_expiry), Ok((1, 0)));
+    assert!(signer.verify_at(go_cookie, before_expiry + Duration::from_secs(7200)).is_err());
+    assert!(signer.verify_at(&go_cookie.replacen("1.0.", "2.0.", 1), before_expiry).is_err());
     let token = "dfy_c2c2d35cf82f11e2b68a18bd5a71cf0a6437cbd7bbaa06af";
     let (c, tok) = (anon(), format!("Bearer {token}"));
     let get = |path: &'static str, auth: String| {
@@ -321,4 +318,43 @@ async fn panel_session_is_required_for_post_routes() {
     .await;
     assert_eq!(post_json(&app, "/api/open", "{}").await.0, StatusCode::OK);
     assert_eq!(post_json(&app, "/api/sites", "{}").await.0, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn timestamps_are_written_in_gos_format_and_go_ones_read_back() {
+    let app = common::start_seeded_with_authed_routes(authed_routes()).await;
+    // A Go-written timestamp reads back.
+    let (_, b) = post_json(&app, "/api/auth/login", r#"{"email":"admin@example.com","password":"fixture-password-1"}"#).await;
+    assert_eq!(b["two_factor"], true);
+    let store = dockfly::store::Store::open(&app.dir.path().join("dockfly.db")).await.unwrap();
+    let text = |sql: &str| {
+        let store = &store;
+        let sql = sql.to_string();
+        async move {
+            use sea_orm::{ConnectionTrait, DbBackend, Statement};
+            let row = store.db().query_one_raw(Statement::from_string(DbBackend::Sqlite, sql)).await.unwrap().unwrap();
+            row.try_get::<String>("", "t").unwrap()
+        }
+    };
+    assert_eq!(text("SELECT created_at AS t FROM users WHERE id = 1").await, "2026-12-19 00:00:18.643498+00:00");
+    let token = "dfy_c2c2d35cf82f11e2b68a18bd5a71cf0a6437cbd7bbaa06af";
+    let r = reqwest::Client::new().get(format!("{}/api/proxy-hosts", app.base)).header("authorization", format!("Bearer {token}")).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    // Rust-written timestamps (token last use, new user) use the same text format.
+    let used = text("SELECT last_used_at AS t FROM api_tokens").await;
+    let go_shape = |t: &str| {
+        let t = t.strip_suffix("+00:00").unwrap_or("");
+        let (d, rest) = t.split_once(' ').unwrap_or(("", ""));
+        d.len() == 10 && !d.contains('T') && rest.len() >= 8 && !rest.ends_with('0')
+    };
+    assert!(go_shape(&used), "{used}");
+    let fresh = common::start().await;
+    post_json(&fresh, "/api/setup", ADMIN).await;
+    let store = dockfly::store::Store::open(&fresh.dir.path().join("dockfly.db")).await.unwrap();
+    let created = {
+        use sea_orm::{ConnectionTrait, DbBackend, Statement};
+        let row = store.db().query_one_raw(Statement::from_string(DbBackend::Sqlite, "SELECT created_at AS t FROM users".to_string())).await.unwrap().unwrap();
+        row.try_get::<String>("", "t").unwrap()
+    };
+    assert!(go_shape(&created), "{created}");
 }

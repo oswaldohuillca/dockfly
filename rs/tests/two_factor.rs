@@ -117,8 +117,7 @@ async fn enable_needs_setup_first() {
     post(&app.client, &app, "/api/setup", ADMIN).await;
     let (code, b) = post(&app.client, &app, "/api/auth/2fa/enable", r#"{"code":"123456"}"#).await;
     assert_eq!((code, &b["code"]), (StatusCode::BAD_REQUEST, &json!("two_factor_setup_required")));
-    let (_, b) = post(&app.client, &app, "/api/auth/2fa/setup", r#"{"password":"secret123"}"#).await;
-    let _ = b;
+    post(&app.client, &app, "/api/auth/2fa/setup", r#"{"password":"secret123"}"#).await;
     let (_, b) = post(&app.client, &app, "/api/auth/2fa/enable", r#"{"code":"000000"}"#).await;
     assert_eq!(b["code"], "two_factor_wrong_setup_code");
 }

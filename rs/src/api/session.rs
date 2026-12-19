@@ -39,6 +39,7 @@ const SETUP_TOKEN_INVALID: ApiError = ApiError::new(
     "Wrong setup code: find it in Dockfly's logs (docker logs dockfly) or in /data/setup-token",
 );
 
+// shortcut: cookie name/Secure follow X-Forwarded-Proto, not the supervisor like Go; switch when the Traefik supervisor is ported
 /// Behind HTTPS (the proxy says so), the cookie uses the `__Host-` prefix,
 /// which requires Secure, Path=/ and no Domain. Over plain HTTP (development)
 /// it uses the bare name, so the cookie works without HTTPS.

@@ -43,6 +43,8 @@ pub struct AppState {
     login_fail: Arc<Failures<String>>,
     /// Wrong 2FA codes per user.
     mfa_fail: Arc<Failures<i64>>,
+    /// When each API token's last use was last recorded.
+    touched: Arc<Mutex<std::collections::HashMap<i64, std::time::Instant>>>,
 }
 
 impl AppState {
@@ -61,6 +63,7 @@ impl AppState {
             setup_lock: Arc::default(),
             login_fail: Arc::default(),
             mfa_fail: Arc::default(),
+            touched: Arc::default(),
         })
     }
 }

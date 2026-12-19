@@ -1,17 +1,23 @@
 //! Queries on users and API tokens (the Go `internal/store` equivalents).
 
-use chrono::{DurationRound, TimeDelta, Utc};
+use chrono::{DurationRound, TimeDelta, Timelike, Utc};
 use sea_orm::sea_query::{Expr, ExprTrait};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DbErr, EntityTrait, PaginatorTrait, QueryFilter, Set,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DbBackend, DbErr, Statement, EntityTrait, PaginatorTrait, QueryFilter, Set,
     TransactionTrait,
 };
 
 use super::{Store, api_token, user};
 
-/// The current time, truncated to microseconds like Go's `now()`.
-fn now() -> chrono::DateTime<Utc> {
-    Utc::now().duration_trunc(TimeDelta::microseconds(1)).expect("microsecond truncation")
+/// The current time as the Go server stores it (bun's SQLite format: space separator, trailing
+/// zeros of the microseconds trimmed, `+00:00`), so `ORDER BY` and the Go server keep working.
+/// sqlx would write RFC 3339 with a `T`, so timestamps are always written as this text.
+pub(super) fn now_text() -> String {
+    let t = Utc::now().duration_trunc(TimeDelta::microseconds(1)).expect("microsecond truncation");
+    let frac = format!("{:06}", t.nanosecond() / 1000);
+    let frac = frac.trim_end_matches('0');
+    let dot = if frac.is_empty() { "" } else { "." };
+    format!("{}{dot}{frac}+00:00", t.format("%Y-%m-%d %H:%M:%S"))
 }
 
 impl Store {
@@ -20,21 +26,18 @@ impl Store {
     }
 
     pub async fn create_user(&self, email: &str, name: &str, password_hash: &str, role: &str) -> Result<user::Model, DbErr> {
-        user::ActiveModel {
-            email: Set(email.into()),
-            name: Set(name.into()),
-            password_hash: Set(password_hash.into()),
-            role: Set(role.into()),
-            created_at: Set(now()),
-            session_version: Set(0),
-            totp_secret_enc: Set(None),
-            totp_enabled: Set(false),
-            totp_last_step: Set(0),
-            recovery_codes: Set("[]".into()),
-            ..Default::default()
-        }
-        .insert(&self.db)
-        .await
+        let row = self
+            .db
+            .query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                "INSERT INTO users (email, name, password_hash, role, created_at, session_version, totp_enabled, \
+                 totp_last_step, recovery_codes) VALUES (?, ?, ?, ?, ?, 0, FALSE, 0, '[]') RETURNING id",
+                [email.into(), name.into(), password_hash.into(), role.into(), now_text().into()],
+            ))
+            .await?
+            .ok_or_else(|| DbErr::RecordNotInserted)?;
+        let id: i64 = row.try_get("", "id")?;
+        self.user_by_id(id).await?.ok_or(DbErr::RecordNotFound(format!("user {id}")))
     }
 
     pub async fn user_by_email(&self, email: &str) -> Result<Option<user::Model>, DbErr> {
@@ -109,7 +112,7 @@ impl Store {
 
     pub async fn touch_api_token(&self, id: i64) -> Result<(), DbErr> {
         api_token::Entity::update_many()
-            .col_expr(api_token::Column::LastUsedAt, Expr::value(now()))
+            .col_expr(api_token::Column::LastUsedAt, Expr::value(now_text()))
             .filter(api_token::Column::Id.eq(id))
             .exec(&self.db)
             .await?;
@@ -120,4 +123,20 @@ impl Store {
 /// The hashes of the user's unused recovery codes.
 pub fn recovery_codes(u: &user::Model) -> Vec<String> {
     serde_json::from_str(&u.recovery_codes).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn now_text_matches_gos_format() {
+        let t = now_text();
+        let (date, rest) = t.split_once(' ').unwrap();
+        assert_eq!(date.len(), 10);
+        let time = rest.strip_suffix("+00:00").unwrap();
+        let (hms, frac) = time.split_once('.').unwrap_or((time, ""));
+        assert_eq!(hms.len(), 8);
+        assert!(frac.len() <= 6 && !frac.ends_with('0'), "{t}");
+    }
 }
