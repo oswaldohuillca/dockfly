@@ -4,6 +4,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use chrono::{DateTime, DurationRound, TimeDelta, Timelike, Utc};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sea_orm::DeriveValueType;
 use sea_orm::sea_query::ValueTypeErr;
 
@@ -18,6 +19,30 @@ pub struct GoTime(pub DateTime<Utc>);
 impl GoTime {
     pub fn now() -> Self {
         Utc::now().into()
+    }
+}
+
+/// A time like Go's JSON encoding of `time.Time` (RFC 3339, UTC, trailing zeros trimmed).
+pub fn rfc3339(t: DateTime<Utc>) -> String {
+    let base = t.format("%Y-%m-%dT%H:%M:%S");
+    let frac = format!("{:09}", t.nanosecond());
+    match frac.trim_end_matches('0') {
+        "" => format!("{base}Z"),
+        f => format!("{base}.{f}Z"),
+    }
+}
+
+/// JSON uses Go's `time.Time` format; reading accepts every format `FromStr` does.
+impl Serialize for GoTime {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&rfc3339(self.0))
+    }
+}
+
+impl<'de> Deserialize<'de> for GoTime {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        s.parse().map_err(|_| serde::de::Error::custom(format!("invalid time {s:?}")))
     }
 }
 
@@ -61,6 +86,13 @@ mod tests {
         let (hms, frac) = time.split_once('.').unwrap_or((time, ""));
         assert_eq!(hms.len(), 8);
         assert!(frac.len() <= 6 && !frac.ends_with('0'), "{t}");
+    }
+
+    #[test]
+    fn json_round_trip() {
+        let t: GoTime = serde_json::from_str("\"2026-12-18T10:00:00.12Z\"").unwrap();
+        assert_eq!(serde_json::to_string(&t).unwrap(), "\"2026-12-18T10:00:00.12Z\"");
+        assert!(serde_json::from_str::<GoTime>("\"0001-01-01T00:00:00Z\"").is_ok());
     }
 
     #[test]

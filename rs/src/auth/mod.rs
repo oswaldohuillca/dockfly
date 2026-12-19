@@ -33,7 +33,8 @@ pub fn hash_password(password: &str) -> Result<String, bcrypt::BcryptError> {
     if password.len() > 72 {
         return Err(bcrypt::BcryptError::Truncation(password.len()));
     }
-    bcrypt::hash(password, BCRYPT_COST)
+    // `$2a$` like Go's bcrypt (the crate writes `$2b$`); both verify the same.
+    Ok(bcrypt::hash_with_result(password, BCRYPT_COST)?.format_for_version(bcrypt::Version::TwoA))
 }
 
 pub fn check_password(hash: &str, password: &str) -> bool {
@@ -157,6 +158,11 @@ mod tests {
         assert!(s.verify(&t.replacen("7.", "8.", 1)).is_err());
         assert!(s.verify("nodots").is_err());
         assert!(Signer::new(b"x".repeat(32)).verify(&t).is_err());
+    }
+
+    #[test]
+    fn hashes_use_2a() {
+        assert!(hash_password("pw").unwrap().starts_with("$2a$10$"));
     }
 
     #[test]

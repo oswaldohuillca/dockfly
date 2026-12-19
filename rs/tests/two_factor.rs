@@ -29,6 +29,7 @@ async fn post(c: &Client, app: &common::TestApp, path: &str, body: impl ToString
 }
 
 fn anon() -> Client {
+    dockfly::install_crypto_provider();
     Client::builder().cookie_store(true).build().unwrap()
 }
 

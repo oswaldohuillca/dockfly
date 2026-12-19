@@ -29,6 +29,7 @@ async fn a_partial_header_is_closed_by_the_timeout() {
 #[tokio::test]
 async fn requests_see_the_peer_address() {
     let addr = start(Duration::from_secs(10)).await;
+    dockfly::install_crypto_provider();
     let body = reqwest::get(format!("http://{addr}/ip")).await.unwrap().text().await.unwrap();
     assert_eq!(body, "127.0.0.1");
 }

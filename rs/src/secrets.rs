@@ -21,11 +21,11 @@ impl std::fmt::Display for DecryptError {
 
 impl std::error::Error for DecryptError {}
 
-pub struct Box {
+pub struct SecretBox {
     cipher: Aes256Gcm,
 }
 
-impl Box {
+impl SecretBox {
     /// Reads the key from `path` or generates a new one.
     pub fn load_or_create(path: &Path) -> Result<Self> {
         let key = crate::keyfile::read_or_create(path, KEY_SIZE, "encryption key")?;
@@ -69,18 +69,18 @@ mod tests {
     fn seal_open() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("k");
-        let b = Box::load_or_create(&path).unwrap();
+        let b = SecretBox::load_or_create(&path).unwrap();
         let mut sealed = b.seal(b"ghp_secret");
         assert!(!sealed.windows(10).any(|w| w == b"ghp_secret"));
         assert_ne!(b.seal(b"x"), b.seal(b"x"), "every encryption must use a different nonce");
 
-        let b2 = Box::load_or_create(&path).unwrap();
+        let b2 = SecretBox::load_or_create(&path).unwrap();
         assert_eq!(b2.open(&sealed).unwrap(), b"ghp_secret");
 
         *sealed.last_mut().unwrap() ^= 1;
         assert_eq!(b2.open(&sealed), Err(DecryptError));
 
-        let other = Box::load_or_create(&path.with_file_name("other")).unwrap();
+        let other = SecretBox::load_or_create(&path.with_file_name("other")).unwrap();
         assert_eq!(other.open(&b.seal(b"x")), Err(DecryptError));
         assert_eq!(b.open(b"short"), Err(DecryptError));
     }
@@ -90,10 +90,10 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("k");
-        Box::load_or_create(&path).unwrap();
+        SecretBox::load_or_create(&path).unwrap();
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         std::fs::write(&path, b"too short").unwrap();
-        let err = Box::load_or_create(&path).err().unwrap().to_string();
+        let err = SecretBox::load_or_create(&path).err().unwrap().to_string();
         assert!(err.contains("must be 32 bytes long"), "{err}");
     }
 }

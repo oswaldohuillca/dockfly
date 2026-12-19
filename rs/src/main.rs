@@ -14,6 +14,7 @@ async fn main() {
 }
 
 async fn run() -> Result<()> {
+    dockfly::install_crypto_provider();
     let config = Config::from_env()?;
     let listen = config.listen;
     let setup_file = config.data_dir.join("setup-token");

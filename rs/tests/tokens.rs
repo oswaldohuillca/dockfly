@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 const ADMIN: &str = r#"{"name":"Admin","email":"admin@test.com","password":"secret123"}"#;
 
 fn anon() -> Client {
+    dockfly::install_crypto_provider();
     Client::builder().cookie_store(true).build().unwrap()
 }
 

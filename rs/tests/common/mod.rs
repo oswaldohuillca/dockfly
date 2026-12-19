@@ -59,13 +59,15 @@ async fn start_with(
     authed: axum::Router<AppState>,
     setup_token: bool,
 ) -> TestApp {
+    dockfly::install_crypto_provider();
     let dir = tempfile::tempdir().unwrap();
     seed(dir.path());
     let cfg = Config {
         data_dir: dir.path().to_path_buf(),
         database_path: dir.path().join("dockfly.db"),
         listen: "127.0.0.1:0".parse().unwrap(),
-        trusted_proxies: vec![],
+        proxy: false,
+        ..Default::default()
     };
     let state = AppState::open(cfg).await.unwrap();
     if setup_token {

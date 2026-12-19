@@ -2,6 +2,7 @@
 
 pub mod account;
 pub mod auth_layer;
+pub mod domains;
 pub mod errors;
 pub mod json;
 pub mod middleware;
@@ -19,7 +20,7 @@ use anyhow::{Context, Result};
 use axum::Router;
 use axum::middleware::{from_fn, from_fn_with_state};
 use axum::handler::Handler;
-use axum::routing::{any, delete, get, post, put};
+use axum::routing::{MethodRouter, any, delete, get, post, put};
 use tower_http::catch_panic::CatchPanicLayer;
 
 use rate_limit::{Failures, RateLimit};
@@ -36,7 +37,7 @@ pub use json::JsonBody;
 pub struct AppState {
     pub store: Arc<Store>,
     pub signer: Arc<Signer>,
-    pub secrets: Arc<secrets::Box>,
+    pub secrets: Arc<secrets::SecretBox>,
     pub config: Arc<Config>,
     /// The setup code; empty when none is required.
     setup_token: Arc<Mutex<String>>,
@@ -58,7 +59,7 @@ impl AppState {
         Ok(AppState {
             store: Arc::new(Store::open(&config.database_path).await?),
             signer: Arc::new(Signer::load_or_create(&config.data_dir.join("secret.key"))?),
-            secrets: Arc::new(secrets::Box::load_or_create(
+            secrets: Arc::new(secrets::SecretBox::load_or_create(
                 &config.data_dir.join("encryption.key"),
             )?),
             config: Arc::new(config),
@@ -69,6 +70,12 @@ impl AppState {
             touched: Arc::default(),
         })
     }
+}
+
+/// Mounts a collection at `path` and `path/`, like Go's `r.Route("/x", …)` + `r.Get("/", …)`.
+/// Item routes (`/x/{id}`) get no trailing slash.
+pub fn collection(router: Router<AppState>, path: &str, mr: MethodRouter<AppState>) -> Router<AppState> {
+    router.route(path, mr.clone()).route(&format!("{path}/"), mr)
 }
 
 /// The whole app. Layers are listed innermost first, so the request goes
@@ -98,12 +105,13 @@ pub fn router_with_authed(state: AppState, extra: Router<AppState>, authed_extra
         .route("/invite/{token}", get(account::get_invite).post(account::accept_invite.layer(auth_limit)));
 
     // Routes that require a session or an API token.
-    let authed = authed_extra
+    let authed = authed_extra;
+    let authed = collection(authed, "/tokens", get(tokens::list).post(tokens::create));
+    let authed = collection(authed, "/users", get(users::list).post(users::invite));
+    let authed = authed
         .route("/auth/me", get(session::me))
         .route("/auth/password", put(account::change_password.layer(account_limit.clone())))
-        .route("/tokens", get(tokens::list).post(tokens::create))
         .route("/tokens/{id}", delete(tokens::remove))
-        .route("/users", get(users::list).post(users::invite))
         .route("/users/{id}", put(users::update).delete(users::remove))
         .route("/users/{id}/link", post(users::link))
         .route("/auth/2fa", get(two_factor::get))

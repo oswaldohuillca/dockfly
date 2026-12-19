@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 const ADMIN: &str = r#"{"name":"Admin","email":"admin@test.com","password":"secret123"}"#;
 
 fn anon() -> Client {
+    dockfly::install_crypto_provider();
     Client::builder().cookie_store(true).build().unwrap()
 }
 
@@ -225,4 +226,15 @@ async fn resetting_a_2fa_user_still_asks_for_the_second_factor() {
     assert!(b["ticket"].as_str().is_some());
     // No session was opened for the fresh client.
     assert_eq!(send(&fresh, &app, Method::GET, "/api/auth/me", "").await.0, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn collection_routes_accept_trailing_slash() {
+    let (app, admin) = started().await;
+    for p in ["/api/tokens/", "/api/users/"] {
+        assert_eq!(send(&admin, &app, Method::GET, p, "").await.0, StatusCode::OK, "{p}");
+    }
+    let (st, body) = send(&admin, &app, Method::GET, "/api/auth/me/", "").await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert_eq!(body["code"], "route_not_found");
 }

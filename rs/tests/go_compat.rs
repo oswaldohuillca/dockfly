@@ -1,7 +1,7 @@
 use std::time::{Duration, UNIX_EPOCH};
 
 use dockfly::auth::{self, Signer, totp};
-use dockfly::secrets::Box;
+use dockfly::secrets::SecretBox;
 use dockfly::store::{Store, user};
 use sea_orm::EntityTrait;
 
@@ -19,7 +19,7 @@ async fn admin() -> user::Model {
 #[tokio::test]
 async fn opens_go_encrypted_totp_secret() {
     let key = std::fs::read(format!("{FIXTURE}/encryption.key")).unwrap();
-    let plain = Box::new(&key).unwrap().open(&admin().await.totp_secret_enc.unwrap()).unwrap();
+    let plain = SecretBox::new(&key).unwrap().open(&admin().await.totp_secret_enc.unwrap()).unwrap();
     assert_eq!(String::from_utf8(plain).unwrap(), TOTP_SECRET);
     let code = totp::generate(TOTP_SECRET, 1_800_000_000);
     assert_eq!(totp::verify(TOTP_SECRET, &code, 1_800_000_000, 0), Some(1_800_000_000 / 30));

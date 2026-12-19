@@ -7,7 +7,7 @@ use axum::extract::State;
 use axum::http::header::{HeaderValue, SET_COOKIE};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use chrono::{DateTime, Timelike, Utc};
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -77,15 +77,7 @@ pub fn start_session(st: &AppState, headers: &HeaderMap, u: &user::Model, body: 
     ([set_cookie(headers, &token, Some(exp))], body).into_response()
 }
 
-/// A time like Go's JSON encoding of `time.Time` (RFC 3339, UTC, trailing zeros trimmed).
-pub fn go_time(t: DateTime<Utc>) -> String {
-    let base = t.format("%Y-%m-%dT%H:%M:%S");
-    let frac = format!("{:09}", t.nanosecond());
-    match frac.trim_end_matches('0') {
-        "" => format!("{base}Z"),
-        f => format!("{base}.{f}Z"),
-    }
-}
+pub use crate::store::go_time::rfc3339 as go_time;
 
 /// The user as the API shows it (no hashes, secrets or session version).
 pub fn user_json(u: &user::Model) -> Value {

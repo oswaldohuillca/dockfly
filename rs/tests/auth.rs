@@ -16,6 +16,7 @@ fn now() -> i64 {
 }
 
 fn anon() -> Client {
+    dockfly::install_crypto_provider();
     Client::builder().cookie_store(true).build().unwrap()
 }
 
