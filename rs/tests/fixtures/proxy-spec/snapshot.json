@@ -1,0 +1,365 @@
+{
+  "hosts": [
+    {
+      "id": 1,
+      "domains": [
+        "plain.test"
+      ],
+      "target_type": "external",
+      "forward_scheme": "http",
+      "forward_host": "127.0.0.1",
+      "forward_port": 19101,
+      "ssl": false,
+      "force_https": false,
+      "hsts": false,
+      "skip_tls_verify": false,
+      "preserve_host": true,
+      "enabled": true,
+      "access_list_id": null,
+      "locations": [],
+      "created_at": "2026-01-01T00:00:00Z",
+      "updated_at": "2026-01-01T00:00:00Z"
+    },
+    {
+      "id": 2,
+      "domains": [
+        "nohost.test"
+      ],
+      "target_type": "external",
+      "forward_scheme": "http",
+      "forward_host": "127.0.0.1",
+      "forward_port": 19102,
+      "ssl": false,
+      "force_https": false,
+      "hsts": false,
+      "skip_tls_verify": false,
+      "preserve_host": false,
+      "enabled": true,
+      "access_list_id": null,
+      "locations": [],
+      "created_at": "2026-01-01T00:00:00Z",
+      "updated_at": "2026-01-01T00:00:00Z"
+    },
+    {
+      "id": 3,
+      "domains": [
+        "secure.own.com"
+      ],
+      "target_type": "external",
+      "forward_scheme": "http",
+      "forward_host": "127.0.0.1",
+      "forward_port": 19101,
+      "ssl": true,
+      "force_https": true,
+      "hsts": true,
+      "skip_tls_verify": false,
+      "preserve_host": true,
+      "enabled": true,
+      "access_list_id": null,
+      "locations": [],
+      "created_at": "2026-01-01T00:00:00Z",
+      "updated_at": "2026-01-01T00:00:00Z"
+    },
+    {
+      "id": 4,
+      "domains": [
+        "tls.test"
+      ],
+      "target_type": "external",
+      "forward_scheme": "https",
+      "forward_host": "127.0.0.1",
+      "forward_port": 19106,
+      "ssl": false,
+      "force_https": false,
+      "hsts": false,
+      "skip_tls_verify": true,
+      "preserve_host": true,
+      "enabled": true,
+      "access_list_id": null,
+      "locations": [],
+      "created_at": "2026-01-01T00:00:00Z",
+      "updated_at": "2026-01-01T00:00:00Z"
+    },
+    {
+      "id": 5,
+      "domains": [
+        "app.test"
+      ],
+      "target_type": "external",
+      "forward_scheme": "http",
+      "forward_host": "127.0.0.1",
+      "forward_port": 19101,
+      "ssl": false,
+      "force_https": false,
+      "hsts": false,
+      "skip_tls_verify": false,
+      "preserve_host": true,
+      "enabled": true,
+      "access_list_id": 1,
+      "locations": [
+        {
+          "path": "/api/v2",
+          "target_type": "external",
+          "forward_scheme": "http",
+          "forward_host": "127.0.0.1",
+          "forward_port": 19102,
+          "strip_prefix": true,
+          "access": "public",
+          "access_list_id": null
+        },
+        {
+          "path": "/admin",
+          "target_type": "external",
+          "forward_scheme": "http",
+          "forward_host": "127.0.0.1",
+          "forward_port": 19103,
+          "strip_prefix": false,
+          "access": "list",
+          "access_list_id": 2
+        },
+        {
+          "path": "/api",
+          "target_type": "external",
+          "forward_scheme": "http",
+          "forward_host": "127.0.0.1",
+          "forward_port": 19103,
+          "strip_prefix": false,
+          "access": "inherit",
+          "access_list_id": null
+        }
+      ],
+      "created_at": "2026-01-01T00:00:00Z",
+      "updated_at": "2026-01-01T00:00:00Z"
+    },
+    {
+      "id": 6,
+      "domains": [
+        "ip.test"
+      ],
+      "target_type": "external",
+      "forward_scheme": "http",
+      "forward_host": "127.0.0.1",
+      "forward_port": 19101,
+      "ssl": false,
+      "force_https": false,
+      "hsts": false,
+      "skip_tls_verify": false,
+      "preserve_host": true,
+      "enabled": true,
+      "access_list_id": 3,
+      "locations": [],
+      "created_at": "2026-01-01T00:00:00Z",
+      "updated_at": "2026-01-01T00:00:00Z"
+    },
+    {
+      "id": 7,
+      "domains": [
+        "gone.test"
+      ],
+      "target_type": "external",
+      "forward_scheme": "http",
+      "forward_host": "127.0.0.1",
+      "forward_port": 19101,
+      "ssl": false,
+      "force_https": false,
+      "hsts": false,
+      "skip_tls_verify": false,
+      "preserve_host": true,
+      "enabled": true,
+      "access_list_id": 99,
+      "locations": [],
+      "created_at": "2026-01-01T00:00:00Z",
+      "updated_at": "2026-01-01T00:00:00Z"
+    },
+    {
+      "id": 8,
+      "domains": [
+        "*.wild.test"
+      ],
+      "target_type": "external",
+      "forward_scheme": "http",
+      "forward_host": "127.0.0.1",
+      "forward_port": 19104,
+      "ssl": false,
+      "force_https": false,
+      "hsts": false,
+      "skip_tls_verify": false,
+      "preserve_host": true,
+      "enabled": true,
+      "access_list_id": null,
+      "locations": [
+        {
+          "path": "/very/long/location/path",
+          "target_type": "external",
+          "forward_scheme": "http",
+          "forward_host": "127.0.0.1",
+          "forward_port": 19103,
+          "strip_prefix": false,
+          "access": "inherit",
+          "access_list_id": null
+        }
+      ],
+      "created_at": "2026-01-01T00:00:00Z",
+      "updated_at": "2026-01-01T00:00:00Z"
+    },
+    {
+      "id": 9,
+      "domains": [
+        "app.wild.test"
+      ],
+      "target_type": "external",
+      "forward_scheme": "http",
+      "forward_host": "127.0.0.1",
+      "forward_port": 19101,
+      "ssl": false,
+      "force_https": false,
+      "hsts": false,
+      "skip_tls_verify": false,
+      "preserve_host": true,
+      "enabled": true,
+      "access_list_id": null,
+      "locations": [],
+      "created_at": "2026-01-01T00:00:00Z",
+      "updated_at": "2026-01-01T00:00:00Z"
+    }
+  ],
+  "sites": [
+    {
+      "id": 1,
+      "name": "site",
+      "domains": [
+        "site.test"
+      ],
+      "ssl": false,
+      "force_https": false,
+      "hsts": false,
+      "spa": false,
+      "previews": false,
+      "access_list_id": null,
+      "locations": [],
+      "active_deployment_id": null,
+      "created_at": "2026-01-01T00:00:00Z",
+      "updated_at": "2026-01-01T00:00:00Z",
+      "git_connection_id": null,
+      "repo": "",
+      "branch": "",
+      "root_dir": "",
+      "install_command": "",
+      "build_command": "",
+      "output_dir": "",
+      "build_image": "",
+      "webhook_id": ""
+    }
+  ],
+  "apps": [],
+  "redirects": [
+    {
+      "id": 1,
+      "domains": [
+        "old.test"
+      ],
+      "target": "https://new.test",
+      "permanent": true,
+      "preserve_path": true,
+      "ssl": false,
+      "enabled": true,
+      "created_at": "2026-01-01T00:00:00Z",
+      "updated_at": "2026-01-01T00:00:00Z"
+    },
+    {
+      "id": 2,
+      "domains": [
+        "temp.test"
+      ],
+      "target": "https://new.test/landing",
+      "permanent": false,
+      "preserve_path": false,
+      "ssl": false,
+      "enabled": true,
+      "created_at": "2026-01-01T00:00:00Z",
+      "updated_at": "2026-01-01T00:00:00Z"
+    },
+    {
+      "id": 3,
+      "domains": [
+        "oldssl.own.com"
+      ],
+      "target": "https://new.test",
+      "permanent": true,
+      "preserve_path": false,
+      "ssl": true,
+      "enabled": true,
+      "created_at": "2026-01-01T00:00:00Z",
+      "updated_at": "2026-01-01T00:00:00Z"
+    }
+  ],
+  "streams": [],
+  "access_lists": [
+    {
+      "id": 1,
+      "name": "team",
+      "users": [
+        {
+          "username": "ana",
+          "password_hash": "$2a$10$8HzN57u.ZLxIf2MaE.9bnukk0NmNkv.gbmpk2KDCI8MlTR24zTxEK"
+        }
+      ],
+      "allow_ips": [
+        "10.0.0.0/8"
+      ],
+      "created_at": "2026-01-01T00:00:00Z"
+    },
+    {
+      "id": 2,
+      "name": "admins",
+      "users": [
+        {
+          "username": "bob",
+          "password_hash": "$2a$10$aVcH2qF3p6pkB9CwWRJPfu.Z5z7qBxncS7A83yqVdnaIQlN13OUSG"
+        }
+      ],
+      "allow_ips": [],
+      "created_at": "2026-01-01T00:00:00Z"
+    },
+    {
+      "id": 3,
+      "name": "local",
+      "users": [],
+      "allow_ips": [
+        "127.0.0.1/32"
+      ],
+      "created_at": "2026-01-01T00:00:00Z"
+    }
+  ],
+  "previews": {
+    "domain": "",
+    "access_list_id": null,
+    "by_site": {}
+  },
+  "static_url": "http://127.0.0.1:19105",
+  "resolvers": [
+    {
+      "domains": [
+        "secure.own.com"
+      ],
+      "resolver": "-"
+    },
+    {
+      "domains": [
+        "oldssl.own.com"
+      ],
+      "resolver": "-"
+    }
+  ],
+  "custom_certs": [
+    {
+      "domains": [
+        "own.com",
+        "*.own.com"
+      ],
+      "cert": "own.crt",
+      "key": "own.key"
+    }
+  ],
+  "trusted_proxies": []
+}

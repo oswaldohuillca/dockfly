@@ -1,0 +1,1116 @@
+[
+  {
+    "name": "http plain.test",
+    "request": {
+      "method": "GET",
+      "scheme": "http",
+      "host": "plain.test",
+      "path": "/",
+      "headers": {}
+    },
+    "expect": {
+      "status": 200,
+      "headers": {},
+      "upstream": {
+        "name": "a",
+        "method": "GET",
+        "path": "/",
+        "host": "plain.test",
+        "headers": {
+          "X-Forwarded-For": "127.0.0.1",
+          "X-Forwarded-Host": "plain.test",
+          "X-Forwarded-Port": "80",
+          "X-Forwarded-Proto": "http",
+          "X-Real-Ip": "127.0.0.1"
+        }
+      }
+    }
+  },
+  {
+    "name": "http nohost.test",
+    "request": {
+      "method": "GET",
+      "scheme": "http",
+      "host": "nohost.test",
+      "path": "/",
+      "headers": {}
+    },
+    "expect": {
+      "status": 200,
+      "headers": {},
+      "upstream": {
+        "name": "b",
+        "method": "GET",
+        "path": "/",
+        "host": "127.0.0.1:19102",
+        "headers": {
+          "X-Forwarded-For": "127.0.0.1",
+          "X-Forwarded-Host": "nohost.test",
+          "X-Forwarded-Port": "80",
+          "X-Forwarded-Proto": "http",
+          "X-Real-Ip": "127.0.0.1"
+        }
+      }
+    }
+  },
+  {
+    "name": "http secure.own.com",
+    "request": {
+      "method": "GET",
+      "scheme": "http",
+      "host": "secure.own.com",
+      "path": "/",
+      "headers": {}
+    },
+    "expect": {
+      "status": 301,
+      "headers": {
+        "Location": "https://secure.own.com/"
+      },
+      "body": "Moved Permanently"
+    }
+  },
+  {
+    "name": "http tls.test",
+    "request": {
+      "method": "GET",
+      "scheme": "http",
+      "host": "tls.test",
+      "path": "/",
+      "headers": {}
+    },
+    "expect": {
+      "status": 200,
+      "headers": {},
+      "upstream": {
+        "name": "tls",
+        "method": "GET",
+        "path": "/",
+        "host": "tls.test",
+        "headers": {
+          "X-Forwarded-For": "127.0.0.1",
+          "X-Forwarded-Host": "tls.test",
+          "X-Forwarded-Port": "80",
+          "X-Forwarded-Proto": "http",
+          "X-Real-Ip": "127.0.0.1"
+        }
+      }
+    }
+  },
+  {
+    "name": "http app.test",
+    "request": {
+      "method": "GET",
+      "scheme": "http",
+      "host": "app.test",
+      "path": "/",
+      "headers": {}
+    },
+    "expect": {
+      "status": 403,
+      "headers": {},
+      "body": "Forbidden"
+    }
+  },
+  {
+    "name": "http ip.test",
+    "request": {
+      "method": "GET",
+      "scheme": "http",
+      "host": "ip.test",
+      "path": "/",
+      "headers": {}
+    },
+    "expect": {
+      "status": 200,
+      "headers": {},
+      "upstream": {
+        "name": "a",
+        "method": "GET",
+        "path": "/",
+        "host": "ip.test",
+        "headers": {
+          "X-Forwarded-For": "127.0.0.1",
+          "X-Forwarded-Host": "ip.test",
+          "X-Forwarded-Port": "80",
+          "X-Forwarded-Proto": "http",
+          "X-Real-Ip": "127.0.0.1"
+        }
+      }
+    }
+  },
+  {
+    "name": "http gone.test",
+    "request": {
+      "method": "GET",
+      "scheme": "http",
+      "host": "gone.test",
+      "path": "/",
+      "headers": {}
+    },
+    "expect": {
+      "status": 403,
+      "headers": {},
+      "body": "Forbidden"
+    }
+  },
+  {
+    "name": "http x.wild.test",
+    "request": {
+      "method": "GET",
+      "scheme": "http",
+      "host": "x.wild.test",
+      "path": "/",
+      "headers": {}
+    },
+    "expect": {
+      "status": 200,
+      "headers": {},
+      "upstream": {
+        "name": "w",
+        "method": "GET",
+        "path": "/",
+        "host": "x.wild.test",
+        "headers": {
+          "X-Forwarded-For": "127.0.0.1",
+          "X-Forwarded-Host": "x.wild.test",
+          "X-Forwarded-Port": "80",
+          "X-Forwarded-Proto": "http",
+          "X-Real-Ip": "127.0.0.1"
+        }
+      }
+    }
+  },
+  {
+    "name": "http app.wild.test",
+    "request": {
+      "method": "GET",
+      "scheme": "http",
+      "host": "app.wild.test",
+      "path": "/",
+      "headers": {}
+    },
+    "expect": {
+      "status": 200,
+      "headers": {},
+      "upstream": {
+        "name": "a",
+        "method": "GET",
+        "path": "/",
+        "host": "app.wild.test",
+        "headers": {
+          "X-Forwarded-For": "127.0.0.1",
+          "X-Forwarded-Host": "app.wild.test",
+          "X-Forwarded-Port": "80",
+          "X-Forwarded-Proto": "http",
+          "X-Real-Ip": "127.0.0.1"
+        }
+      }
+    }
+  },
+  {
+    "name": "http old.test",
+    "request": {
+      "method": "GET",
+      "scheme": "http",
+      "host": "old.test",
+      "path": "/",
+      "headers": {}
+    },
+    "expect": {
+      "status": 301,
+      "headers": {
+        "Location": "https://new.test/"
+      },
+      "body": "Moved Permanently"
+    }
+  },
+  {
+    "name": "http temp.test",
+    "request": {
+      "method": "GET",
+      "scheme": "http",
+      "host": "temp.test",
+      "path": "/",
+      "headers": {}
+    },
+    "expect": {
+      "status": 302,
+      "headers": {
+        "Location": "https://new.test/landing"
+      },
+      "body": "Found"
+    }
+  },
+  {
+    "name": "http oldssl.own.com",
+    "request": {
+      "method": "GET",
+      "scheme": "http",
+      "host": "oldssl.own.com",
+      "path": "/",
+      "headers": {}
+    },
+    "expect": {
+      "status": 301,
+      "headers": {
+        "Location": "https://new.test"
+      },
+      "body": "Moved Permanently"
+    }
+  },
+  {
+    "name": "http site.test",
+    "request": {
+      "method": "GET",
+      "scheme": "http",
+      "host": "site.test",
+      "path": "/",
+      "headers": {}
+    },
+    "expect": {
+      "status": 200,
+      "headers": {},
+      "upstream": {
+        "name": "s",
+        "method": "GET",
+        "path": "/",
+        "host": "site.test",
+        "headers": {
+          "X-Forwarded-For": "127.0.0.1",
+          "X-Forwarded-Host": "site.test",
+          "X-Forwarded-Port": "80",
+          "X-Forwarded-Proto": "http",
+          "X-Real-Ip": "127.0.0.1"
+        }
+      }
+    }
+  },
+  {
+    "name": "http secure.own.com with path and query",
+    "request": {
+      "method": "GET",
+      "scheme": "http",
+      "host": "secure.own.com",
+      "path": "/a/b?c=d",
+      "headers": {}
+    },
+    "expect": {
+      "status": 301,
+      "headers": {
+        "Location": "https://secure.own.com/a/b?c=d"
+      },
+      "body": "Moved Permanently"
+    }
+  },
+  {
+    "name": "http POST secure.own.com",
+    "request": {
+      "method": "POST",
+      "scheme": "http",
+      "host": "secure.own.com",
+      "path": "/submit",
+      "headers": {}
+    },
+    "expect": {
+      "status": 308,
+      "headers": {
+        "Location": "https://secure.own.com/submit"
+      },
+      "body": "Permanent Redirect"
+    }
+  },
+  {
+    "name": "https secure.own.com",
+    "request": {
+      "method": "GET",
+      "scheme": "https",
+      "host": "secure.own.com",
+      "sni": "secure.own.com",
+      "path": "/",
+      "headers": {}
+    },
+    "expect": {
+      "status": 200,
+      "headers": {
+        "Strict-Transport-Security": "max-age=31536000; includeSubDomains"
+      },
+      "cert_cn": "own.com",
+      "upstream": {
+        "name": "a",
+        "method": "GET",
+        "path": "/",
+        "host": "secure.own.com",
+        "headers": {
+          "X-Forwarded-For": "127.0.0.1",
+          "X-Forwarded-Host": "secure.own.com",
+          "X-Forwarded-Port": "443",
+          "X-Forwarded-Proto": "https",
+          "X-Real-Ip": "127.0.0.1"
+        }
+      }
+    }
+  },
+  {
+    "name": "https plain.test has no TLS route",
+    "request": {
+      "method": "GET",
+      "scheme": "https",
+      "host": "plain.test",
+      "sni": "plain.test",
+      "path": "/",
+      "headers": {}
+    },
+    "expect": {
+      "status": 404,
+      "headers": {},
+      "body": "404 page not found\n",
+      "cert_cn": "default"
+    }
+  },
+  {
+    "name": "http unknown host",
+    "request": {
+      "method": "GET",
+      "scheme": "http",
+      "host": "unknown.test",
+      "path": "/",
+      "headers": {}
+    },
+    "expect": {
+      "status": 404,
+      "headers": {},
+      "body": "404 page not found\n"
+    }
+  },
+  {
+    "name": "https unknown SNI",
+    "request": {
+      "method": "GET",
+      "scheme": "https",
+      "host": "unknown.test",
+      "sni": "unknown.test",
+      "path": "/",
+      "headers": {}
+    },
+    "expect": {
+      "status": 404,
+      "headers": {},
+      "body": "404 page not found\n",
+      "cert_cn": "default"
+    }
+  },
+  {
+    "name": "https unknown host under the custom certificate",
+    "request": {
+      "method": "GET",
+      "scheme": "https",
+      "host": "unknown.own.com",
+      "sni": "unknown.own.com",
+      "path": "/",
+      "headers": {}
+    },
+    "expect": {
+      "status": 404,
+      "headers": {},
+      "body": "404 page not found\n",
+      "cert_cn": "own.com"
+    }
+  },
+  {
+    "name": "http nohost.test with a path",
+    "request": {
+      "method": "GET",
+      "scheme": "http",
+      "host": "nohost.test",
+      "path": "/x/y?z=1",
+      "headers": {}
+    },
+    "expect": {
+      "status": 200,
+      "headers": {},
+      "upstream": {
+        "name": "b",
+        "method": "GET",
+        "path": "/x/y?z=1",
+        "host": "127.0.0.1:19102",
+        "headers": {
+          "X-Forwarded-For": "127.0.0.1",
+          "X-Forwarded-Host": "nohost.test",
+          "X-Forwarded-Port": "80",
+          "X-Forwarded-Proto": "http",
+          "X-Real-Ip": "127.0.0.1"
+        }
+      }
+    }
+  },
+  {
+    "name": "app.test / is denied by the IP list even with credentials",
+    "request": {
+      "method": "GET",
+      "scheme": "http",
+      "host": "app.test",
+      "path": "/",
+      "headers": {
+        "Authorization": "Basic YW5hOnNlY3JldDE="
+      }
+    },
+    "expect": {
+      "status": 403,
+      "headers": {},
+      "body": "Forbidden"
+    }
+  },
+  {
+    "name": "app.test /admin without credentials",
+    "request": {
+      "method": "GET",
+      "scheme": "http",
+      "host": "app.test",
+      "path": "/admin/x",
+      "headers": {}
+    },
+    "expect": {
+      "status": 401,
+      "headers": {
+        "WWW-Authenticate": "Basic realm=\"Dockfly\""
+      },
+      "body": "401 Unauthorized\n"
+    }
+  },
+  {
+    "name": "app.test /admin with credentials",
+    "request": {
+      "method": "GET",
+      "scheme": "http",
+      "host": "app.test",
+      "path": "/admin/x",
+      "headers": {
+        "Authorization": "Basic Ym9iOnNlY3JldDI="
+      }
+    },
+    "expect": {
+      "status": 200,
+      "headers": {},
+      "upstream": {
+        "name": "c",
+        "method": "GET",
+        "path": "/admin/x",
+        "host": "app.test",
+        "headers": {
+          "X-Forwarded-For": "127.0.0.1",
+          "X-Forwarded-Host": "app.test",
+          "X-Forwarded-Port": "80",
+          "X-Forwarded-Proto": "http",
+          "X-Real-Ip": "127.0.0.1"
+        }
+      }
+    }
+  },
+  {
+    "name": "app.test /admin with wrong credentials",
+    "request": {
+      "method": "GET",
+      "scheme": "http",
+      "host": "app.test",
+      "path": "/admin/x",
+      "headers": {
+        "Authorization": "Basic Ym9iOm5vcGU="
+      }
+    },
+    "expect": {
+      "status": 401,
+      "headers": {
+        "WWW-Authenticate": "Basic realm=\"Dockfly\""
+      },
+      "body": "401 Unauthorized\n"
+    }
+  },
+  {
+    "name": "app.test /admin with another list's credentials",
+    "request": {
+      "method": "GET",
+      "scheme": "http",
+      "host": "app.test",
+      "path": "/admin/x",
+      "headers": {
+        "Authorization": "Basic YW5hOnNlY3JldDE="
+      }
+    },
+    "expect": {
+      "status": 401,
+      "headers": {
+        "WWW-Authenticate": "Basic realm=\"Dockfly\""
+      },
+      "body": "401 Unauthorized\n"
+    }
+  },
+  {
+    "name": "app.test /api/v2 strips the prefix",
+    "request": {
+      "method": "GET",
+      "scheme": "http",
+      "host": "app.test",
+      "path": "/api/v2/x?q=1",
+      "headers": {}
+    },
+    "expect": {
+      "status": 200,
+      "headers": {},
+      "upstream": {
+        "name": "b",
+        "method": "GET",
+        "path": "/x?q=1",
+        "host": "app.test",
+        "headers": {
+          "X-Forwarded-For": "127.0.0.1",
+          "X-Forwarded-Host": "app.test",
+          "X-Forwarded-Port": "80",
+          "X-Forwarded-Prefix": "/api/v2",
+          "X-Forwarded-Proto": "http",
+          "X-Real-Ip": "127.0.0.1"
+        }
+      }
+    }
+  },
+  {
+    "name": "app.test /api/v2 exactly",
+    "request": {
+      "method": "GET",
+      "scheme": "http",
+      "host": "app.test",
+      "path": "/api/v2",
+      "headers": {}
+    },
+    "expect": {
+      "status": 200,
+      "headers": {},
+      "upstream": {
+        "name": "b",
+        "method": "GET",
+        "path": "/",
+        "host": "app.test",
+        "headers": {
+          "X-Forwarded-For": "127.0.0.1",
+          "X-Forwarded-Host": "app.test",
+          "X-Forwarded-Port": "80",
+          "X-Forwarded-Prefix": "/api/v2",
+          "X-Forwarded-Proto": "http",
+          "X-Real-Ip": "127.0.0.1"
+        }
+      }
+    }
+  },
+  {
+    "name": "app.test /api/v2 wins over /api",
+    "request": {
+      "method": "GET",
+      "scheme": "http",
+      "host": "app.test",
+      "path": "/api/v2/deep/er",
+      "headers": {
+        "Authorization": "Basic YW5hOnNlY3JldDE="
+      }
+    },
+    "expect": {
+      "status": 200,
+      "headers": {},
+      "upstream": {
+        "name": "b",
+        "method": "GET",
+        "path": "/deep/er",
+        "host": "app.test",
+        "headers": {
+          "Authorization": "present",
+          "X-Forwarded-For": "127.0.0.1",
+          "X-Forwarded-Host": "app.test",
+          "X-Forwarded-Port": "80",
+          "X-Forwarded-Prefix": "/api/v2",
+          "X-Forwarded-Proto": "http",
+          "X-Real-Ip": "127.0.0.1"
+        }
+      }
+    }
+  },
+  {
+    "name": "app.test /api inherits the host's list",
+    "request": {
+      "method": "GET",
+      "scheme": "http",
+      "host": "app.test",
+      "path": "/api/x",
+      "headers": {}
+    },
+    "expect": {
+      "status": 403,
+      "headers": {},
+      "body": "Forbidden"
+    }
+  },
+  {
+    "name": "app.test PathPrefix is a string prefix (/api/v2x matches /api/v2)",
+    "request": {
+      "method": "GET",
+      "scheme": "http",
+      "host": "app.test",
+      "path": "/api/v2x",
+      "headers": {}
+    },
+    "expect": {
+      "status": 200,
+      "headers": {},
+      "upstream": {
+        "name": "b",
+        "method": "GET",
+        "path": "/x",
+        "host": "app.test",
+        "headers": {
+          "X-Forwarded-For": "127.0.0.1",
+          "X-Forwarded-Host": "app.test",
+          "X-Forwarded-Port": "80",
+          "X-Forwarded-Prefix": "/api/v2",
+          "X-Forwarded-Proto": "http",
+          "X-Real-Ip": "127.0.0.1"
+        }
+      }
+    }
+  },
+  {
+    "name": "ip.test no credentials",
+    "request": {
+      "method": "GET",
+      "scheme": "http",
+      "host": "ip.test",
+      "path": "/",
+      "headers": {}
+    },
+    "expect": {
+      "status": 200,
+      "headers": {},
+      "upstream": {
+        "name": "a",
+        "method": "GET",
+        "path": "/",
+        "host": "ip.test",
+        "headers": {
+          "X-Forwarded-For": "127.0.0.1",
+          "X-Forwarded-Host": "ip.test",
+          "X-Forwarded-Port": "80",
+          "X-Forwarded-Proto": "http",
+          "X-Real-Ip": "127.0.0.1"
+        }
+      }
+    }
+  },
+  {
+    "name": "ip.test with X-Forwarded-For",
+    "request": {
+      "method": "GET",
+      "scheme": "http",
+      "host": "ip.test",
+      "path": "/",
+      "headers": {
+        "X-Forwarded-For": "1.2.3.4"
+      }
+    },
+    "expect": {
+      "status": 200,
+      "headers": {},
+      "upstream": {
+        "name": "a",
+        "method": "GET",
+        "path": "/",
+        "host": "ip.test",
+        "headers": {
+          "X-Forwarded-For": "127.0.0.1",
+          "X-Forwarded-Host": "ip.test",
+          "X-Forwarded-Port": "80",
+          "X-Forwarded-Proto": "http",
+          "X-Real-Ip": "127.0.0.1"
+        }
+      }
+    }
+  },
+  {
+    "name": "ip.test with X_Forwarded_For",
+    "request": {
+      "method": "GET",
+      "scheme": "http",
+      "host": "ip.test",
+      "path": "/",
+      "headers": {
+        "X_Forwarded_For": "1.2.3.4"
+      }
+    },
+    "expect": {
+      "status": 200,
+      "headers": {},
+      "upstream": {
+        "name": "a",
+        "method": "GET",
+        "path": "/",
+        "host": "ip.test",
+        "headers": {
+          "X-Forwarded-For": "127.0.0.1",
+          "X-Forwarded-Host": "ip.test",
+          "X-Forwarded-Port": "80",
+          "X-Forwarded-Proto": "http",
+          "X-Real-Ip": "127.0.0.1"
+        }
+      }
+    }
+  },
+  {
+    "name": "gone.test missing access list",
+    "request": {
+      "method": "GET",
+      "scheme": "http",
+      "host": "gone.test",
+      "path": "/",
+      "headers": {}
+    },
+    "expect": {
+      "status": 403,
+      "headers": {},
+      "body": "Forbidden"
+    }
+  },
+  {
+    "name": "x.wild.test",
+    "request": {
+      "method": "GET",
+      "scheme": "http",
+      "host": "x.wild.test",
+      "path": "/",
+      "headers": {}
+    },
+    "expect": {
+      "status": 200,
+      "headers": {},
+      "upstream": {
+        "name": "w",
+        "method": "GET",
+        "path": "/",
+        "host": "x.wild.test",
+        "headers": {
+          "X-Forwarded-For": "127.0.0.1",
+          "X-Forwarded-Host": "x.wild.test",
+          "X-Forwarded-Port": "80",
+          "X-Forwarded-Proto": "http",
+          "X-Real-Ip": "127.0.0.1"
+        }
+      }
+    }
+  },
+  {
+    "name": "x.wild.test location",
+    "request": {
+      "method": "GET",
+      "scheme": "http",
+      "host": "x.wild.test",
+      "path": "/very/long/location/path/z",
+      "headers": {}
+    },
+    "expect": {
+      "status": 200,
+      "headers": {},
+      "upstream": {
+        "name": "c",
+        "method": "GET",
+        "path": "/very/long/location/path/z",
+        "host": "x.wild.test",
+        "headers": {
+          "X-Forwarded-For": "127.0.0.1",
+          "X-Forwarded-Host": "x.wild.test",
+          "X-Forwarded-Port": "80",
+          "X-Forwarded-Proto": "http",
+          "X-Real-Ip": "127.0.0.1"
+        }
+      }
+    }
+  },
+  {
+    "name": "app.wild.test",
+    "request": {
+      "method": "GET",
+      "scheme": "http",
+      "host": "app.wild.test",
+      "path": "/",
+      "headers": {}
+    },
+    "expect": {
+      "status": 200,
+      "headers": {},
+      "upstream": {
+        "name": "a",
+        "method": "GET",
+        "path": "/",
+        "host": "app.wild.test",
+        "headers": {
+          "X-Forwarded-For": "127.0.0.1",
+          "X-Forwarded-Host": "app.wild.test",
+          "X-Forwarded-Port": "80",
+          "X-Forwarded-Proto": "http",
+          "X-Real-Ip": "127.0.0.1"
+        }
+      }
+    }
+  },
+  {
+    "name": "app.wild.test long location stays on the concrete host",
+    "request": {
+      "method": "GET",
+      "scheme": "http",
+      "host": "app.wild.test",
+      "path": "/very/long/location/path",
+      "headers": {}
+    },
+    "expect": {
+      "status": 200,
+      "headers": {},
+      "upstream": {
+        "name": "a",
+        "method": "GET",
+        "path": "/very/long/location/path",
+        "host": "app.wild.test",
+        "headers": {
+          "X-Forwarded-For": "127.0.0.1",
+          "X-Forwarded-Host": "app.wild.test",
+          "X-Forwarded-Port": "80",
+          "X-Forwarded-Proto": "http",
+          "X-Real-Ip": "127.0.0.1"
+        }
+      }
+    }
+  },
+  {
+    "name": "a.b.wild.test is two levels",
+    "request": {
+      "method": "GET",
+      "scheme": "http",
+      "host": "a.b.wild.test",
+      "path": "/",
+      "headers": {}
+    },
+    "expect": {
+      "status": 404,
+      "headers": {},
+      "body": "404 page not found\n"
+    }
+  },
+  {
+    "name": "old.test preserves the path",
+    "request": {
+      "method": "GET",
+      "scheme": "http",
+      "host": "old.test",
+      "path": "/a/b?c=d",
+      "headers": {}
+    },
+    "expect": {
+      "status": 301,
+      "headers": {
+        "Location": "https://new.test/a/b?c=d"
+      },
+      "body": "Moved Permanently"
+    }
+  },
+  {
+    "name": "temp.test is temporary and drops the path",
+    "request": {
+      "method": "GET",
+      "scheme": "http",
+      "host": "temp.test",
+      "path": "/x",
+      "headers": {}
+    },
+    "expect": {
+      "status": 302,
+      "headers": {
+        "Location": "https://new.test/landing"
+      },
+      "body": "Found"
+    }
+  },
+  {
+    "name": "https oldssl.own.com",
+    "request": {
+      "method": "GET",
+      "scheme": "https",
+      "host": "oldssl.own.com",
+      "sni": "oldssl.own.com",
+      "path": "/p?q=1",
+      "headers": {}
+    },
+    "expect": {
+      "status": 301,
+      "headers": {
+        "Location": "https://new.test"
+      },
+      "body": "Moved Permanently",
+      "cert_cn": "own.com"
+    }
+  },
+  {
+    "name": "http oldssl.own.com with path",
+    "request": {
+      "method": "GET",
+      "scheme": "http",
+      "host": "oldssl.own.com",
+      "path": "/p?q=1",
+      "headers": {}
+    },
+    "expect": {
+      "status": 301,
+      "headers": {
+        "Location": "https://new.test"
+      },
+      "body": "Moved Permanently"
+    }
+  },
+  {
+    "name": "site.test /big compressed",
+    "request": {
+      "method": "GET",
+      "scheme": "http",
+      "host": "site.test",
+      "path": "/big",
+      "headers": {
+        "Accept-Encoding": "gzip, br, zstd"
+      }
+    },
+    "expect": {
+      "status": 200,
+      "headers": {
+        "Content-Encoding": "gzip"
+      },
+      "upstream": {
+        "name": "s",
+        "method": "GET",
+        "path": "/big",
+        "host": "site.test",
+        "headers": {
+          "X-Forwarded-For": "127.0.0.1",
+          "X-Forwarded-Host": "site.test",
+          "X-Forwarded-Port": "80",
+          "X-Forwarded-Proto": "http",
+          "X-Real-Ip": "127.0.0.1"
+        }
+      }
+    }
+  },
+  {
+    "name": "site.test /small is not compressed",
+    "request": {
+      "method": "GET",
+      "scheme": "http",
+      "host": "site.test",
+      "path": "/small",
+      "headers": {
+        "Accept-Encoding": "gzip, br, zstd"
+      }
+    },
+    "expect": {
+      "status": 200,
+      "headers": {},
+      "upstream": {
+        "name": "s",
+        "method": "GET",
+        "path": "/small",
+        "host": "site.test",
+        "headers": {
+          "X-Forwarded-For": "127.0.0.1",
+          "X-Forwarded-Host": "site.test",
+          "X-Forwarded-Port": "80",
+          "X-Forwarded-Proto": "http",
+          "X-Real-Ip": "127.0.0.1"
+        }
+      }
+    }
+  },
+  {
+    "name": "site.test /big gzip only",
+    "request": {
+      "method": "GET",
+      "scheme": "http",
+      "host": "site.test",
+      "path": "/big",
+      "headers": {
+        "Accept-Encoding": "gzip"
+      }
+    },
+    "expect": {
+      "status": 200,
+      "headers": {
+        "Content-Encoding": "gzip"
+      },
+      "upstream": {
+        "name": "s",
+        "method": "GET",
+        "path": "/big",
+        "host": "site.test",
+        "headers": {
+          "X-Forwarded-For": "127.0.0.1",
+          "X-Forwarded-Host": "site.test",
+          "X-Forwarded-Port": "80",
+          "X-Forwarded-Proto": "http",
+          "X-Real-Ip": "127.0.0.1"
+        }
+      }
+    }
+  },
+  {
+    "name": "site.test /big without Accept-Encoding",
+    "request": {
+      "method": "GET",
+      "scheme": "http",
+      "host": "site.test",
+      "path": "/big",
+      "headers": {}
+    },
+    "expect": {
+      "status": 200,
+      "headers": {},
+      "upstream": {
+        "name": "s",
+        "method": "GET",
+        "path": "/big",
+        "host": "site.test",
+        "headers": {
+          "X-Forwarded-For": "127.0.0.1",
+          "X-Forwarded-Host": "site.test",
+          "X-Forwarded-Port": "80",
+          "X-Forwarded-Proto": "http",
+          "X-Real-Ip": "127.0.0.1"
+        }
+      }
+    }
+  },
+  {
+    "name": "tls.test upstream with skip_tls_verify",
+    "request": {
+      "method": "GET",
+      "scheme": "http",
+      "host": "tls.test",
+      "path": "/t?u=1",
+      "headers": {}
+    },
+    "expect": {
+      "status": 200,
+      "headers": {},
+      "upstream": {
+        "name": "tls",
+        "method": "GET",
+        "path": "/t?u=1",
+        "host": "tls.test",
+        "headers": {
+          "X-Forwarded-For": "127.0.0.1",
+          "X-Forwarded-Host": "tls.test",
+          "X-Forwarded-Port": "80",
+          "X-Forwarded-Proto": "http",
+          "X-Real-Ip": "127.0.0.1"
+        }
+      }
+    }
+  }
+]
