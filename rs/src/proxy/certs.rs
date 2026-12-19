@@ -26,6 +26,7 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 use x509_parser::extensions::GeneralName;
 use x509_parser::prelude::{FromDer, X509Certificate};
+use x509_parser::x509::SubjectPublicKeyInfo;
 
 use crate::proxy::route::CustomCert;
 use crate::store::go_time::GoTime;
@@ -103,17 +104,41 @@ fn parse_der(der: &[u8]) -> Option<(ParsedCert, Vec<u8>)> {
 
 /// Mirrors Go's `tls.X509KeyPair` errors; returns the leaf's fields.
 pub fn check_key_pair(cert_pem: &str, key_pem: &str) -> Result<ParsedCert, String> {
-    let chain = chain_from_pem(cert_pem).map_err(|_| "tls: failed to find any PEM data in certificate input".to_string())?;
-    let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).map_err(|e| match e {
-        rustls::pki_types::pem::Error::NoItemsFound => "tls: failed to find any PEM data in key input".to_string(),
+    let chain = chain_from_pem(cert_pem).map_err(|_| match section_kinds(cert_pem).as_slice() {
+        [] => "tls: failed to find any PEM data in certificate input".to_string(),
+        [K::PrivateKey | K::RsaPrivateKey | K::EcPrivateKey] => {
+            "tls: failed to find certificate PEM data in certificate input, but did find a private key; PEM inputs may have been switched".to_string()
+        }
+        other => format!("tls: failed to find \"CERTIFICATE\" PEM block in certificate input after skipping PEM blocks of the following types: {other:?}"),
+    })?;
+    let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).map_err(|e| match (e, section_kinds(key_pem).as_slice()) {
+        (rustls::pki_types::pem::Error::NoItemsFound, []) => "tls: failed to find any PEM data in key input".to_string(),
+        (rustls::pki_types::pem::Error::NoItemsFound, [K::Certificate]) => {
+            "tls: found a certificate rather than a key in the PEM for the private key".to_string()
+        }
+        (rustls::pki_types::pem::Error::NoItemsFound, other) => format!(
+            "tls: failed to find PEM block with type ending in \"PRIVATE KEY\" in key input after skipping PEM blocks of the following types: {other:?}"
+        ),
         _ => "tls: failed to parse private key".to_string(),
     })?;
     let (parsed, spki) = parse_der(&chain[0]).ok_or("tls: failed to parse certificate")?;
     let signer = any_supported_type(&key).map_err(|_| "tls: failed to parse private key".to_string())?;
-    match signer.public_key() {
-        Some(p) if p.as_ref() == spki.as_slice() => Ok(parsed),
-        _ => Err("tls: private key does not match public key".into()),
+    let Some(public) = signer.public_key() else { return Err("tls: private key does not match public key".into()) };
+    if public.as_ref() == spki.as_slice() {
+        return Ok(parsed);
     }
+    let alg = |der: &[u8]| SubjectPublicKeyInfo::from_der(der).ok().map(|(_, s)| s.algorithm.algorithm.to_id_string());
+    if alg(public.as_ref()) != alg(&spki) {
+        return Err("tls: private key type does not match public key type".into());
+    }
+    Err("tls: private key does not match public key".into())
+}
+
+use rustls::pki_types::pem::SectionKind as K;
+
+/// The kinds of PEM sections in a text, in order.
+fn section_kinds(pem: &str) -> Vec<K> {
+    <(K, Vec<u8>)>::pem_slice_iter(pem.as_bytes()).filter_map(|r| r.ok().map(|(k, _)| k)).collect()
 }
 
 fn chain_from_pem(pem: &str) -> Result<Vec<CertificateDer<'static>>, rustls::pki_types::pem::Error> {
@@ -194,7 +219,9 @@ impl CertStore {
             let entry = Arc::new(Entry { key: Arc::new(ck), info: parsed.info });
             for n in declared.iter().chain(&parsed.dns_names) {
                 let n = normalize_sni(n);
-                if n.is_empty() || (!custom && by_name.contains_key(&n)) {
+                // Custom always wins; among ACME entries the one expiring last does.
+                let newer = by_name.get(&n).is_none_or(|old| custom || entry.info.not_after > old.info.not_after);
+                if n.is_empty() || !newer {
                     continue;
                 }
                 by_name.insert(n, entry.clone());
@@ -296,12 +323,24 @@ impl AcmeJson {
 
     /// Writes with mode 0600 through a temporary file and a rename.
     pub fn save(&self, path: &Path) -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
         let tmp = path.with_extension("json.tmp");
         let data = serde_json::to_vec_pretty(&self.root)?;
-        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
-        f.write_all(&data)?;
-        f.sync_all()?;
-        std::fs::rename(&tmp, path).with_context(|| format!("write {}", path.display()))
+        let _ = std::fs::remove_file(&tmp);
+        let write = || -> std::io::Result<()> {
+            let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+            f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            f.write_all(&data)?;
+            f.sync_all()?;
+            std::fs::rename(&tmp, path)?;
+            std::fs::File::open(dir)?.sync_all()
+        };
+        write().map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            anyhow::Error::new(e).context(format!("write {}", path.display()))
+        })
     }
 }
 
@@ -343,7 +382,10 @@ impl CertTracker {
         for c in acme {
             let Some(p) = parse_cert_pem(&c.chain_pem) else { continue };
             for n in std::iter::once(&c.main).chain(&c.sans).chain(&p.dns_names) {
-                certs.insert(n.to_lowercase(), p.info.clone());
+                let slot = certs.entry(n.to_lowercase()).or_insert_with(|| p.info.clone());
+                if p.info.not_after > slot.not_after {
+                    *slot = p.info.clone();
+                }
             }
         }
         certs.extend(custom.iter().map(|(k, v)| (k.to_lowercase(), v.clone())));
@@ -524,6 +566,68 @@ mod tests {
         assert_eq!(check_key_pair(&fx("own.crt"), bad).unwrap_err(), "tls: failed to parse private key");
         let nd = check_key_pair(&fx("nodomain.crt"), &fx("nodomain.key")).unwrap();
         assert!(nd.dns_names.is_empty() && nd.subject_cn.is_empty());
+    }
+
+    fn stored(resolver: &str, crt: &str, key: &str) -> StoredCert {
+        StoredCert { resolver: resolver.into(), main: "own.com".into(), sans: vec![], chain_pem: fx(crt), key_pem: fx(key) }
+    }
+
+    fn generated(resolver: &str, until_year: i32) -> StoredCert {
+        let mut params = rcgen::CertificateParams::new(vec!["app.test".to_string()]).unwrap();
+        params.not_before = rcgen::date_time_ymd(2019, 1, 1);
+        params.not_after = rcgen::date_time_ymd(until_year, 1, 1);
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        StoredCert { resolver: resolver.into(), main: "app.test".into(), sans: vec![], chain_pem: cert.pem(), key_pem: key.serialize_pem() }
+    }
+
+    #[test]
+    fn latest_acme_cert_wins() {
+        let now: DateTime<Utc> = "2026-10-20T12:00:00Z".parse().unwrap();
+        // A stale DNS-01 certificate (resolver sorts first) and a current HTTP-01 one.
+        let (old, new) = (generated("dns-x", 2020), generated("letsencrypt", 2040));
+        for list in [[old.clone(), new.clone()], [new.clone(), old.clone()]] {
+            let store = CertStore::new();
+            store.replace(&[], &list);
+            assert_eq!(leaf(&store.lookup(Some("app.test"))), CertificateDer::from_pem_slice(new.chain_pem.as_bytes()).unwrap().as_ref());
+            assert_eq!(store.covering(&["app.test".into()]).unwrap().not_after.format("%Y").to_string(), "2040");
+            let st = &CertTracker::default().status(&list, &["app.test".into()], now, &HashMap::new())[0];
+            assert_eq!(st.status, CERT_VALID);
+        }
+    }
+
+    #[test]
+    fn exact_beats_wildcard_and_custom_beats_acme() {
+        let store = CertStore::new();
+        let wild = custom(&["*.own.com"], "rsa.crt", "rsa.key");
+        let exact = custom(&["x.own.com"], "own.crt", "own.key");
+        store.replace(&[exact, wild], &[]);
+        assert_eq!(leaf(&store.lookup(Some("x.own.com"))), CertificateDer::from_pem_slice(fx("own.crt").as_bytes()).unwrap().as_ref());
+        assert_eq!(leaf(&store.lookup(Some("y.own.com"))), CertificateDer::from_pem_slice(fx("rsa.crt").as_bytes()).unwrap().as_ref());
+        // The same name from ACME and as a custom certificate: custom is served.
+        store.replace(&[custom(&["own.com"], "own.crt", "own.key")], &[stored("letsencrypt", "rsa.crt", "rsa.key")]);
+        let own = CertificateDer::from_pem_slice(fx("own.crt").as_bytes()).unwrap();
+        assert_eq!(leaf(&store.lookup(Some("own.com"))), own.as_ref());
+    }
+
+    #[test]
+    fn key_pair_swapped_and_type_errors() {
+        assert!(check_key_pair(&fx("own.key"), &fx("own.crt")).unwrap_err().ends_with("PEM inputs may have been switched"));
+        assert_eq!(check_key_pair(&fx("own.crt"), &fx("own.crt")).unwrap_err(), "tls: found a certificate rather than a key in the PEM for the private key");
+        assert_eq!(check_key_pair(&fx("own.crt"), &fx("rsa.key")).unwrap_err(), "tls: private key type does not match public key type");
+    }
+
+    #[test]
+    fn save_creates_dir_and_replaces_stale_tmp() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("traefik/acme.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path.with_extension("json.tmp"), "stale").unwrap();
+        AcmeJson::default().save(&path).unwrap();
+        assert!(!path.with_extension("json.tmp").exists());
+        let fresh = dir.path().join("new/traefik/acme.json");
+        AcmeJson::default().save(&fresh).unwrap();
+        assert!(fresh.exists());
     }
 
     #[test]
