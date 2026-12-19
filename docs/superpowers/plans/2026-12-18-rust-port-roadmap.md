@@ -26,3 +26,12 @@ Each phase is its own plan, written when the previous one is done, and ends with
 | 7 | Replace Traefik with an in-process proxy | new | — |
 
 After phase 6: switch the Dockerfile to the Rust binary (static musl on `scratch`, amd64 + arm64), release, and delete the Go code.
+
+## Carried from phase 1
+
+Phase 1 is done (`rs/`, 69 tests). Items left for later phases:
+
+- **Phase 2:** the session cookie name and `Secure` flag must follow the Traefik supervisor as in Go (`sessionCookieName`/`cookieSecure`); today they follow `X-Forwarded-Proto` (`shortcut:` comment in `rs/src/api/session.rs`). Rename `secrets::Box` before it spreads. Decide trailing-slash routes once (chi accepts `/x/`; likely a NormalizePath layer). Every new time column uses `GoTime`.
+- **Phase 6:** `reset-2fa` CLI subcommand (`two_factor::reset_2fa` exists); `DOCKFLY_LOG_LEVEL`; `LoginInput` should accept `name`/`setup_token` like Go if the CLI or MCP sends them.
+- **Before the Dockerfile switch:** run Go v0.9.0 once against a fixture copy that Rust has written to (downgrade check); build and test the arm64 image; CI must build `web/dist` before `cargo test`.
+- **Known differences kept:** idle keep-alive connections close after 10 s (Go: 2 min); DB errors on session lookup answer 500 (Go: 401); `JsonBody` is stricter than Go's decoder (case-sensitive names, no trailing data, no `null` strings); no `X-RateLimit-*` headers.
