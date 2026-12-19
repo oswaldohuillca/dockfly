@@ -5,7 +5,10 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1"
+include_dir = "0.7.4"
 ipnet = "2"
+sea-orm = { version = "2", default-features = false, features = ["macros", "sqlx-sqlite", "runtime-tokio", "with-chrono"] }
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros"] }
 
 [profile.release]
 lto = true
@@ -13,3 +16,6 @@ codegen-units = 1
 strip = true
 panic = "abort"
 opt-level = "s"
+
+[dev-dependencies]
+tempfile = "3.27.0"
