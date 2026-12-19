@@ -1,5 +1,6 @@
 pub mod entities;
 pub mod migrate;
+mod users;
 
 use std::path::Path;
 
@@ -8,6 +9,7 @@ use sea_orm::DatabaseConnection;
 use sea_orm::SqlxSqliteConnector;
 use sea_orm::sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 
+pub use users::recovery_codes;
 pub use entities::{api_token, setting, user};
 
 pub struct Store {

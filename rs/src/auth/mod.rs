@@ -27,8 +27,13 @@ impl std::fmt::Display for InvalidSession {
 
 impl std::error::Error for InvalidSession {}
 
-pub fn hash_password(password: &str) -> String {
-    bcrypt::hash(password, BCRYPT_COST).expect("bcrypt hashing does not fail")
+/// Like Go's `GenerateFromPassword`, fails on passwords over 72 bytes instead of truncating them
+/// (the crate's own `non_truncating_hash` also rejects 72, which Go accepts).
+pub fn hash_password(password: &str) -> Result<String, bcrypt::BcryptError> {
+    if password.len() > 72 {
+        return Err(bcrypt::BcryptError::Truncation(password.len()));
+    }
+    bcrypt::hash(password, BCRYPT_COST)
 }
 
 pub fn check_password(hash: &str, password: &str) -> bool {
@@ -39,7 +44,7 @@ pub fn check_password(hash: &str, password: &str) -> bool {
 /// when the user does not exist. Computed on first use.
 pub fn dummy_hash() -> &'static str {
     static H: OnceLock<String> = OnceLock::new();
-    H.get_or_init(|| hash_password("dockfly-dummy-password"))
+    H.get_or_init(|| hash_password("dockfly-dummy-password").expect("short password"))
 }
 
 fn unix(t: SystemTime) -> i64 {
@@ -156,7 +161,9 @@ mod tests {
 
     #[test]
     fn passwords() {
-        let h = hash_password("pw");
+        let h = hash_password("pw").unwrap();
+        assert!(hash_password(&"p".repeat(72)).is_ok());
+        assert!(hash_password(&"p".repeat(73)).is_err());
         assert!(check_password(&h, "pw"));
         assert!(!check_password(&h, "other"));
         assert!(!check_password("not a hash", "pw"));

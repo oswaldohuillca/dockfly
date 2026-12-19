@@ -1,16 +1,25 @@
 //! The HTTP API: router, shared state and middleware chain.
 
+pub mod auth_layer;
 pub mod errors;
 pub mod json;
 pub mod middleware;
+pub mod rate_limit;
+pub mod session;
+mod setup_token;
+pub mod two_factor;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use axum::Router;
 use axum::middleware::{from_fn, from_fn_with_state};
-use axum::routing::any;
+use axum::handler::Handler;
+use axum::routing::{any, get, post};
 use tower_http::catch_panic::CatchPanicLayer;
+
+use rate_limit::{Failures, RateLimit};
 
 use crate::auth::Signer;
 use crate::config::Config;
@@ -26,6 +35,14 @@ pub struct AppState {
     pub signer: Arc<Signer>,
     pub secrets: Arc<secrets::Box>,
     pub config: Arc<Config>,
+    /// The setup code; empty when none is required.
+    setup_token: Arc<Mutex<String>>,
+    /// Serializes the initial setup.
+    setup_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Wrong passwords per email.
+    login_fail: Arc<Failures<String>>,
+    /// Wrong 2FA codes per user.
+    mfa_fail: Arc<Failures<i64>>,
 }
 
 impl AppState {
@@ -40,6 +57,10 @@ impl AppState {
                 &config.data_dir.join("encryption.key"),
             )?),
             config: Arc::new(config),
+            setup_token: Arc::default(),
+            setup_lock: Arc::default(),
+            login_fail: Arc::default(),
+            mfa_fail: Arc::default(),
         })
     }
 }
@@ -52,8 +73,36 @@ pub fn router(state: AppState) -> Router {
 
 /// `router` plus extra `/api` routes (a hook for tests; production routes are added below).
 pub fn router_with(state: AppState, extra: Router<AppState>) -> Router {
+    router_with_authed(state, extra, Router::new())
+}
+
+/// Like `router_with`, with a second set of extra routes behind the session/role checks.
+pub fn router_with_authed(state: AppState, extra: Router<AppState>, authed_extra: Router<AppState>) -> Router {
+    // Each group keeps its own counter: the second login step doesn't burn
+    // through the password's attempts.
+    let limiter = || from_fn_with_state(RateLimit::per_ip(10, Duration::from_secs(60)), rate_limit::limit);
+    let (auth_limit, mfa_limit, account_limit) = (limiter(), limiter(), limiter());
+
+    let public = Router::new()
+        .route("/setup", get(session::setup_status).post(session::setup.layer(auth_limit.clone())))
+        .route("/auth/login", post(session::login.layer(auth_limit)))
+        .route("/auth/login/2fa", post(two_factor::login_2fa.layer(mfa_limit)))
+        .route("/auth/logout", post(session::logout));
+
+    // Routes that require a session or an API token.
+    let authed = authed_extra
+        .route("/auth/me", get(session::me))
+        .route("/auth/2fa", get(two_factor::get))
+        .route("/auth/2fa/setup", post(two_factor::setup.layer(account_limit.clone())))
+        .route("/auth/2fa/enable", post(two_factor::enable.layer(account_limit.clone())))
+        .route("/auth/2fa/disable", post(two_factor::disable.layer(account_limit.clone())))
+        .route("/auth/2fa/recovery-codes", post(two_factor::regenerate_recovery_codes.layer(account_limit)))
+        .layer(from_fn(auth_layer::authorize))
+        .layer(from_fn_with_state(state.clone(), auth_layer::require_auth));
+
     let api = extra
-        // Routes are added here by later tasks.
+        .merge(public)
+        .merge(authed)
         .fallback(middleware::not_found)
         .method_not_allowed_fallback(middleware::method_not_allowed)
         .layer(from_fn(middleware::json_only))

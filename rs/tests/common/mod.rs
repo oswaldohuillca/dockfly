@@ -18,28 +18,47 @@ pub struct TestApp {
 
 /// Starts the app on 127.0.0.1:0 over a fresh temp data dir.
 pub async fn start() -> TestApp {
-    start_with(|_| {}, axum::Router::new()).await
+    start_with(|_| {}, axum::Router::new(), axum::Router::new(), false).await
 }
 
 /// Same, with extra `/api` routes (e.g. one that panics).
 pub async fn start_with_routes(extra: axum::Router<AppState>) -> TestApp {
-    start_with(|_| {}, extra).await
+    start_with(|_| {}, extra, axum::Router::new(), false).await
+}
+
+/// Same, with routes behind the session/role checks and public ones.
+pub async fn start_with_authed_routes(
+    public: axum::Router<AppState>,
+    authed: axum::Router<AppState>,
+) -> TestApp {
+    start_with(|_| {}, public, authed, false).await
+}
+
+/// Same as `start`, but a fresh install that requires the setup code (written to `<dir>/setup-token`).
+pub async fn start_with_setup_token() -> TestApp {
+    start_with(|_| {}, axum::Router::new(), axum::Router::new(), true).await
 }
 
 /// Same, but the data dir starts as a copy of the Go v0.9.0 fixture.
 pub async fn start_seeded() -> TestApp {
-    start_with(
-        |dir| {
-            for f in ["dockfly.db", "secret.key", "encryption.key"] {
-                std::fs::copy(Path::new(FIXTURE).join(f), dir.join(f)).unwrap();
-            }
-        },
-        axum::Router::new(),
-    )
-    .await
+    start_seeded_with_authed_routes(axum::Router::new()).await
 }
 
-async fn start_with(seed: impl FnOnce(&Path), extra: axum::Router<AppState>) -> TestApp {
+pub async fn start_seeded_with_authed_routes(authed: axum::Router<AppState>) -> TestApp {
+    let seed = |dir: &Path| {
+        for f in ["dockfly.db", "secret.key", "encryption.key"] {
+            std::fs::copy(Path::new(FIXTURE).join(f), dir.join(f)).unwrap();
+        }
+    };
+    start_with(seed, axum::Router::new(), authed, false).await
+}
+
+async fn start_with(
+    seed: impl FnOnce(&Path),
+    extra: axum::Router<AppState>,
+    authed: axum::Router<AppState>,
+    setup_token: bool,
+) -> TestApp {
     let dir = tempfile::tempdir().unwrap();
     seed(dir.path());
     let cfg = Config {
@@ -48,7 +67,11 @@ async fn start_with(seed: impl FnOnce(&Path), extra: axum::Router<AppState>) -> 
         listen: "127.0.0.1:0".parse().unwrap(),
         trusted_proxies: vec![],
     };
-    let app = api::router_with(AppState::open(cfg).await.unwrap(), extra);
+    let state = AppState::open(cfg).await.unwrap();
+    if setup_token {
+        state.prepare_setup_token().await.unwrap();
+    }
+    let app = api::router_with_authed(state, extra, authed);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {

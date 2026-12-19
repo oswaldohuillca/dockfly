@@ -61,6 +61,12 @@ pub const UNAUTHENTICATED: ApiError =
 pub const INVALID_API_TOKEN: ApiError =
     ApiError::new(StatusCode::UNAUTHORIZED, "invalid_api_token", "Invalid, expired or revoked API token");
 pub const INVALID_ID: ApiError = ApiError::new(StatusCode::BAD_REQUEST, "invalid_id", "Invalid ID");
+/// Logs an unexpected failure and hides it behind a generic 500.
+pub fn internal(err: impl std::fmt::Display) -> ApiError {
+    tracing::error!(error = %err, "internal error");
+    INTERNAL
+}
+
 /// Wraps errors with no code of their own (Docker, GitHub...); callers pick the status.
 pub const UNEXPECTED: ApiError = ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "unexpected_error", "{detail}");
 

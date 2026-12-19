@@ -17,7 +17,15 @@ async fn main() {
 async fn run() -> Result<()> {
     let config = Config::from_env()?;
     let listen = config.listen;
-    let app = api::router(AppState::open(config).await?);
+    let setup_file = config.data_dir.join("setup-token");
+    let state = AppState::open(config).await?;
+    // Fresh install: creating the administrator requires this code, which only
+    // someone with access to the server can see.
+    let token = state.prepare_setup_token().await.context("preparing the setup code")?;
+    if !token.is_empty() {
+        tracing::warn!(also_in = %setup_file.display(), "fresh install: use the setup code {token} to create the administrator");
+    }
+    let app = api::router(state);
     let listener = tokio::net::TcpListener::bind(listen)
         .await
         .with_context(|| format!("listening on {listen}"))?;
