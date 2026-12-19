@@ -30,8 +30,7 @@ async fn api_tokens() {
     let authed = axum::Router::new()
         .route("/sites", get(|| async { "[]" }))
         .route("/sites/{id}", get(|| async { "{}" }))
-        .route("/sites/{id}/builds", post(|| async { "{}" }))
-        .route("/proxy-hosts", post(|| async { "{}" }));
+        .route("/sites/{id}/builds", post(|| async { "{}" }));
     let app = common::start_with_authed_routes(axum::Router::new(), authed).await;
     let admin = anon();
     send(&admin, &app, Method::POST, "/api/setup", ADMIN, None).await;

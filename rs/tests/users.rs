@@ -28,7 +28,6 @@ async fn send(c: &Client, app: &common::TestApp, m: Method, path: &str, body: &s
 /// Stand-ins for routes later tasks add.
 fn authed_routes() -> axum::Router<dockfly::api::AppState> {
     axum::Router::new()
-        .route("/proxy-hosts", get(|| async { "[]" }).post(|| async { "{}" }))
         .route("/sites", get(|| async { "[]" }).post(|| async { "{}" }))
         .route("/sites/{id}", get(|| async { "{}" }).put(|| async { "{}" }))
         .route("/backup", get(|| async { "{}" }))

@@ -168,20 +168,23 @@ async fn go_routes_work_at_startup() {
     assert!(location(&head).starts_with("https://app.example.com"), "{head}");
 }
 
-// shortcut: hosts are created through the store until Task 11 adds `POST /api/proxy-hosts`; switch then.
 #[tokio::test]
 async fn api_changes_route_live() {
     let app = common::start_configured(|c| c.proxy = true).await;
+    let (cookie, _) = setup(&app, false).await;
+    let api = |m: reqwest::Method, path: &str| {
+        reqwest::Client::new().request(m, format!("{}{path}", app.base)).header(COOKIE, &cookie)
+    };
     let up = echo().await;
     assert_eq!(get(app.http_port, "live.test").await.0, 404);
-    let mut h = host("live.test", up, false);
-    app.state.store.create_proxy_host(&mut h).await.unwrap();
-    app.state.apply().await.unwrap();
+    let body = json!({"domains": ["live.test"], "target_type": "external", "forward_host": "127.0.0.1", "forward_port": up});
+    let r = api(reqwest::Method::POST, "/api/proxy-hosts").json(&body).send().await.unwrap();
+    assert_eq!(r.status(), 201);
     let (code, raw) = get(app.http_port, "live.test").await;
     assert_eq!(code, 200);
     assert!(raw.ends_with("echo"), "{raw}");
-    app.state.store.delete_proxy_host(h.id).await.unwrap();
-    app.state.apply().await.unwrap();
+    let r = api(reqwest::Method::DELETE, "/api/proxy-hosts/1").send().await.unwrap();
+    assert_eq!(r.status(), 204);
     assert_eq!(get(app.http_port, "live.test").await.0, 404);
 }
 

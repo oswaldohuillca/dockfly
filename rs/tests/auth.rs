@@ -40,7 +40,6 @@ async fn get_json(app: &common::TestApp, path: &str) -> (StatusCode, Value) {
 
 fn authed_routes() -> axum::Router<dockfly::api::AppState> {
     axum::Router::new()
-        .route("/proxy-hosts", get(|| async { "[]" }))
         .route("/sites", get(|| async { "[]" }).post(|| async { "{}" }))
 }
 
