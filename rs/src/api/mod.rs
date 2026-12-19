@@ -148,7 +148,16 @@ pub fn router_with_authed(state: AppState, extra: Router<AppState>, authed_extra
     let authed = collection(authed, "/tokens", get(tokens::list).post(tokens::create));
     let authed = collection(authed, "/users", get(users::list).post(users::invite));
     // Proxy hosts, access lists and redirects (`proxy_hosts`, `access_lists`, `redirects`) go here.
-    // Certificates, DNS providers and streams (`certificates`, `streams`) go here.
+    // Certificates, DNS providers and streams.
+    let authed = collection(authed, "/dns-providers", get(certificates::list_dns_providers).put(certificates::save_dns_provider));
+    let authed = collection(authed, "/custom-certificates", get(certificates::list_custom).post(certificates::upload_custom));
+    let authed = collection(authed, "/streams", get(streams::list).post(streams::create));
+    let authed = authed
+        .route("/certificates", get(certificates::status))
+        .route("/dns-providers/catalog", get(certificates::catalog))
+        .route("/dns-providers/{id}", delete(certificates::delete_dns_provider))
+        .route("/custom-certificates/{id}", delete(certificates::delete_custom))
+        .route("/streams/{id}", put(streams::update).delete(streams::remove));
     let authed = authed
         .route("/status", get(apply::status))
         .route("/auth/me", get(session::me))
