@@ -1,0 +1,8 @@
+# Build and test toolchain for the Rust crate: cmake (pingora's zlib-ng),
+# musl for static binaries, clippy and rustfmt.
+FROM rust:1
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends cmake musl-tools python3 \
+ && rm -rf /var/lib/apt/lists/* \
+ && rustup component add clippy rustfmt \
+ && rustup target add x86_64-unknown-linux-musl
