@@ -1,0 +1,30 @@
+# syntax=docker/dockerfile:1
+# Build from the repo root: docker build -f rs/Dockerfile -t dockfly-rs .
+# The crate embeds ../web/dist and ../internal/store/migrations, so it needs the whole tree.
+
+# --- 1. Frontend ---
+FROM node:24-alpine AS web
+WORKDIR /src/web
+COPY web/package.json web/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY web/ ./
+RUN npm run build
+
+# --- 2. Backend (static musl binary with the panel embedded) ---
+FROM rust:1-alpine AS api
+RUN apk add --no-cache musl-dev
+WORKDIR /src
+COPY internal/store/migrations ./internal/store/migrations
+COPY --from=web /src/web/dist ./web/dist
+COPY rs ./rs
+WORKDIR /src/rs
+RUN cargo build --release --locked
+
+# --- 3. Final image ---
+FROM scratch
+COPY --from=api /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
+COPY --from=api /src/rs/target/release/dockfly /usr/local/bin/dockfly
+ENV DOCKFLY_DATA_DIR=/data
+VOLUME /data
+EXPOSE 81
+ENTRYPOINT ["/usr/local/bin/dockfly"]
