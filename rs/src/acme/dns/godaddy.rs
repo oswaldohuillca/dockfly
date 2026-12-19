@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 
-use super::{DnsApi, json_message, need, relative, send, url, zone_candidates};
+use super::{DnsApi, RECORD_LOCK, json_message, need, relative, send, url, zone_candidates};
 
 pub struct GoDaddy {
     auth: String,
@@ -50,6 +50,7 @@ impl GoDaddy {
 #[async_trait]
 impl DnsApi for GoDaddy {
     async fn set_txt(&self, fqdn: &str, value: &str) -> anyhow::Result<()> {
+        let _guard = RECORD_LOCK.lock().await;
         let domain = self.domain(fqdn).await?;
         let path = format!("/v1/domains/{domain}/records/TXT/{}", relative(fqdn, &domain));
         let mut values = self.values(&path).await?;
@@ -66,6 +67,7 @@ impl DnsApi for GoDaddy {
     }
 
     async fn remove_txt(&self, fqdn: &str, value: &str) -> anyhow::Result<()> {
+        let _guard = RECORD_LOCK.lock().await;
         let domain = self.domain(fqdn).await?;
         let path = format!("/v1/domains/{domain}/records/TXT/{}", relative(fqdn, &domain));
         let mut values = self.values(&path).await?;

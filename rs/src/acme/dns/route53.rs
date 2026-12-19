@@ -10,14 +10,16 @@ use hmac::{Hmac, KeyInit, Mac};
 use regex::Regex;
 use sha2::{Digest, Sha256};
 
-use super::{DnsApi, need, send, url, zone_candidates};
+use super::{DnsApi, RECORD_LOCK, need, send, url, zone_candidates};
 
+// Route 53 is global and only accepts the us-east-1 signing scope (AWS SDKs ignore the configured region for it),
+// so `AWS_REGION` is accepted for catalog compatibility but not used.
+const REGION: &str = "us-east-1";
 const NS: &str = "https://route53.amazonaws.com/doc/2013-04-01/";
 
 pub struct Route53 {
     access_key: String,
     secret_key: String,
-    region: String,
     zone_id: Option<String>,
     pub base_url: String,
     http: reqwest::Client,
@@ -41,6 +43,11 @@ fn signature(secret: &str, amz_date: &str, region: &str, service: &str, canonica
     HEXLOWER.encode(&hmac(&k, &to_sign))
 }
 
+/// SigV4 percent-encoding: everything but unreserved characters.
+fn enc(s: &str) -> String {
+    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
 fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
@@ -61,7 +68,6 @@ impl Route53 {
         Ok(Self {
             access_key: need(env, "AWS_ACCESS_KEY_ID")?,
             secret_key: need(env, "AWS_SECRET_ACCESS_KEY")?,
-            region: opt("AWS_REGION").unwrap_or_else(|| "us-east-1".into()),
             zone_id: opt("AWS_HOSTED_ZONE_ID"),
             base_url: "https://route53.amazonaws.com".into(),
             http,
@@ -78,20 +84,21 @@ impl Route53 {
         };
         let amz_date = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
         let payload_hash = HEXLOWER.encode(&Sha256::digest(body.as_bytes()));
-        // The query is already percent-encoded by `url`; SigV4 wants it sorted by name.
-        let mut query: Vec<&str> = parsed.query().unwrap_or("").split('&').filter(|s| !s.is_empty()).collect();
-        query.sort_unstable();
+        // SigV4 wants the encoded query sorted by name, then by value.
+        let mut query: Vec<(String, String)> = parsed.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+        query.sort();
+        let query: Vec<String> = query.iter().map(|(k, v)| format!("{}={}", enc(k), enc(v))).collect();
         let canonical = format!(
             "{method}\n{}\n{}\nhost:{host}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n\nhost;x-amz-content-sha256;x-amz-date\n{payload_hash}",
             parsed.path(),
             query.join("&")
         );
-        let sig = signature(&self.secret_key, &amz_date, &self.region, "route53", &canonical);
+        let sig = signature(&self.secret_key, &amz_date, REGION, "route53", &canonical);
         let auth = format!(
             "AWS4-HMAC-SHA256 Credential={}/{}/{}/route53/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature={sig}",
             self.access_key,
             &amz_date[..8],
-            self.region
+            REGION
         );
         let mut req = self.http.request(method, full).header("x-amz-date", &amz_date).header("x-amz-content-sha256", &payload_hash).header("Authorization", auth);
         if !body.is_empty() {
@@ -111,12 +118,10 @@ impl Route53 {
         }
         let re = Regex::new(r"<HostedZone><Id>/hostedzone/([^<]+)</Id><Name>([^<]+)</Name>.*?<PrivateZone>(\w+)</PrivateZone>").unwrap();
         for cand in zone_candidates(fqdn) {
-            let xml = self.call(reqwest::Method::GET, "/2013-04-01/hostedzonesbyname", &[("dnsname", &cand), ("maxitems", "1")], "").await?;
+            let xml = self.call(reqwest::Method::GET, "/2013-04-01/hostedzonesbyname", &[("dnsname", &cand), ("maxitems", "100")], "").await?;
             // The listing starts at the first zone at or after `dnsname`: it must be that exact, public zone.
-            if let Some(c) = re.captures(&xml)
-                && c[2].trim_end_matches('.') == cand
-                && &c[3] == "false"
-            {
+            // The listing may start with other zones, and a private zone of the same name is not ours to use.
+            if let Some(c) = re.captures_iter(&xml).find(|c| c[2].trim_end_matches('.') == cand && &c[3] == "false") {
                 return Ok(c[1].to_string());
             }
         }
@@ -138,7 +143,7 @@ impl Route53 {
         let body = format!(
             r#"<?xml version="1.0" encoding="UTF-8"?><ChangeResourceRecordSetsRequest xmlns="{NS}"><ChangeBatch><Changes><Change><Action>{action}</Action><ResourceRecordSet><Name>{fqdn}.</Name><Type>TXT</Type><TTL>{ttl}</TTL><ResourceRecords>{records}</ResourceRecords></ResourceRecordSet></Change></Changes></ChangeBatch></ChangeResourceRecordSetsRequest>"#
         );
-        self.call(reqwest::Method::POST, &format!("/2013-04-01/hostedzone/{zone}/rrset"), &[], &body).await?;
+        self.call(reqwest::Method::POST, &format!("/2013-04-01/hostedzone/{zone}/rrset/"), &[], &body).await?;
         Ok(())
     }
 }
@@ -146,6 +151,7 @@ impl Route53 {
 #[async_trait]
 impl DnsApi for Route53 {
     async fn set_txt(&self, fqdn: &str, value: &str) -> anyhow::Result<()> {
+        let _guard = RECORD_LOCK.lock().await;
         let zone = self.hosted_zone(fqdn).await?;
         let quoted = format!("\"{value}\"");
         // A TXT name holds one record set: keep its other values (wildcard + base domain challenges).
@@ -157,6 +163,7 @@ impl DnsApi for Route53 {
     }
 
     async fn remove_txt(&self, fqdn: &str, value: &str) -> anyhow::Result<()> {
+        let _guard = RECORD_LOCK.lock().await;
         let zone = self.hosted_zone(fqdn).await?;
         let quoted = format!("\"{value}\"");
         let Some(set) = self.record_set(&zone, fqdn).await? else { return Ok(()) };
@@ -209,7 +216,7 @@ mod tests {
                     200,
                     "<ListResourceRecordSetsResponse><ResourceRecordSets><ResourceRecordSet><Name>_acme-challenge.app.zone.example.</Name><Type>TXT</Type><TTL>60</TTL><ResourceRecords><ResourceRecord><Value>&quot;old&quot;</Value></ResourceRecord></ResourceRecords></ResourceRecordSet></ResourceRecordSets></ListResourceRecordSetsResponse>".into(),
                 ),
-                ("POST", "/2013-04-01/hostedzone/Z1/rrset") => (200, "<ChangeResourceRecordSetsResponse><ChangeInfo><Id>/change/C1</Id></ChangeInfo></ChangeResourceRecordSetsResponse>".into()),
+                ("POST", "/2013-04-01/hostedzone/Z1/rrset/") => (200, "<ChangeResourceRecordSetsResponse><ChangeInfo><Id>/change/C1</Id></ChangeInfo></ChangeResourceRecordSetsResponse>".into()),
                 _ => (404, "<ErrorResponse><Error><Code>NoSuchHostedZone</Code><Message>no</Message></Error></ErrorResponse>".into()),
             }
         })
@@ -229,13 +236,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn configured_zone_and_region_are_used() {
+    async fn private_zone_of_the_same_name_is_skipped() {
+        let two = "<R><HostedZones><HostedZone><Id>/hostedzone/ZPRIV</Id><Name>zone.example.</Name><Config><PrivateZone>true</PrivateZone></Config></HostedZone><HostedZone><Id>/hostedzone/ZPUB</Id><Name>zone.example.</Name><Config><PrivateZone>false</PrivateZone></Config></HostedZone></HostedZones></R>";
+        let m = serve(move |r| if r.uri.contains("dnsname=app.zone.example") { (200, "<R/>".into()) } else if r.uri.contains("hostedzonesbyname") { (200, two.into()) } else { (200, "<R/>".into()) }).await;
+        provider(&m.url, &[]).set_txt(FQDN, "v").await.unwrap();
+        assert!(m.calls().iter().any(|c| c.starts_with("GET /2013-04-01/hostedzone/ZPUB/rrset?")), "{:?}", m.calls());
+        assert!(m.calls()[0].contains("maxitems=100"));
+    }
+
+    #[tokio::test]
+    async fn configured_zone_is_used_and_region_is_ignored() {
         let m = serve(|r| if r.method == "GET" { (200, "<ListResourceRecordSetsResponse><ResourceRecordSets/></ListResourceRecordSetsResponse>".into()) } else { (200, "<R/>".into()) }).await;
         provider(&m.url, &[("AWS_HOSTED_ZONE_ID", "ZCFG"), ("AWS_REGION", "eu-west-1")]).set_txt(FQDN, "v").await.unwrap();
         let calls = m.calls();
         assert!(calls[0].starts_with("GET /2013-04-01/hostedzone/ZCFG/rrset?"), "{calls:?}");
-        assert!(m.reqs()[0].headers["authorization"].to_str().unwrap().contains("/eu-west-1/route53/"));
-        assert_eq!(calls[1], "POST /2013-04-01/hostedzone/ZCFG/rrset");
+        assert!(m.reqs()[0].headers["authorization"].to_str().unwrap().contains("/us-east-1/route53/"));
+        assert_eq!(calls[1], "POST /2013-04-01/hostedzone/ZCFG/rrset/");
     }
 
     #[tokio::test]

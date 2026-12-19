@@ -47,6 +47,10 @@ impl DigitalOcean {
 impl DnsApi for DigitalOcean {
     async fn set_txt(&self, fqdn: &str, value: &str) -> anyhow::Result<()> {
         let domain = self.domain(fqdn).await?;
+        let (_, list) = self.call(reqwest::Method::GET, &format!("/v2/domains/{domain}/records"), &[("type", "TXT"), ("name", fqdn)], None, 0).await?;
+        if list["domain_records"].as_array().into_iter().flatten().any(|r| r["data"].as_str() == Some(value)) {
+            return Ok(());
+        }
         let body = json!({"type": "TXT", "name": relative(fqdn, &domain), "data": value, "ttl": 30});
         self.call(reqwest::Method::POST, &format!("/v2/domains/{domain}/records"), &[], Some(body), 0).await?;
         Ok(())
@@ -89,12 +93,12 @@ mod tests {
         })
         .await;
         let c = provider(&m.url);
-        c.set_txt(FQDN, "v").await.unwrap();
+        c.set_txt(FQDN, "new").await.unwrap();
         c.remove_txt(FQDN, "v").await.unwrap();
         let reqs = m.reqs();
         assert_eq!(reqs[0].headers["authorization"], "Bearer tok");
         let post = reqs.iter().find(|r| r.method == "POST").unwrap();
-        assert_eq!(serde_json::from_str::<Value>(&post.body).unwrap(), json!({"type": "TXT", "name": "_acme-challenge.app", "data": "v", "ttl": 30}));
+        assert_eq!(serde_json::from_str::<Value>(&post.body).unwrap(), json!({"type": "TXT", "name": "_acme-challenge.app", "data": "new", "ttl": 30}));
         let deletes: Vec<_> = m.calls().into_iter().filter(|c| c.starts_with("DELETE")).collect();
         assert_eq!(deletes, ["DELETE /v2/domains/zone.example/records/7"]);
     }

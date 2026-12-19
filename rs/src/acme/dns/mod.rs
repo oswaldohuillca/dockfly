@@ -21,6 +21,10 @@ pub trait DnsApi: Send + Sync {
     async fn remove_txt(&self, fqdn: &str, value: &str) -> anyhow::Result<()>;
 }
 
+/// Serializes the read-modify-write of record sets (Gandi, GoDaddy, Route 53, Namecheap): two challenges under one
+/// domain would otherwise overwrite each other's TXT values.
+pub(crate) static RECORD_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Builds the client for provider `code` from its environment variables.
 pub fn provider(code: &str, env: &BTreeMap<String, String>, http: reqwest::Client) -> anyhow::Result<Box<dyn DnsApi>> {
     Ok(match code {
@@ -68,9 +72,10 @@ pub(crate) fn url(base: &str, path: &str, params: &[(&str, &str)]) -> anyhow::Re
 
 /// Sends the request and returns the status and the body text.
 pub(crate) async fn send(req: reqwest::RequestBuilder) -> anyhow::Result<(u16, String)> {
-    let resp = req.send().await?;
+    // `without_url`: some providers carry credentials in the query string, and reqwest prints the URL in its errors.
+    let resp = req.send().await.map_err(|e| e.without_url())?;
     let status = resp.status().as_u16();
-    Ok((status, resp.text().await?))
+    Ok((status, resp.text().await.map_err(|e| e.without_url())?))
 }
 
 /// The provider's own message from a JSON error body (`message` or `error`), else the raw status.
@@ -140,6 +145,11 @@ pub(crate) mod mock {
         let url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         Mock { url, log }
+    }
+
+    /// A local URL nothing listens on (a privileged port: a freed ephemeral one could be handed to another test's mock).
+    pub fn closed_url() -> String {
+        "http://127.0.0.1:1".into()
     }
 
     pub fn client() -> reqwest::Client {

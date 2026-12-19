@@ -49,7 +49,12 @@ impl Porkbun {
 impl DnsApi for Porkbun {
     async fn set_txt(&self, fqdn: &str, value: &str) -> anyhow::Result<()> {
         let domain = self.domain(fqdn).await?;
-        let body = json!({"name": relative(fqdn, &domain), "type": "TXT", "content": value, "ttl": "600"});
+        let sub = relative(fqdn, &domain);
+        let existing = self.call(&format!("/dns/retrieveByNameType/{domain}/TXT/{sub}"), json!({})).await?;
+        if existing["records"].as_array().into_iter().flatten().any(|r| r["content"].as_str() == Some(value)) {
+            return Ok(());
+        }
+        let body = json!({"name": sub, "type": "TXT", "content": value, "ttl": "600"});
         self.call(&format!("/dns/create/{domain}"), body).await?;
         Ok(())
     }
@@ -93,11 +98,11 @@ mod tests {
         })
         .await;
         let c = provider(&m.url);
-        c.set_txt(FQDN, "v").await.unwrap();
+        c.set_txt(FQDN, "new").await.unwrap();
         c.remove_txt(FQDN, "v").await.unwrap();
         let reqs = m.reqs();
         let create: Value = serde_json::from_str(&reqs.iter().find(|r| r.uri == "/dns/create/zone.example").unwrap().body).unwrap();
-        assert_eq!(create, json!({"apikey": "pk", "secretapikey": "sk", "name": "_acme-challenge.app", "type": "TXT", "content": "v", "ttl": "600"}));
+        assert_eq!(create, json!({"apikey": "pk", "secretapikey": "sk", "name": "_acme-challenge.app", "type": "TXT", "content": "new", "ttl": "600"}));
         let deletes: Vec<_> = m.calls().into_iter().filter(|c| c.contains("/dns/delete/")).collect();
         assert_eq!(deletes, ["POST /dns/delete/zone.example/9"]);
     }

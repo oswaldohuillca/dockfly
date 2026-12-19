@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use async_trait::async_trait;
 use regex::Regex;
 
-use super::{DnsApi, need, relative, send, url, zone_candidates};
+use super::{DnsApi, RECORD_LOCK, need, relative, send, zone_candidates};
 
 pub struct Namecheap {
     user: String,
@@ -70,9 +70,17 @@ impl Namecheap {
     }
 
     async fn get_hosts(&self, sld: &str, tld: &str) -> anyhow::Result<Hosts> {
-        let p = self.params("namecheap.domains.dns.getHosts", sld, tld).await?;
-        let pairs: Vec<(&str, &str)> = p.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-        let (_, xml) = send(self.http.get(url(&self.base_url, "", &pairs)?)).await?;
+        // POST: the API key must not sit in a URL.
+        let common = self.params("namecheap.domains.dns.getHosts", sld, tld).await?;
+        let body = {
+            let mut form = url::form_urlencoded::Serializer::new(String::new());
+            for (k, v) in common {
+                form.append_pair(&k, &v);
+            }
+            form.finish()
+        };
+        let req = self.http.post(&self.base_url).header("Content-Type", "application/x-www-form-urlencoded").body(body);
+        let (_, xml) = send(req).await?;
         check(&xml)?;
         let email_type = Regex::new(r"<DomainDNSGetHostsResult\b([^>]*)>").unwrap().captures(&xml).and_then(|c| attrs(&c[1]).remove("EmailType"));
         let list = Regex::new(r"<host\b([^>]*?)/?>")
@@ -133,6 +141,7 @@ impl Namecheap {
 #[async_trait]
 impl DnsApi for Namecheap {
     async fn set_txt(&self, fqdn: &str, value: &str) -> anyhow::Result<()> {
+        let _guard = RECORD_LOCK.lock().await;
         let (domain, sld, tld, mut hosts) = self.domain(fqdn).await?;
         let name = relative(fqdn, &domain);
         if hosts.list.iter().any(|h| h.kind == "TXT" && h.name == name && h.address == value) {
@@ -143,6 +152,7 @@ impl DnsApi for Namecheap {
     }
 
     async fn remove_txt(&self, fqdn: &str, value: &str) -> anyhow::Result<()> {
+        let _guard = RECORD_LOCK.lock().await;
         let (domain, sld, tld, mut hosts) = self.domain(fqdn).await?;
         let name = relative(fqdn, &domain);
         let before = hosts.list.len();
@@ -173,9 +183,9 @@ mod tests {
         if r.uri == "/ip" {
             return (200, "203.0.113.9".into());
         }
-        if r.uri.contains("getHosts") {
+        if r.body.contains("getHosts") {
             // app.zone.example is not a registered domain
-            return if r.uri.contains("SLD=app") {
+            return if r.body.contains("SLD=app&") {
                 (200, r#"<ApiResponse Status="ERROR"><Errors><Error Number="2019166">Domain not found</Error></Errors></ApiResponse>"#.into())
             } else {
                 (200, HOSTS.into())
@@ -217,7 +227,7 @@ mod tests {
     async fn removing_an_absent_value_writes_nothing() {
         let m = serve(handler).await;
         provider(&m.url).remove_txt(FQDN, "never-there").await.unwrap();
-        assert!(!m.calls().iter().any(|c| c.starts_with("POST")));
+        assert!(!m.reqs().iter().any(|r| r.body.contains("setHosts")));
     }
 
     #[tokio::test]
@@ -225,5 +235,49 @@ mod tests {
         let m = serve(|r| if r.uri == "/ip" { (200, "1.1.1.1".into()) } else { (200, r#"<ApiResponse Status="ERROR"><Errors><Error Number="1011150">Invalid request IP</Error></Errors></ApiResponse>"#.into()) }).await;
         let err = provider(&m.url).set_txt(FQDN, "v").await.unwrap_err().to_string();
         assert!(err.contains("Invalid request IP"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn connection_errors_do_not_leak_the_api_key() {
+        let ip = serve(|_| (200, "203.0.113.9".into())).await;
+        let mut c = provider(&crate::acme::dns::mock::closed_url());
+        c.ip_url = format!("{}/ip", ip.url);
+        c.key = "s3cret-key".into();
+        let err = format!("{:#}", c.set_txt(FQDN, "v").await.unwrap_err());
+        assert!(!err.contains("s3cret-key"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn concurrent_challenges_keep_each_others_records() {
+        let hosts = std::sync::Mutex::new(Vec::<(String, String, String)>::new());
+        let m = serve(move |r| {
+            if r.uri == "/ip" {
+                return (200, "203.0.113.9".into());
+            }
+            let form: BTreeMap<String, String> = url::form_urlencoded::parse(r.body.as_bytes()).map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+            let mut state = hosts.lock().unwrap();
+            if form["Command"].contains("getHosts") {
+                if form["SLD"] != "zone" {
+                    return (200, r#"<ApiResponse Status="ERROR"><Errors><Error Number="1">nope</Error></Errors></ApiResponse>"#.into());
+                }
+                let items: String = state.iter().map(|(n, t, a)| format!(r#"<host Name="{n}" Type="{t}" Address="{a}" MXPref="10" TTL="60" />"#)).collect();
+                return (200, format!(r#"<ApiResponse Status="OK"><CommandResponse><DomainDNSGetHostsResult Domain="zone.example">{items}</DomainDNSGetHostsResult></CommandResponse></ApiResponse>"#));
+            }
+            *state = (1..).map_while(|i| Some((form.get(&format!("HostName{i}"))?.clone(), form[&format!("RecordType{i}")].clone(), form[&format!("Address{i}")].clone()))).collect();
+            (200, r#"<ApiResponse Status="OK"><CommandResponse><DomainDNSSetHostsResult IsSuccess="true" /></CommandResponse></ApiResponse>"#.into())
+        })
+        .await;
+        let c = std::sync::Arc::new(provider(&m.url));
+        let (a, b) = (c.clone(), c.clone());
+        let (ra, rb) = tokio::join!(
+            tokio::spawn(async move { a.set_txt(FQDN, "one").await }),
+            tokio::spawn(async move { b.set_txt(FQDN, "two").await })
+        );
+        ra.unwrap().unwrap();
+        rb.unwrap().unwrap();
+        let last = m.reqs().into_iter().rev().find(|r| r.body.contains("setHosts")).unwrap();
+        let form: Vec<String> = url::form_urlencoded::parse(last.body.as_bytes()).filter(|(k, _)| k.starts_with("Address")).map(|(_, v)| v.into_owned()).collect();
+        assert_eq!(form.len(), 2, "{form:?}");
+        assert!(form.contains(&"one".to_string()) && form.contains(&"two".to_string()));
     }
 }

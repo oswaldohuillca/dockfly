@@ -79,4 +79,12 @@ mod tests {
         let err = provider(&m.url).set_txt("_acme-challenge.mysub.duckdns.org", "v").await.unwrap_err().to_string();
         assert!(err.contains("update of mysub failed"), "{err}");
     }
+
+    #[tokio::test]
+    async fn connection_errors_do_not_leak_the_token() {
+        let mut c = provider(&crate::acme::dns::mock::closed_url());
+        c.token = "s3cret-token".into();
+        let err = format!("{:#}", c.set_txt("_acme-challenge.mysub.duckdns.org", "v").await.unwrap_err());
+        assert!(!err.contains("s3cret-token"), "{err}");
+    }
 }
