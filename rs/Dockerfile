@@ -1,5 +1,6 @@
 # syntax=docker/dockerfile:1
 # Build from the repo root: docker build -f rs/Dockerfile -t dockfly-rs .
+# Static musl binary, no Traefik: Pingora serves :80/:443 in-process.
 # The crate embeds ../web/dist and ../internal/store/migrations, so it needs the whole tree.
 
 # --- 1. Frontend ---
@@ -12,7 +13,7 @@ RUN npm run build
 
 # --- 2. Backend (static musl binary with the panel embedded) ---
 FROM rust:1-alpine AS api
-RUN apk add --no-cache musl-dev
+RUN apk add --no-cache musl-dev cmake build-base
 WORKDIR /src
 COPY internal/store/migrations ./internal/store/migrations
 COPY --from=web /src/web/dist ./web/dist
@@ -26,5 +27,5 @@ COPY --from=api /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
 COPY --from=api /src/rs/target/release/dockfly /usr/local/bin/dockfly
 ENV DOCKFLY_DATA_DIR=/data
 VOLUME /data
-EXPOSE 81
+EXPOSE 80 443 81
 ENTRYPOINT ["/usr/local/bin/dockfly"]

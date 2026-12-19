@@ -24,7 +24,20 @@ Each phase is its own plan, written when the previous one is done, and ends with
 | 5 | Backups, object storage, notifications, traffic, monitors | `backup`, `objstore`, `notify`, `traffic`, `api` (backup, notifications, monitors) | ~2,500 / ~1,000 |
 | 6 | Multi-server, self-update, CLI, MCP | `tunnel`, `agent`, `dockerproxy`, `selfupdate`, `cli`, `cmd/dockfly`, `api` (servers, mcp) | ~3,500 / ~800 |
 
+The former phase 7 (the proxy) was merged into phase 2.
+
 After phase 6: switch the Dockerfile to the Rust binary (static musl on `scratch`, amd64 + arm64), release, and delete the Go code.
+
+## Carried from phase 2
+
+Phase 2 is done (`rs/`, 206 tests; Go v0.9.0 and Rust answer the same JSON on the proxy fixture). Items left for later phases:
+
+- **Phase 3:** sites, apps and previews in the routing snapshot (filled empty today); `check_domains`, `/certificates` and access-list usage must also look at sites; the static table.
+- **Phase 4:** the same for apps; Docker reachability for `docker` targets, `/docker/containers` (a stub today), stream `published` (`null` today), `docker_available` (`false` today).
+- **Phase 5:** traffic metrics (in-process counters replace Traefik's Prometheus entrypoint), certificate-error notifications.
+- **Phase 6:** remote route pushes and the agent's proxy.
+- **Frontend wording:** the panel header still says "Traefik".
+- **Pending from phase 2:** the ACME end-to-end run against Pebble and the arm64 image build.
 
 ## Carried from phase 1
 

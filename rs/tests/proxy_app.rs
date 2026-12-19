@@ -194,8 +194,14 @@ async fn apply_completes_when_the_request_is_dropped() {
     let st = &app.state;
     st.store.create_proxy_host(&mut host("dropped.test", 9, false)).await.unwrap();
     assert!(tokio::time::timeout(Duration::ZERO, st.apply()).await.is_err());
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(st.shared.table.load().find(false, "dropped.test", "/").is_some());
+    // Poll rather than sleep a fixed time: a busy machine flaked at 300 ms.
+    for _ in 0..100 {
+        if st.shared.table.load().find(false, "dropped.test", "/").is_some() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the dropped apply never published its table");
 }
 
 #[tokio::test]
