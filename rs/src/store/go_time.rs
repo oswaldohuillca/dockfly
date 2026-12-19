@@ -3,7 +3,7 @@
 use std::fmt;
 use std::str::FromStr;
 
-use chrono::{DateTime, DurationRound, TimeDelta, Timelike, Utc};
+use chrono::{DateTime, Timelike, Utc};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sea_orm::DeriveValueType;
 use sea_orm::sea_query::ValueTypeErr;
@@ -15,6 +15,13 @@ use sea_orm::sea_query::ValueTypeErr;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, DeriveValueType)]
 #[sea_orm(value_type = "String")]
 pub struct GoTime(pub DateTime<Utc>);
+
+/// Go's zero `time.Time` (0001-01-01), what an unset value is in Go.
+impl Default for GoTime {
+    fn default() -> Self {
+        GoTime(DateTime::parse_from_rfc3339("0001-01-01T00:00:00Z").expect("valid").to_utc())
+    }
+}
 
 impl GoTime {
     pub fn now() -> Self {
@@ -54,7 +61,8 @@ impl From<DateTime<Utc>> for GoTime {
 
 impl fmt::Display for GoTime {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let t = self.0.duration_trunc(TimeDelta::microseconds(1)).expect("microsecond truncation");
+        // Not `duration_trunc`: it overflows for years far from 1970 (Go's zero time).
+        let t = self.0;
         let frac = format!("{:06}", t.nanosecond() / 1000);
         let frac = frac.trim_end_matches('0');
         let dot = if frac.is_empty() { "" } else { "." };
@@ -86,6 +94,11 @@ mod tests {
         let (hms, frac) = time.split_once('.').unwrap_or((time, ""));
         assert_eq!(hms.len(), 8);
         assert!(frac.len() <= 6 && !frac.ends_with('0'), "{t}");
+    }
+
+    #[test]
+    fn default_is_gos_zero_time() {
+        assert_eq!(GoTime::default().to_string(), "0001-01-01 00:00:00+00:00");
     }
 
     #[test]
