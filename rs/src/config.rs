@@ -4,8 +4,6 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail};
 use ipnet::IpNet;
 
-// Fields are consumed by later tasks.
-#[allow(dead_code)]
 #[derive(Debug)]
 pub struct Config {
     pub data_dir: PathBuf,
