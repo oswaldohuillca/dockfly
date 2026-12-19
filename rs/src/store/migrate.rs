@@ -35,14 +35,13 @@ pub fn embedded() -> Vec<Migration> {
 
 /// Splits a file into statements like bun: `--bun:split` lines separate
 /// them and blank lines are dropped.
-fn statements(sql: &str) -> Vec<String> {
+fn statements(sql: &str) -> Result<Vec<String>> {
     let mut out = Vec::new();
     let mut cur = String::new();
     for line in sql.lines() {
         if let Some(d) = line.strip_prefix("--bun:") {
             if d != "split" {
-                // Not reachable with the shipped files; bun rejects it too.
-                return vec![format!("--bun:{d}")];
+                bail!("bun: unknown directive: {d:?}");
             }
             if !cur.is_empty() {
                 out.push(std::mem::take(&mut cur));
@@ -55,7 +54,7 @@ fn statements(sql: &str) -> Vec<String> {
     if !cur.is_empty() {
         out.push(cur);
     }
-    out
+    Ok(out)
 }
 
 async fn exec(db: &impl ConnectionTrait, sql: &str) -> Result<()> {
@@ -122,7 +121,7 @@ async fn apply(db: &DatabaseConnection, migrations: &[Migration]) -> Result<()> 
         // A migration that fails is rolled back and not recorded, so the
         // next start retries it.
         let tx = db.begin().await?;
-        for stmt in statements(&m.sql) {
+        for stmt in statements(&m.sql).with_context(|| m.name.clone())? {
             if let Err(e) = exec(&tx, &stmt).await {
                 bail!("{}: up: {e}", m.name);
             }
@@ -148,4 +147,16 @@ async fn adopt_legacy(db: &DatabaseConnection, migrations: &[Migration]) -> Resu
     }
     let first = migrations.first().context("there are no migrations")?;
     mark_applied(db, &first.name, 0).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::statements;
+
+    #[test]
+    fn splits_and_rejects_unknown_directives() {
+        assert_eq!(statements("A;\n--bun:split\n\nB;\n").unwrap(), ["A;\n", "B;\n"]);
+        let e = statements("A;\n--bun:nosplit\nB;").unwrap_err().to_string();
+        assert!(e.contains("nosplit"), "{e}");
+    }
 }

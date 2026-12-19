@@ -1,29 +1,14 @@
 //! Queries on users and API tokens (the Go `internal/store` equivalents).
 
-use chrono::{DateTime, DurationRound, TimeDelta, Timelike, Utc};
+use chrono::{DurationRound, TimeDelta, Utc};
 use sea_orm::sea_query::{Expr, ExprTrait};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DbBackend, DbErr, Statement, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, Set,
     TransactionTrait,
 };
 
+use super::go_time::GoTime;
 use super::{Store, api_token, setting, user};
-
-/// The current time as the Go server stores it (bun's SQLite format: space separator, trailing
-/// zeros of the microseconds trimmed, `+00:00`), so `ORDER BY` and the Go server keep working.
-/// sqlx would write RFC 3339 with a `T`, so timestamps are always written as this text.
-pub(super) fn now_text() -> String {
-    go_text(Utc::now())
-}
-
-/// `t` in the same text format.
-fn go_text(t: DateTime<Utc>) -> String {
-    let t = t.duration_trunc(TimeDelta::microseconds(1)).expect("microsecond truncation");
-    let frac = format!("{:06}", t.nanosecond() / 1000);
-    let frac = frac.trim_end_matches('0');
-    let dot = if frac.is_empty() { "" } else { "." };
-    format!("{}{dot}{frac}+00:00", t.format("%Y-%m-%d %H:%M:%S"))
-}
 
 impl Store {
     pub async fn count_users(&self) -> Result<u64, DbErr> {
@@ -37,7 +22,7 @@ impl Store {
                 DbBackend::Sqlite,
                 "INSERT INTO users (email, name, password_hash, role, created_at, session_version, totp_enabled, \
                  totp_last_step, recovery_codes) VALUES (?, ?, ?, ?, ?, 0, FALSE, 0, '[]') RETURNING id",
-                [email.into(), name.into(), password_hash.into(), role.into(), now_text().into()],
+                [email.into(), name.into(), password_hash.into(), role.into(), GoTime::now().to_string().into()],
             ))
             .await?
             .ok_or_else(|| DbErr::RecordNotInserted)?;
@@ -175,14 +160,14 @@ impl Store {
         role: &str,
         expires_days: i64,
     ) -> Result<api_token::Model, DbErr> {
-        let expires = (expires_days > 0).then(|| go_text((Utc::now() + TimeDelta::days(expires_days)).duration_trunc(TimeDelta::seconds(1)).expect("second truncation")));
+        let expires = (expires_days > 0).then(|| GoTime((Utc::now() + TimeDelta::days(expires_days)).duration_trunc(TimeDelta::seconds(1)).expect("second truncation")).to_string());
         let row = self
             .db
             .query_one_raw(Statement::from_sql_and_values(
                 DbBackend::Sqlite,
                 "INSERT INTO api_tokens (user_id, name, token_hash, prefix, role, expires_at, created_at) \
                  VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id",
-                [user_id.into(), name.into(), token_hash.into(), prefix.into(), role.into(), expires.into(), now_text().into()],
+                [user_id.into(), name.into(), token_hash.into(), prefix.into(), role.into(), expires.into(), GoTime::now().to_string().into()],
             ))
             .await?
             .ok_or(DbErr::RecordNotInserted)?;
@@ -210,7 +195,7 @@ impl Store {
 
     pub async fn touch_api_token(&self, id: i64) -> Result<(), DbErr> {
         api_token::Entity::update_many()
-            .col_expr(api_token::Column::LastUsedAt, Expr::value(now_text()))
+            .col_expr(api_token::Column::LastUsedAt, Expr::value(GoTime::now().to_string()))
             .filter(api_token::Column::Id.eq(id))
             .exec(&self.db)
             .await?;
@@ -226,20 +211,4 @@ fn must_affect(rows: u64, what: &str, id: i64) -> Result<(), DbErr> {
 /// The hashes of the user's unused recovery codes.
 pub fn recovery_codes(u: &user::Model) -> Vec<String> {
     serde_json::from_str(&u.recovery_codes).unwrap_or_default()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn now_text_matches_gos_format() {
-        let t = now_text();
-        let (date, rest) = t.split_once(' ').unwrap();
-        assert_eq!(date.len(), 10);
-        let time = rest.strip_suffix("+00:00").unwrap();
-        let (hms, frac) = time.split_once('.').unwrap_or((time, ""));
-        assert_eq!(hms.len(), 8);
-        assert!(frac.len() <= 6 && !frac.ends_with('0'), "{t}");
-    }
 }

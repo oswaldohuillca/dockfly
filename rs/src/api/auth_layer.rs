@@ -164,7 +164,7 @@ async fn bearer_user(st: &AppState, headers: &HeaderMap) -> Result<Option<(user:
     let Some(t) = st.store.api_token_by_hash(&hash_token(raw.trim())).await.map_err(internal)? else {
         return Ok(None);
     };
-    if t.expires_at.is_some_and(|e| Utc::now() > e) {
+    if t.expires_at.is_some_and(|e| Utc::now() > e.0) {
         return Ok(None);
     }
     let Some(u) = st.store.user_by_id(t.user_id).await.map_err(internal)? else { return Ok(None) };
@@ -223,7 +223,7 @@ mod tests {
     fn user(role: &str) -> user::Model {
         user::Model {
             id: 1, email: String::new(), name: String::new(), password_hash: String::new(), role: role.into(),
-            created_at: Utc::now(), session_version: 0, totp_secret_enc: None, totp_enabled: false,
+            created_at: Utc::now().into(), session_version: 0, totp_secret_enc: None, totp_enabled: false,
             totp_last_step: 0, recovery_codes: "[]".into(),
         }
     }
@@ -231,7 +231,7 @@ mod tests {
     fn token(role: &str) -> api_token::Model {
         api_token::Model {
             id: 1, user_id: 1, name: String::new(), token_hash: String::new(), prefix: String::new(),
-            role: role.into(), last_used_at: None, expires_at: None, created_at: Utc::now(),
+            role: role.into(), last_used_at: None, expires_at: None, created_at: Utc::now().into(),
         }
     }
 

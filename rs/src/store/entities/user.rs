@@ -1,5 +1,7 @@
 use sea_orm::entity::prelude::*;
 
+use crate::store::go_time::GoTime;
+
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
 #[sea_orm(table_name = "users")]
 pub struct Model {
@@ -11,7 +13,7 @@ pub struct Model {
     /// Empty until the invitation is accepted.
     pub password_hash: String,
     pub role: String,
-    pub created_at: DateTimeUtc,
+    pub created_at: GoTime,
     /// Bumping it invalidates the older sessions.
     pub session_version: i64,
     /// `nonce || AES-256-GCM ciphertext` of the TOTP secret.

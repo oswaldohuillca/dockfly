@@ -5,7 +5,7 @@ use std::time::Duration;
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::header::HOST;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
@@ -38,13 +38,14 @@ fn link_purpose(u: &user::Model) -> String {
 }
 
 /// A fresh invitation (no password yet) or password-reset link for `u`, and when it expires.
-pub(super) async fn password_link(st: &AppState, headers: &HeaderMap, u: &user::Model) -> Result<(String, DateTime<Utc>), ApiError> {
+pub(super) async fn password_link(st: &AppState, headers: &HeaderMap, uri: &Uri, u: &user::Model) -> Result<(String, DateTime<Utc>), ApiError> {
     let ttl = if u.password_hash.is_empty() { INVITE_TTL } else { RESET_TTL };
     let token = st.signer.issue_ticket(&link_purpose(u), u.id, ttl);
     let mut base = st.store.get_setting("public_url").await.map_err(internal)?;
     if base.is_empty() {
         let scheme = if is_https(headers) { "https" } else { "http" };
-        let host = headers.get(HOST).and_then(|h| h.to_str().ok()).unwrap_or_default();
+        // HTTP/2 has no Host header; the authority is in the URI.
+        let host = headers.get(HOST).and_then(|h| h.to_str().ok()).or_else(|| uri.authority().map(|a| a.as_str())).unwrap_or_default();
         base = format!("{scheme}://{host}");
     }
     Ok((format!("{base}{INVITE_PATH}{token}"), Utc::now() + ttl))

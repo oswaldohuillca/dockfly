@@ -91,7 +91,7 @@ pub fn go_time(t: DateTime<Utc>) -> String {
 pub fn user_json(u: &user::Model) -> Value {
     json!({
         "id": u.id, "email": u.email, "name": u.name, "role": u.role,
-        "created_at": go_time(u.created_at), "totp_enabled": u.totp_enabled,
+        "created_at": go_time(u.created_at.0), "totp_enabled": u.totp_enabled,
     })
 }
 

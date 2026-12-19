@@ -12,6 +12,7 @@ bcrypt = "0.19.3"
 chrono = { version = "0.4.46", default-features = false, features = ["clock", "std"] }
 data-encoding = "2.11.1"
 hmac = "0.13.0"
+hyper-util = { version = "0.1", features = ["server-auto", "server-graceful", "service", "tokio", "http1", "http2"] }
 include_dir = "0.7.4"
 ipnet = "2"
 qrcode = { version = "0.15", default-features = false }

@@ -2,7 +2,7 @@
 
 use axum::Json;
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, StatusCode, Uri};
 use sea_orm::{DbErr, SqlErr};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -85,6 +85,7 @@ pub async fn list(State(st): State<AppState>) -> Result<Json<Vec<Value>>, ApiErr
 pub async fn invite(
     State(st): State<AppState>,
     headers: HeaderMap,
+    uri: Uri,
     JsonBody(mut input): JsonBody<UserInput>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     input.validate(true)?;
@@ -95,7 +96,7 @@ pub async fn invite(
         }
         Err(e) => return Err(internal(e)),
     };
-    let (link, exp) = password_link(&st, &headers, &u).await?;
+    let (link, exp) = password_link(&st, &headers, &uri, &u).await?;
     Ok((StatusCode::CREATED, Json(json!({"user": user_view(&u), "link": link, "expires_at": go_time(exp)}))))
 }
 
@@ -128,8 +129,8 @@ pub async fn remove(State(st): State<AppState>, cur: CurrentUser, Path(id): Path
 
 /// Generates another link: an invitation if they haven't accepted it yet, or
 /// a password reset if they forgot it.
-pub async fn link(State(st): State<AppState>, headers: HeaderMap, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
+pub async fn link(State(st): State<AppState>, headers: HeaderMap, uri: Uri, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
     let u = load_user(&st, &id).await?;
-    let (link, exp) = password_link(&st, &headers, &u).await?;
+    let (link, exp) = password_link(&st, &headers, &uri, &u).await?;
     Ok(Json(json!({"link": link, "expires_at": go_time(exp)})))
 }

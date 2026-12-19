@@ -1,4 +1,7 @@
+//! Rule: every time column uses `go_time::GoTime`, never `DateTimeUtc`, so the database
+//! keeps the text format the Go server writes.
 pub mod entities;
+pub mod go_time;
 pub mod migrate;
 mod users;
 

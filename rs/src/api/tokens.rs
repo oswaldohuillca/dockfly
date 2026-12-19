@@ -28,8 +28,8 @@ const MAX_DAYS: i64 = 3650;
 fn token_json(t: &api_token::Model) -> Value {
     json!({
         "id": t.id, "user_id": t.user_id, "name": t.name, "prefix": t.prefix, "role": t.role,
-        "last_used_at": t.last_used_at.map(go_time), "expires_at": t.expires_at.map(go_time),
-        "created_at": go_time(t.created_at),
+        "last_used_at": t.last_used_at.map(|t| go_time(t.0)), "expires_at": t.expires_at.map(|t| go_time(t.0)),
+        "created_at": go_time(t.created_at.0),
     })
 }
 
