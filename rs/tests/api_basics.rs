@@ -11,7 +11,12 @@ const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsa
 async fn unknown_api_route_is_json_404() {
     let app = common::start().await;
     for path in ["/api/nope", "/api", "/api/"] {
-        let r = app.client.get(format!("{}{path}", app.base)).send().await.unwrap();
+        let r = app
+            .client
+            .get(format!("{}{path}", app.base))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(r.status(), StatusCode::NOT_FOUND, "{path}");
         let body: Value = r.json().await.unwrap();
         assert_eq!(body["code"], "route_not_found");
@@ -22,7 +27,12 @@ async fn unknown_api_route_is_json_404() {
 #[tokio::test]
 async fn api_responses_are_not_cached() {
     let app = common::start().await;
-    let r = app.client.get(format!("{}/api/nope", app.base)).send().await.unwrap();
+    let r = app
+        .client
+        .get(format!("{}/api/nope", app.base))
+        .send()
+        .await
+        .unwrap();
     let cc = r.headers()["cache-control"].to_str().unwrap();
     assert!(cc.contains("no-store"), "{cc}");
 }
@@ -31,7 +41,12 @@ async fn api_responses_are_not_cached() {
 async fn security_headers_present() {
     let app = common::start().await;
     for path in ["/api/nope", "/"] {
-        let r = app.client.get(format!("{}{path}", app.base)).send().await.unwrap();
+        let r = app
+            .client
+            .get(format!("{}{path}", app.base))
+            .send()
+            .await
+            .unwrap();
         let h = r.headers();
         assert_eq!(h["x-frame-options"], "DENY");
         assert_eq!(h["x-content-type-options"], "nosniff");
@@ -46,7 +61,10 @@ async fn security_headers_present() {
         .send()
         .await
         .unwrap();
-    assert_eq!(r.headers()["strict-transport-security"], "max-age=31536000; includeSubDomains");
+    assert_eq!(
+        r.headers()["strict-transport-security"],
+        "max-age=31536000; includeSubDomains"
+    );
 }
 
 #[tokio::test]
@@ -75,32 +93,52 @@ async fn non_json_post_is_415() {
         }
         r.send()
     };
-    assert_eq!(post(None).await.unwrap().status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
-    assert_eq!(post(Some("1")).await.unwrap().status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        post(None).await.unwrap().status(),
+        StatusCode::UNSUPPORTED_MEDIA_TYPE
+    );
+    assert_eq!(
+        post(Some("1")).await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
 }
 
 #[tokio::test]
 async fn cross_site_post_is_rejected() {
     let app = common::start().await;
     let post = |headers: &[(&str, &str)]| {
-        let mut r = app.client.request(Method::POST, format!("{}/api/apps/1/stop", app.base));
+        let mut r = app
+            .client
+            .request(Method::POST, format!("{}/api/apps/1/stop", app.base));
         for (k, v) in headers {
             r = r.header(*k, *v);
         }
         async move { r.send().await.unwrap().status() }
     };
     for site in ["cross-site", "same-site"] {
-        let both = [("Sec-Fetch-Site", site), ("Origin", "https://evil.example.com")];
+        let both = [
+            ("Sec-Fetch-Site", site),
+            ("Origin", "https://evil.example.com"),
+        ];
         assert_eq!(post(&both).await, StatusCode::FORBIDDEN, "{site}");
     }
     // Old browsers: no Sec-Fetch-Site, Origin does not match Host.
-    let old = [("Origin", "https://evil.example"), ("Host", "panel.example")];
+    let old = [
+        ("Origin", "https://evil.example"),
+        ("Host", "panel.example"),
+    ];
     assert_eq!(post(&old).await, StatusCode::FORBIDDEN);
 
     // The panel itself and non-browser clients get through (404: no such route).
-    assert_eq!(post(&[("Sec-Fetch-Site", "same-origin")]).await, StatusCode::NOT_FOUND);
+    assert_eq!(
+        post(&[("Sec-Fetch-Site", "same-origin")]).await,
+        StatusCode::NOT_FOUND
+    );
     assert_eq!(post(&[]).await, StatusCode::NOT_FOUND);
-    let same = [("Origin", "https://panel.example"), ("Host", "panel.example")];
+    let same = [
+        ("Origin", "https://panel.example"),
+        ("Host", "panel.example"),
+    ];
     assert_eq!(post(&same).await, StatusCode::NOT_FOUND);
     // GET is never filtered.
     let r = app
@@ -116,13 +154,34 @@ async fn cross_site_post_is_rejected() {
 #[tokio::test]
 async fn spa_fallback_and_assets() {
     let app = common::start().await;
-    let r = app.client.get(format!("{}/apps/3", app.base)).send().await.unwrap();
+    let r = app
+        .client
+        .get(format!("{}/apps/3", app.base))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(r.status(), StatusCode::OK);
-    assert!(r.headers()["content-type"].to_str().unwrap().starts_with("text/html"));
+    assert!(
+        r.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("text/html")
+    );
     assert_eq!(r.headers()["cache-control"], "no-cache");
-    assert!(r.text().await.unwrap().to_lowercase().contains("<!doctype html>"));
+    assert!(
+        r.text()
+            .await
+            .unwrap()
+            .to_lowercase()
+            .contains("<!doctype html>")
+    );
 
-    let r = app.client.get(format!("{}/favicon.svg", app.base)).send().await.unwrap();
+    let r = app
+        .client
+        .get(format!("{}/favicon.svg", app.base))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(r.status(), StatusCode::OK);
     assert_eq!(r.headers()["content-type"], "image/svg+xml");
 }
@@ -130,6 +189,37 @@ async fn spa_fallback_and_assets() {
 #[tokio::test]
 async fn seeded_data_dir_opens() {
     let app = common::start_seeded().await;
-    let r = app.client.get(format!("{}/api/nope", app.base)).send().await.unwrap();
+    let r = app
+        .client
+        .get(format!("{}/api/nope", app.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn handler_panic_is_json_500() {
+    let app = common::start_with_routes(
+        axum::Router::new().route("/boom", axum::routing::get(|| async { panic!("boom") })),
+    )
+    .await;
+    let r = app
+        .client
+        .get(format!("{}/api/boom", app.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(r.headers()["x-frame-options"], "DENY");
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["code"], "internal_error");
+    // The server survives.
+    let r = app
+        .client
+        .get(format!("{}/api/nope", app.base))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(r.status(), StatusCode::NOT_FOUND);
 }

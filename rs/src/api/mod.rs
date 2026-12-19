@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use axum::Router;
-use axum::routing::any;
 use axum::middleware::{from_fn, from_fn_with_state};
+use axum::routing::any;
 use tower_http::catch_panic::CatchPanicLayer;
 
 use crate::auth::Signer;
@@ -36,7 +36,9 @@ impl AppState {
         Ok(AppState {
             store: Arc::new(Store::open(&config.database_path).await?),
             signer: Arc::new(Signer::load_or_create(&config.data_dir.join("secret.key"))?),
-            secrets: Arc::new(secrets::Box::load_or_create(&config.data_dir.join("encryption.key"))?),
+            secrets: Arc::new(secrets::Box::load_or_create(
+                &config.data_dir.join("encryption.key"),
+            )?),
             config: Arc::new(config),
         })
     }
@@ -45,7 +47,12 @@ impl AppState {
 /// The whole app. Layers are listed innermost first, so the request goes
 /// through them in the reverse order of the calls.
 pub fn router(state: AppState) -> Router {
-    let api = Router::new()
+    router_with(state, Router::new())
+}
+
+/// `router` plus extra `/api` routes (a hook for tests; production routes are added below).
+pub fn router_with(state: AppState, extra: Router<AppState>) -> Router {
+    let api = extra
         // Routes are added here by later tasks.
         .fallback(middleware::not_found)
         .method_not_allowed_fallback(middleware::method_not_allowed)
@@ -58,8 +65,8 @@ pub fn router(state: AppState) -> Router {
         .nest("/api", api)
         .route("/api/", any(middleware::not_found)) // must not fall through to the panel
         .fallback(crate::web::spa)
-        .layer(from_fn(middleware::security_headers))
         .layer(CatchPanicLayer::custom(middleware::on_panic))
+        .layer(from_fn(middleware::security_headers))
         .layer(from_fn(middleware::request_log))
         .layer(from_fn_with_state(trusted, middleware::client_ip))
         .layer(from_fn(middleware::request_id))
