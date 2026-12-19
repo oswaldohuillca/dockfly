@@ -23,6 +23,8 @@ use crate::store::go_time::GoTime;
 
 /// How long a shutdown waits for the requests in flight.
 const DRAIN: Duration = Duration::from_secs(10);
+/// How long `start` waits for Pingora's listeners to accept.
+const LISTEN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The proxy's state as `/api/status` shows it (Go's Traefik `Status`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -80,6 +82,10 @@ pub fn start(
         });
     }
     drop(bound);
+    let probes: Vec<_> = [&http_addr, &https_addr]
+        .into_iter()
+        .filter_map(|a| probe_addr(a))
+        .collect();
 
     let tls = public_tls_settings(&shared)?;
     let (stop, stop_rx) = watch::channel(false);
@@ -118,16 +124,58 @@ pub fn start(
             thread_status.lock().expect("proxy status lock").running = false;
             let _ = stopped_tx.send(());
         })?;
-    *status.lock().expect("proxy status lock") = ProxyStatus {
-        running: true,
-        started_at: Some(GoTime::now()),
-        last_error: String::new(),
+    // Another process can still take a port between the check and Pingora's bind (which
+    // then panics in its own task): running only once both accept connections.
+    let deadline = Instant::now() + LISTEN_TIMEOUT;
+    let unbound = loop {
+        let unbound: Vec<String> = probes
+            .iter()
+            .filter(|a| {
+                std::net::TcpStream::connect_timeout(a, Duration::from_millis(200)).is_err()
+            })
+            .map(|a| a.to_string())
+            .collect();
+        if unbound.is_empty() || Instant::now() >= deadline {
+            break unbound;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    *status.lock().expect("proxy status lock") = if unbound.is_empty() {
+        ProxyStatus {
+            running: true,
+            started_at: Some(GoTime::now()),
+            last_error: String::new(),
+        }
+    } else {
+        let e = format!(
+            "Cannot start the proxy: nothing listens on {} after {LISTEN_TIMEOUT:?}",
+            unbound.join(", ")
+        );
+        tracing::error!("{e}");
+        ProxyStatus {
+            running: false,
+            started_at: None,
+            last_error: e,
+        }
     };
     Ok(ProxyHandle {
         status,
         stop: Some(stop),
         stopped: Some(stopped),
     })
+}
+
+/// Where to check that a listener accepts: its own address, loopback for a wildcard.
+fn probe_addr(addr: &str) -> Option<std::net::SocketAddr> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
+    let mut a = addr.to_socket_addrs().ok()?.next()?;
+    if a.ip().is_unspecified() {
+        a.set_ip(match a.ip() {
+            IpAddr::V4(_) => Ipv4Addr::LOCALHOST.into(),
+            IpAddr::V6(_) => Ipv6Addr::LOCALHOST.into(),
+        });
+    }
+    Some(a)
 }
 
 /// Go's `:80` means every interface; `[::]` covers IPv4 too where the host has IPv6.

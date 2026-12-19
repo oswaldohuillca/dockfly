@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use arc_swap::ArcSwap;
 use dockfly::acme::Challenges;
 use dockfly::proxy::certs::CertStore;
-use dockfly::proxy::route::{CustomCert, Dynamic, MW_DENY, Route};
+use dockfly::proxy::route::{CustomCert, Dynamic, MW_DENY, Middleware, Route};
 use dockfly::proxy::server::{self, ProxyHandle};
 use dockfly::proxy::service::ProxyShared;
 use dockfly::proxy::table::RouteTable;
@@ -406,11 +406,17 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
 
 // ---- the replay ----
 
-fn load_snapshot() -> (RouteTable, Vec<CustomCert>) {
-    let snap: Value = serde_json::from_str(
-        &std::fs::read_to_string(Path::new(SPEC).join("snapshot.json")).unwrap(),
-    )
-    .unwrap();
+/// A fixture file with the recorded upstream ports replaced by `ports` (recorded, ours).
+fn fixture(name: &str, ports: &[(u16, u16)]) -> Value {
+    let mut text = std::fs::read_to_string(Path::new(SPEC).join(name)).unwrap();
+    for (recorded, ours) in ports {
+        text = text.replace(&recorded.to_string(), &ours.to_string());
+    }
+    serde_json::from_str(&text).unwrap()
+}
+
+fn load_snapshot(ports: &[(u16, u16)]) -> (RouteTable, Vec<CustomCert>) {
+    let snap = fixture("snapshot.json", ports);
     let list = |k: &str| snap[k].clone();
     let resolvers: Vec<(Vec<String>, String)> = snap["resolvers"]
         .as_array()
@@ -462,9 +468,10 @@ fn load_snapshot() -> (RouteTable, Vec<CustomCert>) {
 
 #[tokio::test]
 async fn matches_traefik() {
-    let (table, custom) = load_snapshot();
+    // The upstreams Go's capture used, moved to free ports.
     let hits: Hits = Arc::default();
-    for (name, port) in [
+    let mut ports = Vec::new();
+    for (name, recorded) in [
         ("a", 19101),
         ("b", 19102),
         ("c", 19103),
@@ -472,15 +479,16 @@ async fn matches_traefik() {
         ("s", 19105),
         ("tls", 19106),
     ] {
+        let port = free_port();
         start_upstream(name, port, name == "tls", hits.clone());
+        ports.push((recorded, port));
     }
+    let (table, custom) = load_snapshot(&ports);
     let sh = shared(table);
     sh.certs.replace(&custom, &[]);
     let proxy = start_proxy(sh);
 
-    let cases: Vec<Value> =
-        serde_json::from_str(&std::fs::read_to_string(Path::new(SPEC).join("cases.json")).unwrap())
-            .unwrap();
+    let cases: Vec<Value> = serde_json::from_value(fixture("cases.json", &ports)).unwrap();
     let mut failures = Vec::new();
     for case in &cases {
         let (req, exp) = (&case["request"], &case["expect"]);
@@ -708,4 +716,159 @@ async fn bind_failure_is_reported() {
         json!({"running": false, "last_error": status.last_error})
     );
     handle.shutdown().await;
+}
+
+fn ip_allow_route(
+    name: &str,
+    domain: &str,
+    port: u16,
+    nets: &[&str],
+) -> (Route, (String, Middleware)) {
+    let mw = (
+        format!("{name}-ip"),
+        Middleware::IpAllow(nets.iter().map(|n| n.parse().unwrap()).collect()),
+    );
+    (
+        Route {
+            middlewares: vec![mw.0.clone()],
+            ..route(name, domain, port)
+        },
+        mw,
+    )
+}
+
+#[tokio::test]
+async fn encoded_and_dotted_paths_cannot_bypass_a_location() {
+    let hits: Hits = Arc::default();
+    let up = free_port();
+    start_upstream("a", up, false, hits.clone());
+    let root = route("app", "app.test", up);
+    let admin = Route {
+        path_prefix: "/admin".into(),
+        middlewares: vec![MW_DENY.into()],
+        ..route("app-admin", "app.test", up)
+    };
+    let api = Route {
+        path_prefix: "/api".into(),
+        strip_prefix: true,
+        ..route("app-api", "app.test", up)
+    };
+    let proxy = start_proxy(shared(table(vec![root, admin, api])));
+    let http = proxy.http.clone();
+    let get = move |path: &'static str| {
+        let http = http.clone();
+        blocking(move || send(&http, None, "GET", "app.test", path, &[]))
+    };
+    for path in [
+        "/admin",
+        "/%61dmin",
+        "/%61%64%6D%69%6E/x",
+        "//admin",
+        "/x/../admin",
+        "/./admin",
+        "/x/..;/admin",
+    ] {
+        let r = get(path).await;
+        assert_eq!(r.status, 403, "{path} must hit the /admin location");
+    }
+    // A malformed escape is Go's 400, before any routing.
+    assert_eq!(get("/admin%zz").await.status, 400);
+    // The cleaned path is what the upstream gets; the query stays as sent.
+    for (path, seen) in [
+        ("/a/./b/../c?q=%2E.", "/a/c?q=%2E."),
+        ("/%61pi/x//y?z=1", "/x/y?z=1"),
+        ("/a%2fb", "/a%2Fb"),
+    ] {
+        hits.lock().unwrap().clear();
+        assert_eq!(get(path).await.status, 200, "{path}");
+        let got = hits.lock().unwrap()[0]["path"].clone();
+        assert_eq!(got, seen, "{path}");
+    }
+    proxy.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn ip_allow_list_checks_the_peer_even_behind_trusted_proxies() {
+    let hits: Hits = Arc::default();
+    let up = free_port();
+    start_upstream("a", up, false, hits.clone());
+    let (listed, mw) = ip_allow_route("listed", "listed.test", up, &["10.0.0.0/8"]);
+    let open = route("open", "open.test", up);
+    let mut middlewares = std::collections::BTreeMap::new();
+    middlewares.insert(mw.0, mw.1);
+    let t = RouteTable::build(&Dynamic {
+        routes: vec![listed, open],
+        middlewares,
+        ..Default::default()
+    });
+    let sh = ProxyShared {
+        trusted: Arc::new(vec!["127.0.0.1/32".parse().unwrap()]),
+        ..shared(t)
+    };
+    let proxy = start_proxy(sh);
+    let http = proxy.http.clone();
+    let get = move |host: &'static str| {
+        let http = http.clone();
+        let xff = vec![("X-Forwarded-For".to_string(), "10.1.1.1".to_string())];
+        blocking(move || send(&http, None, "GET", host, "/", &xff))
+    };
+    assert_eq!(
+        get("listed.test").await.status,
+        403,
+        "a forwarded address must not open the list"
+    );
+    hits.lock().unwrap().clear();
+    assert_eq!(get("open.test").await.status, 200);
+    // The trusted proxy's chain is still kept for the upstream, as Traefik's forwardedHeaders does.
+    let seen = hits.lock().unwrap()[0]["headers"].clone();
+    assert_eq!(seen["X-Forwarded-For"], "10.1.1.1, 127.0.0.1");
+    assert_eq!(seen["X-Real-Ip"], "127.0.0.1");
+    proxy.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn verified_upstream_with_a_self_signed_certificate_is_502() {
+    let up = free_port();
+    start_upstream("tls", up, true, Arc::default());
+    let checked = Route {
+        url: format!("https://127.0.0.1:{up}"),
+        ..route("checked", "checked.test", up)
+    };
+    let skipped = Route {
+        skip_tls_verify: true,
+        ..checked.clone()
+    };
+    let skipped = Route {
+        name: "skipped".into(),
+        domains: vec!["skipped.test".into()],
+        ..skipped
+    };
+    let proxy = start_proxy(shared(table(vec![checked, skipped])));
+    for (host, status) in [("checked.test", 502), ("skipped.test", 200)] {
+        let http = proxy.http.clone();
+        let r = blocking(move || send(&http, None, "GET", host, "/", &[])).await;
+        assert_eq!(r.status, status, "{host}");
+    }
+    proxy.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn https_routes_by_host_not_sni() {
+    let up = free_port();
+    start_upstream("a", up, false, Arc::default());
+    let secure = Route {
+        ssl: true,
+        ..route("secure", "secure.test", up)
+    };
+    let proxy = start_proxy(shared(table(vec![secure])));
+    let https = proxy.https.clone();
+    let r =
+        blocking(move || send(&https, Some("other.test"), "GET", "secure.test", "/", &[])).await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.cert_cn.as_deref(), Some(DEFAULT_CN));
+    let https = proxy.https.clone();
+    let r =
+        blocking(move || send(&https, Some("secure.test"), "GET", "other.test", "/", &[])).await;
+    assert_eq!(r.status, 404);
+    proxy.handle.shutdown().await;
 }

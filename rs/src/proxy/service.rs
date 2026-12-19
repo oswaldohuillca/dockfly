@@ -4,7 +4,7 @@
 
 //! The Pingora service: the router of every request and its middlewares, replaying what
 //! Traefik did with Go's configuration. The ACME challenge answer comes from Temps'
-//! `proxy/acme.rs`, the forwarded-address parsing from its `client_ip.rs`.
+//! `proxy/acme.rs`, the IPv4-mapped peer handling from its `client_ip.rs`.
 
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -29,6 +29,7 @@ use crate::acme::Challenges;
 /// Where Let's Encrypt looks for the HTTP-01 answer.
 pub const ACME_HTTP01_PREFIX: &str = "/.well-known/acme-challenge/";
 
+const TEXT_UTF8: &str = "text/plain; charset=utf-8";
 const HSTS: &str = "max-age=31536000; includeSubDomains";
 /// Traefik's `compress` leaves smaller bodies alone (`minResponseBodyBytes`).
 const COMPRESS_MIN_BYTES: usize = 1024;
@@ -83,6 +84,8 @@ pub struct RequestCtx {
     secure: bool,
     /// The TCP peer.
     peer: Option<IpAddr>,
+    /// The sanitized path, still escaped, without the query: what is forwarded.
+    path: String,
     _in_flight: InFlight,
 }
 
@@ -96,6 +99,7 @@ impl ProxyHttp for DockflyProxy {
             router: None,
             secure: false,
             peer: None,
+            path: String::new(),
             _in_flight: InFlight(self.in_flight.clone()),
         }
     }
@@ -114,9 +118,17 @@ impl ProxyHttp for DockflyProxy {
             .map(|a| a.ip().to_canonical());
         let req = session.req_header();
         let host = request_host(req);
-        let path = req.uri.path().to_string();
-        let uri = request_uri(req);
+        let query = query(req);
         let is_get = req.method == "GET";
+        // Traefik routes on Go's decoded and cleaned path, so `/%61dmin` or `/x/../admin`
+        // cannot slip past an `/admin` location.
+        let Some(escaped) = sanitize_path(req.uri.path()) else {
+            let ct = [("Content-Type", TEXT_UTF8)];
+            return respond(session, 400, &ct, "400 Bad Request".into()).await;
+        };
+        let path = percent_decode(&escaped);
+        let uri = format!("{escaped}{query}");
+        ctx.path = escaped;
 
         // Traefik's ACME router has the highest priority on the plain entrypoint and owns
         // the whole prefix: an unknown token is a 404, never a fall-through.
@@ -129,20 +141,23 @@ impl ProxyHttp for DockflyProxy {
         }
 
         let Some(router) = self.shared.table.load().find(ctx.secure, &host, &path) else {
-            return respond(session, 404, &[], "404 page not found\n".into()).await;
+            // Go's `http.NotFound`.
+            let headers = [
+                ("Content-Type", TEXT_UTF8),
+                ("X-Content-Type-Options", "nosniff"),
+            ];
+            return respond(session, 404, &headers, "404 page not found\n".into()).await;
         };
 
         for step in &router.steps {
             match step {
                 Step::IpAllow(nets) => {
-                    let ip = ctx.peer.map(|peer| {
-                        client_ip(
-                            peer,
-                            header_list(req_headers(session), "x-forwarded-for").as_deref(),
-                            &self.shared.trusted,
-                        )
-                    });
-                    if !ip.is_some_and(|ip| nets.iter().any(|n| n.contains(&ip))) {
+                    // Go sets no `ipStrategy`: Traefik checks the TCP peer, even behind
+                    // trusted proxies, so a forwarded address cannot be spoofed in.
+                    if !ctx
+                        .peer
+                        .is_some_and(|ip| nets.iter().any(|n| n.contains(&ip)))
+                    {
                         return forbidden(session).await;
                     }
                 }
@@ -152,8 +167,12 @@ impl ProxyHttp for DockflyProxy {
                         .and_then(|v| v.to_str().ok())
                         .map(str::to_string);
                     if !basic_auth_ok(header.as_deref(), users).await {
-                        let realm = [("WWW-Authenticate", "Basic realm=\"Dockfly\"")];
-                        return respond(session, 401, &realm, "401 Unauthorized\n".into()).await;
+                        // go-http-auth's `RequireAuth`.
+                        let headers = [
+                            ("WWW-Authenticate", "Basic realm=\"Dockfly\""),
+                            ("Content-Type", "text/plain"),
+                        ];
+                        return respond(session, 401, &headers, "401 Unauthorized\n".into()).await;
                     }
                 }
                 Step::Deny => return forbidden(session).await,
@@ -270,8 +289,16 @@ impl ProxyHttp for DockflyProxy {
             .as_ref()
             .expect("request_filter checked the upstream");
         if !up.pass_host {
-            set(upstream, "Host", format!("{}:{}", up.host, up.port))?;
+            let default_port =
+                matches!((up.scheme.as_str(), up.port), ("http", 80) | ("https", 443));
+            let host = if default_port {
+                up.host.clone()
+            } else {
+                format!("{}:{}", up.host, up.port)
+            };
+            set(upstream, "Host", host)?;
         }
+        let mut path = ctx.path.clone();
         for step in &router.steps {
             match step {
                 Step::BasicAuth(_) => {
@@ -279,16 +306,18 @@ impl ProxyHttp for DockflyProxy {
                     upstream.remove_header("authorization");
                 }
                 Step::StripPrefix(prefix) => {
-                    let uri = strip_prefix(&request_uri(upstream), prefix);
-                    let uri = uri.parse().map_err(|_| {
-                        Error::explain(ErrorType::InternalError, format!("bad stripped URI {uri}"))
-                    })?;
-                    upstream.set_uri(uri);
+                    path = strip_prefix(&path, prefix);
                     set(upstream, "X-Forwarded-Prefix", prefix.clone())?;
                 }
                 _ => {}
             }
         }
+        // The sanitized path goes upstream, as Traefik forwards it; the query is untouched.
+        let uri = format!("{path}{}", query(upstream));
+        let uri = uri.parse().map_err(|_| {
+            Error::explain(ErrorType::InternalError, format!("bad upstream URI {uri}"))
+        })?;
+        upstream.set_uri(uri);
         Ok(())
     }
 
@@ -332,12 +361,89 @@ fn request_host(req: &RequestHeader) -> String {
         .unwrap_or_default()
 }
 
-/// Path and query, as Go's `RequestURI()`.
-fn request_uri(req: &RequestHeader) -> String {
-    req.uri
-        .path_and_query()
-        .map(|p| p.as_str().to_string())
-        .unwrap_or_else(|| "/".into())
+/// `?query`, or nothing.
+fn query(req: &RequestHeader) -> String {
+    req.uri.query().map(|q| format!("?{q}")).unwrap_or_default()
+}
+
+/// Traefik's entrypoint path handling on the escaped path: `normalizePath` (unreserved
+/// `%XX` decoded, the others upper-cased), then `sanitizePath` (path parameters of dot and
+/// empty segments dropped, then `.`, `..` and `//` cleaned like Go's `URL.JoinPath`).
+/// `None` for a malformed escape, which Go's server rejects with a 400. Traefik's
+/// `encodedCharacters` would reject more, but Go's configuration leaves it unset (allow all).
+fn sanitize_path(raw: &str) -> Option<String> {
+    if !raw.starts_with('/') {
+        return Some(raw.to_string()); // `*` and the like: Go leaves relative paths alone
+    }
+    let b = raw.as_bytes();
+    let mut norm = String::with_capacity(raw.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != b'%' {
+            norm.push(b[i] as char);
+            i += 1;
+            continue;
+        }
+        let hex = raw
+            .get(i + 1..i + 3)
+            .filter(|h| h.bytes().all(|c| c.is_ascii_hexdigit()))?;
+        let c = u8::from_str_radix(hex, 16).ok()?;
+        if c.is_ascii_alphanumeric() || b"-._~".contains(&c) {
+            norm.push(c as char);
+        } else {
+            norm.push('%');
+            norm.push_str(&hex.to_ascii_uppercase());
+        }
+        i += 3;
+    }
+    let joined = norm
+        .split('/')
+        .map(|seg| match seg {
+            s if s.starts_with("..;") => "..",
+            s if s.starts_with(".;") => ".",
+            s if s.starts_with(';') => "",
+            s => s,
+        })
+        .collect::<Vec<_>>()
+        .join("/");
+    let mut out: Vec<&str> = Vec::new();
+    for seg in joined.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                out.pop();
+            }
+            s => out.push(s),
+        }
+    }
+    let mut clean = format!("/{}", out.join("/"));
+    if joined.ends_with('/') && !clean.ends_with('/') {
+        clean.push('/');
+    }
+    Some(clean)
+}
+
+/// Every `%XX` decoded (Go's `URL.Path`); the input is already validated.
+fn percent_decode(escaped: &str) -> String {
+    let b = escaped.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match escaped
+            .get(i + 1..i + 3)
+            .and_then(|h| u8::from_str_radix(h, 16).ok())
+        {
+            Some(c) if b[i] == b'%' => {
+                out.push(c);
+                i += 3;
+            }
+            _ => {
+                out.push(b[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Every value of a header, joined like Go's `strings.Join(values, ", ")`.
@@ -375,9 +481,17 @@ fn acme_token(path: &str) -> Option<&str> {
     (!token.is_empty() && !token.contains('/')).then_some(token)
 }
 
-/// Traefik's `stripPrefix`: the rest of the path, always with a leading slash.
-fn strip_prefix(uri: &str, prefix: &str) -> String {
-    let rest = uri.strip_prefix(prefix).unwrap_or(uri);
+/// Traefik's `stripPrefix` on the escaped path: drops what decodes to `prefix` (the router
+/// matched it), keeping a leading slash.
+fn strip_prefix(escaped: &str, prefix: &str) -> String {
+    let (b, mut i) = (escaped.as_bytes(), 0);
+    for _ in 0..prefix.len() {
+        if i >= b.len() {
+            break;
+        }
+        i += if b[i] == b'%' { 3 } else { 1 };
+    }
+    let rest = escaped.get(i.min(b.len())..).unwrap_or_default();
     if rest.starts_with('/') {
         rest.to_string()
     } else {
@@ -385,33 +499,16 @@ fn strip_prefix(uri: &str, prefix: &str) -> String {
     }
 }
 
-/// The address an IP allow list checks: the peer, or, when the peer is a trusted proxy,
-/// the last `X-Forwarded-For` hop that is not trusted. An IPv4-mapped IPv6 address
-/// counts as its IPv4 form (a dual-stack listener hands IPv4 peers over that way).
-fn client_ip(peer: IpAddr, xff: Option<&str>, trusted: &[IpNet]) -> IpAddr {
-    let is_trusted = |ip: &IpAddr| trusted.iter().any(|n| n.contains(ip));
-    let mut client = peer.to_canonical();
-    if !is_trusted(&client) {
-        return client;
-    }
-    for hop in xff.unwrap_or_default().rsplit(',') {
-        // A malformed hop ends the walk at the nearest proxy, never further out.
-        let Ok(ip) = hop.trim().parse::<IpAddr>() else {
-            break;
-        };
-        client = ip.to_canonical();
-        if !is_trusted(&client) {
-            break;
-        }
-    }
-    client
-}
-
 /// Traefik's `basicAuth` with bcrypt hashes; the hash check runs off the async threads.
 async fn basic_auth_ok(header: Option<&str>, users: &[(String, String)]) -> bool {
     let Some(creds) = header
-        .and_then(|h| h.strip_prefix("Basic "))
-        .and_then(|b| STANDARD.decode(b.trim()).ok())
+        // Go's `BasicAuth()`: the scheme is case-insensitive.
+        .and_then(|h| {
+            h.get(..6)
+                .filter(|p| p.eq_ignore_ascii_case("Basic "))
+                .map(|_| &h[6..])
+        })
+        .and_then(|b| STANDARD.decode(b).ok())
         .and_then(|b| String::from_utf8(b).ok())
     else {
         return false;
@@ -466,7 +563,8 @@ fn no_compression(session: &mut Session) {
     }
 }
 
-/// Answers the request from the proxy itself, as Go's `http.Error` writes it.
+/// Answers the request from the proxy itself. Traefik disables Content-Type sniffing, so
+/// a body only has the type its writer sets (`headers`).
 async fn respond(
     session: &mut Session,
     status: u16,
@@ -477,9 +575,6 @@ async fn respond(
     let mut resp = ResponseHeader::build(status, Some(headers.len() + 3))?;
     for (name, value) in headers {
         resp.insert_header(*name, value.to_string())?;
-    }
-    if !body.is_empty() {
-        resp.insert_header("Content-Type", "text/plain; charset=utf-8")?;
     }
     resp.insert_header("Content-Length", body.len().to_string())?;
     session
@@ -494,10 +589,6 @@ async fn respond(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn ip(s: &str) -> IpAddr {
-        s.parse().unwrap()
-    }
 
     #[test]
     fn acme_tokens_like_traefik() {
@@ -535,32 +626,27 @@ mod tests {
     }
 
     #[test]
-    fn client_ip_trusts_only_trusted_peers() {
-        let trusted: Vec<IpNet> = vec!["10.0.0.0/8".parse().unwrap()];
-        // An untrusted peer cannot pick its address.
-        assert_eq!(
-            client_ip(ip("1.1.1.1"), Some("2.2.2.2"), &trusted),
-            ip("1.1.1.1")
-        );
-        // A trusted proxy: the last hop that is not another trusted proxy.
-        assert_eq!(
-            client_ip(ip("10.0.0.1"), Some("9.9.9.9, 2.2.2.2, 10.0.0.7"), &trusted),
-            ip("2.2.2.2")
-        );
-        assert_eq!(client_ip(ip("10.0.0.1"), None, &trusted), ip("10.0.0.1"));
-        assert_eq!(
-            client_ip(ip("10.0.0.1"), Some("junk"), &trusted),
-            ip("10.0.0.1")
-        );
-        // IPv4-mapped peers are their IPv4 address.
-        assert_eq!(
-            client_ip(ip("::ffff:127.0.0.1"), None, &[]),
-            ip("127.0.0.1")
-        );
-        assert_eq!(
-            client_ip(ip("::ffff:10.0.0.1"), Some("2001:db8::23"), &trusted),
-            ip("2001:db8::23")
-        );
+    fn paths_are_sanitized_like_traefik() {
+        for (raw, want) in [
+            ("/admin", Some("/admin")),
+            ("/%61dmin", Some("/admin")),
+            ("//admin", Some("/admin")),
+            ("/x/../admin", Some("/admin")),
+            ("/./admin/./x/", Some("/admin/x/")),
+            ("/../../admin", Some("/admin")),
+            ("/a/..", Some("/")),
+            ("/x/..;/admin", Some("/admin")),
+            ("/;x/admin", Some("/admin")),
+            ("/a%2fb", Some("/a%2Fb")),
+            ("/a%20b", Some("/a%20b")),
+            ("/admin%", None),
+            ("/admin%zz", None),
+            ("/admin%+1", None),
+        ] {
+            assert_eq!(sanitize_path(raw).as_deref(), want, "{raw}");
+        }
+        assert_eq!(percent_decode("/a%2Fb%20c"), "/a/b c");
+        assert_eq!(strip_prefix("/api/v2%2Fx", "/api/v2"), "/%2Fx");
     }
 
     #[tokio::test]
@@ -571,6 +657,13 @@ mod tests {
         assert!(basic_auth_ok(Some(&header("ana", "secret")), &users).await);
         assert!(!basic_auth_ok(Some(&header("ana", "nope")), &users).await);
         assert!(!basic_auth_ok(Some(&header("bob", "secret")), &users).await);
+        assert!(
+            basic_auth_ok(
+                Some(&header("ana", "secret").replace("Basic", "bAsIc")),
+                &users
+            )
+            .await
+        );
         assert!(!basic_auth_ok(Some("Bearer x"), &users).await);
         assert!(!basic_auth_ok(None, &users).await);
     }
