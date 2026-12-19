@@ -1,3 +1,9 @@
+pub mod access_list;
 pub mod api_token;
+pub mod certificate;
+pub mod dns_provider;
+pub mod proxy_host;
+pub mod redirect_host;
 pub mod setting;
+pub mod stream;
 pub mod user;
