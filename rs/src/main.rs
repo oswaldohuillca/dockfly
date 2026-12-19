@@ -1,4 +1,7 @@
+use std::sync::Arc;
+
 use anyhow::{Context, Result};
+use dockfly::acme::{AcmeIssuer, DnsFactory, directory_url};
 use dockfly::api::{self, AppState};
 use dockfly::config::Config;
 use dockfly::serve::{HEADER_TIMEOUT, SHUTDOWN_GRACE, serve};
@@ -19,6 +22,25 @@ async fn run() -> Result<()> {
     let listen = config.listen;
     let setup_file = config.data_dir.join("setup-token");
     let state = AppState::open(config).await?;
+    state.prepare().await.context("applying the configuration")?;
+    if state.config.proxy {
+        let http = reqwest::Client::new();
+        let dns: DnsFactory = {
+            let (st, http) = (state.clone(), http.clone());
+            Arc::new(move |code| dockfly::acme::dns::provider(code, &st.dns_env(code), http.clone()))
+        };
+        let issuer = AcmeIssuer::new(
+            directory_url(),
+            &state.config.acme_email,
+            state.config.data_dir.join("acme-account.json"),
+            state.shared.challenges.clone(),
+            dns,
+            http,
+        );
+        state.start_proxy(Arc::new(issuer))?;
+    } else {
+        tracing::info!("Proxy disabled (DOCKFLY_PROXY=off): routes are computed but not served");
+    }
     // Fresh install: creating the administrator requires this code, which only
     // someone with access to the server can see.
     let token = state.prepare_setup_token().await.context("preparing the setup code")?;
@@ -26,12 +48,25 @@ async fn run() -> Result<()> {
         tracing::warn!(also_in = %setup_file.display(), "fresh install: use the setup code {token} to create the administrator");
     }
     let store = state.store.clone();
-    let app = api::router(state);
+    let app = api::router(state.clone());
     let listener = tokio::net::TcpListener::bind(listen)
         .await
         .with_context(|| format!("listening on {listen}"))?;
     tracing::info!(%listen, "dockfly listening");
-    serve(listener, app, shutdown(), HEADER_TIMEOUT, SHUTDOWN_GRACE).await;
+    // The panel and the proxy drain at the same time.
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        shutdown().await;
+        stop.send_replace(true);
+    });
+    let wait = |mut rx: tokio::sync::watch::Receiver<bool>| async move {
+        let _ = rx.wait_for(|s| *s).await;
+    };
+    let proxy = async {
+        wait(stopped.clone()).await;
+        state.stop_proxy().await;
+    };
+    tokio::join!(serve(listener, app, wait(stopped.clone()), HEADER_TIMEOUT, SHUTDOWN_GRACE), proxy);
     // Checkpoints the WAL, like Go's deferred Close.
     store.db().clone().close().await.context("closing the database")?;
     tracing::info!("dockfly stopped");

@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 
 use super::AppState;
 use super::errors::{ApiError, INVALID_API_TOKEN, UNAUTHENTICATED, internal};
-use super::session::{cookie_name, is_https};
+use super::session::cookie_name;
 use crate::store::{api_token, user};
 
 pub(super) const TOKEN_PREFIX: &str = "dfy_";
@@ -136,7 +136,7 @@ pub async fn authorize(OriginalUri(uri): OriginalUri, cur: CurrentUser, req: Req
 
 /// The user of the session cookie, if it is valid.
 pub async fn session_user(st: &AppState, headers: &HeaderMap) -> Result<Option<user::Model>, ApiError> {
-    let Some(value) = cookie_value(headers, cookie_name(is_https(headers))) else { return Ok(None) };
+    let Some(value) = cookie_value(headers, cookie_name(st.config.proxy)) else { return Ok(None) };
     let Ok((id, version)) = st.signer.verify(value) else { return Ok(None) };
     let u = st.store.user_by_id(id).await.map_err(internal)?;
     Ok(u.filter(|u| u.session_version == version && !u.password_hash.is_empty()))

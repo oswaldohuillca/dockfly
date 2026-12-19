@@ -156,7 +156,7 @@ async fn session_cookie_attributes_logout_and_revocation() {
     }
     assert!(!c.contains("Secure"), "{c}");
 
-    // Behind HTTPS (X-Forwarded-Proto) it is a __Host- cookie and Secure.
+    // Behind HTTPS (X-Forwarded-Proto) it is Secure; the __Host- name needs the proxy on.
     let r = reqwest::Client::new()
         .post(format!("{}/api/auth/login", app.base))
         .header("content-type", "application/json")
@@ -166,7 +166,7 @@ async fn session_cookie_attributes_logout_and_revocation() {
         .await
         .unwrap();
     let secure = r.headers()[SET_COOKIE].to_str().unwrap().to_string();
-    assert!(secure.starts_with("__Host-dockfly_session=") && secure.contains("; Secure"), "{secure}");
+    assert!(secure.starts_with("dockfly_session=") && secure.contains("; Secure"), "{secure}");
     let secure_pair = secure.split(';').next().unwrap().to_string();
     let me = |cookie: String| {
         let app = &app;

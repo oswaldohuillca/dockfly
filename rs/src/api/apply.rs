@@ -1,0 +1,240 @@
+//! Publishing the configuration (Go's `Apply`): the database becomes the route table, the
+//! served certificates, the stream listeners and the ACME wanted list, swapped live. Also
+//! the proxy's start and stop, and `/api/status`.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use axum::Json;
+use axum::extract::State;
+use serde_json::{Value, json};
+
+use super::AppState;
+use crate::acme::{Issuer, Manager};
+use crate::proxy::certs::AcmeJson;
+use crate::proxy::route::{CustomCert, NO_RESOLVER, dns_resolver};
+use crate::proxy::server;
+use crate::proxy::table::RouteTable;
+use crate::routing::{self, Previews, Snapshot};
+use crate::store::{Certificate, DnsProvider, SETTING_PREVIEW_ACCESS_LIST, SETTING_PREVIEW_DOMAIN};
+
+/// How long a shutdown lets the proxy's requests and the streams' connections finish.
+const DRAIN: Duration = Duration::from_secs(10);
+
+/// Where each SSL route's certificate comes from: one of ours that covers it, Let's Encrypt
+/// over DNS if it sits in a configured zone, or Let's Encrypt over HTTP.
+pub struct CertPlan {
+    pub custom: Vec<Certificate>,
+    pub dns: Vec<DnsProvider>,
+}
+
+impl CertPlan {
+    pub fn resolver(&self, domains: &[String]) -> String {
+        if self.custom.iter().any(|c| domains.iter().all(|d| covers(&c.domains, d))) {
+            return NO_RESOLVER.into();
+        }
+        for p in &self.dns {
+            if domains.iter().all(|d| p.zones.iter().any(|z| in_zone(z, d))) {
+                return dns_resolver(&p.provider);
+            }
+        }
+        String::new()
+    }
+}
+
+/// Whether a certificate for `names` covers `domain` (wildcards cover a single level).
+pub fn covers(names: &[String], domain: &str) -> bool {
+    names.iter().any(|n| {
+        n == domain
+            || n.strip_prefix("*.").is_some_and(|rest| {
+                domain.split_once('.').is_some_and(|(_, parent)| parent == rest) && !domain.starts_with("*.")
+            })
+    })
+}
+
+/// Whether `domain` belongs to `zone` (or is the zone).
+pub fn in_zone(zone: &str, domain: &str) -> bool {
+    let domain = domain.strip_prefix("*.").unwrap_or(domain);
+    domain == zone || domain.strip_suffix(zone).is_some_and(|d| d.ends_with('.'))
+}
+
+impl AppState {
+    /// Startup: the first apply, which also loads `acme.json` into the served certificates.
+    pub async fn prepare(&self) -> Result<()> {
+        self.apply().await
+    }
+
+    /// Publishes the current state. It runs in its own task: a client that disconnects after
+    /// saving a change doesn't leave the proxy behind the database.
+    pub async fn apply(&self) -> Result<()> {
+        let st = self.clone();
+        tokio::spawn(async move { st.apply_now().await }).await.context("apply task")?
+    }
+
+    async fn apply_now(&self) -> Result<()> {
+        // Snapshot under the lock: the last apply to finish has seen every change before it.
+        let _lock = self.apply_lock.lock().await;
+        let snap = self.snapshot().await?;
+        let plan = routing::build(&snap);
+        let table = RouteTable::build(&plan.dynamic);
+        let wanted = table.cert_requests.clone();
+        self.shared.table.store(Arc::new(table));
+
+        if self.config.proxy {
+            for (spec, err) in self.streams.apply(&plan.dynamic.streams).await {
+                tracing::error!(port = spec.port, protocol = %spec.protocol, "stream {} can't listen: {err}", spec.name);
+            }
+        }
+
+        let mut envs = BTreeMap::new();
+        for p in self.store.list_dns_providers().await? {
+            let env = self.secrets.open(&p.env_enc).ok().and_then(|raw| serde_json::from_slice(&raw).ok());
+            envs.insert(p.provider, env.unwrap_or_default());
+        }
+        *self.dns_envs.lock().expect("dns env lock") = envs;
+
+        let custom = plan.dynamic.custom_certs;
+        let acme = AcmeJson::load(&self.acme_json_path()).map(|a| a.certificates()).unwrap_or_else(|e| {
+            tracing::error!("ACME certificates not served: {e:#}");
+            Vec::new()
+        });
+        self.shared.certs.replace(&custom, &acme);
+        self.acme_wanted.send_replace((wanted, custom));
+        Ok(())
+    }
+
+    /// Everything that affects routing. Sites, apps and previews come in later phases.
+    pub async fn snapshot(&self) -> Result<Snapshot> {
+        let s = &self.store;
+        let plan = self.load_cert_plan().await?;
+        let custom_certs = plan
+            .custom
+            .iter()
+            .filter_map(|c| {
+                let key = self.secrets.open(&c.key_enc).ok().and_then(|k| String::from_utf8(k).ok());
+                if key.is_none() {
+                    tracing::error!(id = c.id, "certificate {:?}: its key can't be decrypted, skipped", c.name);
+                }
+                Some(CustomCert { id: c.id, domains: c.domains.clone(), cert_pem: c.cert_pem.clone(), key_pem: key? })
+            })
+            .collect();
+        let previews = Previews {
+            domain: s.get_setting(SETTING_PREVIEW_DOMAIN).await?,
+            // The list counts as in use even when previews are disabled.
+            access_list_id: s.get_setting(SETTING_PREVIEW_ACCESS_LIST).await?.trim().parse().ok(),
+            by_site: BTreeMap::new(),
+        };
+        Ok(Snapshot {
+            hosts: s.list_proxy_hosts().await?,
+            sites: Vec::new(),
+            apps: Vec::new(),
+            redirects: s.list_redirects().await?,
+            streams: s.list_streams().await?,
+            access_lists: s.list_access_lists().await?,
+            previews,
+            custom_certs,
+            static_url: self.static_url(),
+            resolver: Box::new(move |d: &[String]| plan.resolver(d)),
+        })
+    }
+
+    pub async fn load_cert_plan(&self) -> Result<CertPlan> {
+        Ok(CertPlan { custom: self.store.list_certificates().await?, dns: self.store.list_dns_providers().await? })
+    }
+
+    /// A DNS provider's environment variables, as of the last apply (empty if unknown).
+    pub fn dns_env(&self, code: &str) -> BTreeMap<String, String> {
+        self.dns_envs.lock().expect("dns env lock").get(code).cloned().unwrap_or_default()
+    }
+
+    /// The static server's internal URL, for the proxy.
+    pub fn static_url(&self) -> String {
+        let addr = &self.config.static_addr;
+        match addr.strip_prefix(':') {
+            Some(_) => format!("http://127.0.0.1{addr}"),
+            None => format!("http://{addr}"),
+        }
+    }
+
+    /// Ports a stream can't use: Dockfly itself listens on them.
+    pub fn reserved_ports(&self) -> BTreeMap<u16, String> {
+        let c = &self.config;
+        let static_url = self.static_url();
+        [c.http_addr.as_str(), &c.https_addr, &c.listen_addr, static_url.trim_start_matches("http://")]
+            .into_iter()
+            .filter_map(|a| Some((a.rsplit_once(':')?.1.parse().ok()?, a.to_string())))
+            .collect()
+    }
+
+    pub fn acme_json_path(&self) -> PathBuf {
+        self.config.data_dir.join("traefik/acme.json")
+    }
+
+    /// Binds the proxy's listeners and starts the ACME manager. A port that can't be bound
+    /// is logged and shown in `/api/status`; the panel keeps serving.
+    pub fn start_proxy(&self, issuer: Arc<dyn Issuer>) -> Result<()> {
+        let handle = server::start(&self.config.http_addr, &self.config.https_addr, self.shared.clone())?;
+        *self.proxy.lock().expect("proxy lock") = Some(handle);
+        let manager = Manager::new(issuer, self.acme_json_path(), self.shared.certs.clone(), self.tracker.clone());
+        // `prepare` already sent the real wanted list, so the first pass doesn't prune the backoff.
+        tokio::spawn(Arc::new(manager).run(self.acme_wanted.subscribe(), self.acme_stop.subscribe()));
+        Ok(())
+    }
+
+    /// Stops the proxy and the streams (letting their traffic finish for up to 10 s) and ACME.
+    pub async fn stop_proxy(&self) {
+        self.acme_stop.send_replace(true);
+        let handle = self.proxy.lock().expect("proxy lock").take();
+        let proxy = async {
+            if let Some(h) = handle {
+                h.shutdown().await;
+            }
+        };
+        tokio::join!(proxy, self.streams.shutdown(DRAIN));
+    }
+}
+
+/// `GET /api/status`. The `traefik` key stays for the panel; it now describes the proxy.
+pub async fn status(State(st): State<AppState>) -> Json<Value> {
+    let proxy = if st.config.proxy {
+        let status = st.proxy.lock().expect("proxy lock").as_ref().map(|h| h.status()).unwrap_or_default();
+        serde_json::to_value(status).expect("status serializes")
+    } else {
+        json!({"running": false, "last_error": "Proxy disabled (development mode)"})
+    };
+    Json(json!({
+        "version": option_env!("DOCKFLY_VERSION").unwrap_or("dev"),
+        "docker_available": false,
+        "traefik": proxy,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn cert_plan() {
+        let plan = CertPlan {
+            custom: vec![Certificate { domains: s(&["own.com", "*.own.com"]), ..Default::default() }],
+            dns: vec![DnsProvider { provider: "cloudflare".into(), zones: s(&["zone.com"]), ..Default::default() }],
+        };
+        assert_eq!(plan.resolver(&s(&["api.own.com"])), "-");
+        assert_eq!(plan.resolver(&s(&["own.com", "x.own.com"])), "-");
+        assert_eq!(plan.resolver(&s(&["a.b.own.com"])), "");
+        // As Go: the exact name matches, but a wildcard never covers another wildcard.
+        assert_eq!(plan.resolver(&s(&["*.own.com"])), "-");
+        assert!(!covers(&s(&["*.com"]), "*.own.com"));
+        assert_eq!(plan.resolver(&s(&["*.zone.com", "zone.com"])), "dns-cloudflare");
+        assert_eq!(plan.resolver(&s(&["other.com"])), "");
+        assert_eq!(plan.resolver(&s(&["zone.com", "other.com"])), "");
+        assert!(!in_zone("zone.com", "badzone.com"));
+    }
+}

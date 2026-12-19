@@ -1,18 +1,25 @@
 //! The HTTP API: router, shared state and middleware chain.
 
+pub mod access_lists;
 pub mod account;
+pub mod apply;
 pub mod auth_layer;
+pub mod certificates;
 pub mod domains;
 pub mod errors;
 pub mod json;
 pub mod middleware;
+pub mod proxy_hosts;
 pub mod rate_limit;
+pub mod redirects;
 pub mod session;
 mod setup_token;
+pub mod streams;
 pub mod tokens;
 pub mod two_factor;
 pub mod users;
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -21,12 +28,18 @@ use axum::Router;
 use axum::middleware::{from_fn, from_fn_with_state};
 use axum::handler::Handler;
 use axum::routing::{MethodRouter, any, delete, get, post, put};
+use tokio::sync::watch;
 use tower_http::catch_panic::CatchPanicLayer;
 
 use rate_limit::{Failures, RateLimit};
 
 use crate::auth::Signer;
 use crate::config::Config;
+use crate::proxy::certs::{CertStore, CertTracker};
+use crate::proxy::route::{CertRequest, CustomCert};
+use crate::proxy::server::ProxyHandle;
+use crate::proxy::service::ProxyShared;
+use crate::proxy::streams::StreamManager;
 use crate::secrets;
 use crate::store::Store;
 
@@ -49,6 +62,19 @@ pub struct AppState {
     mfa_fail: Arc<Failures<i64>>,
     /// When each API token's last use was last recorded.
     touched: Arc<Mutex<std::collections::HashMap<i64, std::time::Instant>>>,
+    /// What the proxy serves: the route table and certificates, swapped by `apply`.
+    pub shared: ProxyShared,
+    pub streams: Arc<StreamManager>,
+    pub tracker: Arc<CertTracker>,
+    /// The certificates the ACME manager keeps issued, with the custom ones it stays out of.
+    pub acme_wanted: watch::Sender<(Vec<CertRequest>, Vec<CustomCert>)>,
+    acme_stop: watch::Sender<bool>,
+    /// Serializes `apply`.
+    pub apply_lock: Arc<tokio::sync::Mutex<()>>,
+    /// `None` until the proxy starts (never in development).
+    pub proxy: Arc<Mutex<Option<ProxyHandle>>>,
+    /// The DNS providers' opened environment variables, by provider code, as of the last apply.
+    dns_envs: Arc<Mutex<BTreeMap<String, BTreeMap<String, String>>>>,
 }
 
 impl AppState {
@@ -62,7 +88,20 @@ impl AppState {
             secrets: Arc::new(secrets::SecretBox::load_or_create(
                 &config.data_dir.join("encryption.key"),
             )?),
+            shared: ProxyShared {
+                table: Arc::default(),
+                certs: Arc::new(CertStore::new()),
+                challenges: Arc::default(),
+                trusted: Arc::new(config.trusted_proxies.clone()),
+            },
             config: Arc::new(config),
+            streams: Arc::default(),
+            tracker: Arc::default(),
+            acme_wanted: watch::Sender::new(Default::default()),
+            acme_stop: watch::Sender::new(false),
+            apply_lock: Arc::default(),
+            proxy: Arc::default(),
+            dns_envs: Arc::default(),
             setup_token: Arc::default(),
             setup_lock: Arc::default(),
             login_fail: Arc::default(),
@@ -108,7 +147,10 @@ pub fn router_with_authed(state: AppState, extra: Router<AppState>, authed_extra
     let authed = authed_extra;
     let authed = collection(authed, "/tokens", get(tokens::list).post(tokens::create));
     let authed = collection(authed, "/users", get(users::list).post(users::invite));
+    // Proxy hosts, access lists and redirects (`proxy_hosts`, `access_lists`, `redirects`) go here.
+    // Certificates, DNS providers and streams (`certificates`, `streams`) go here.
     let authed = authed
+        .route("/status", get(apply::status))
         .route("/auth/me", get(session::me))
         .route("/auth/password", put(account::change_password.layer(account_limit.clone())))
         .route("/tokens/{id}", delete(tokens::remove))

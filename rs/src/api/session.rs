@@ -39,16 +39,15 @@ const SETUP_TOKEN_INVALID: ApiError = ApiError::new(
     "Wrong setup code: find it in Dockfly's logs (docker logs dockfly) or in /data/setup-token",
 );
 
-// shortcut: cookie name/Secure follow X-Forwarded-Proto, not the supervisor like Go; switch when the Traefik supervisor is ported
-/// Behind HTTPS (the proxy says so), the cookie uses the `__Host-` prefix,
-/// which requires Secure, Path=/ and no Domain. Over plain HTTP (development)
-/// it uses the bare name, so the cookie works without HTTPS.
+/// Whether the request came over HTTPS, as the proxy in front says.
 pub fn is_https(headers: &HeaderMap) -> bool {
     headers.get("x-forwarded-proto").is_some_and(|v| v == "https")
 }
 
-pub fn cookie_name(secure: bool) -> &'static str {
-    if secure { "__Host-dockfly_session" } else { "dockfly_session" }
+/// With the proxy on (production) the cookie uses the `__Host-` prefix, which requires
+/// Secure, Path=/ and no Domain. In development it uses the bare name, so it works over HTTP.
+pub fn cookie_name(proxy: bool) -> &'static str {
+    if proxy { "__Host-dockfly_session" } else { "dockfly_session" }
 }
 
 fn http_date(t: SystemTime) -> String {
@@ -56,9 +55,9 @@ fn http_date(t: SystemTime) -> String {
 }
 
 /// A `Set-Cookie` header like Go's `http.SetCookie`. `expires: None` clears the cookie.
-fn set_cookie(headers: &HeaderMap, value: &str, expires: Option<SystemTime>) -> (axum::http::HeaderName, HeaderValue) {
-    let secure = is_https(headers);
-    let mut c = format!("{}={value}; Path=/", cookie_name(secure));
+fn set_cookie(st: &AppState, headers: &HeaderMap, value: &str, expires: Option<SystemTime>) -> (axum::http::HeaderName, HeaderValue) {
+    let secure = st.config.proxy || is_https(headers);
+    let mut c = format!("{}={value}; Path=/", cookie_name(st.config.proxy));
     match expires {
         Some(t) => c.push_str(&format!("; Expires={}", http_date(t))),
         None => c.push_str("; Max-Age=0"),
@@ -74,7 +73,7 @@ fn set_cookie(headers: &HeaderMap, value: &str, expires: Option<SystemTime>) -> 
 /// Starts a session for `u`: the response carries its cookie.
 pub fn start_session(st: &AppState, headers: &HeaderMap, u: &user::Model, body: impl IntoResponse) -> Response {
     let (token, exp) = st.signer.issue(u.id, u.session_version);
-    ([set_cookie(headers, &token, Some(exp))], body).into_response()
+    ([set_cookie(st, headers, &token, Some(exp))], body).into_response()
 }
 
 pub use crate::store::go_time::rfc3339 as go_time;
@@ -194,7 +193,7 @@ pub async fn logout(State(st): State<AppState>, headers: HeaderMap) -> Result<Re
     {
         tracing::error!(error = %e, "bumping the session version");
     }
-    Ok(([set_cookie(&headers, "", None)], StatusCode::NO_CONTENT).into_response())
+    Ok(([set_cookie(&st, &headers, "", None)], StatusCode::NO_CONTENT).into_response())
 }
 
 pub async fn me(cur: CurrentUser) -> Json<Value> {

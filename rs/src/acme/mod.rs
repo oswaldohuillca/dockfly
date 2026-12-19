@@ -481,6 +481,20 @@ impl Manager {
     /// One pass: issues every wanted certificate that is missing or has fewer than 30 days left.
     pub async fn ensure(&self, wanted: &[CertRequest], custom: &[CustomCert], now: DateTime<Utc>) {
         self.certs.replace(custom, &self.acme_certs());
+        // An existing acme.json that can't be read would make every set look missing: ordering them
+        // all would burn Let's Encrypt's rate limits, so wait until it loads again.
+        let absent = std::fs::metadata(&self.acme_json)
+            .is_err_and(|e| matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory));
+        if let Err(e) = AcmeJson::load(&self.acme_json)
+            && !absent
+        {
+            let msg = format!("{e:#}");
+            tracing::error!("not ordering certificates until acme.json loads: {msg}");
+            for req in wanted {
+                self.tracker.record_error(&req.domains, &msg, now);
+            }
+            return;
+        }
         {
             let mut backoff = self.backoff.lock().expect("backoff lock");
             let before = backoff.len();
@@ -706,6 +720,26 @@ mod tests {
         assert!(st.error.contains("rateLimited"));
         assert_eq!(st.hint, hint("rateLimited"));
         assert!(!st.hint.is_empty());
+    }
+
+    #[tokio::test]
+    async fn unreadable_acme_json_orders_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Arc::new(Fake::default());
+        let (m, _, tracker) = manager(fake.clone(), &dir);
+        let path = dir.path().join("traefik/acme.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "{not json").unwrap();
+        let wanted = [req(CERT_RESOLVER, &["a.test"])];
+        m.ensure(&wanted, &[], now()).await;
+        assert_eq!(fake.calls(), 0);
+        let st = &tracker.status(&[], &["a.test".into()], now(), &HashMap::new())[0];
+        assert_eq!(st.status, CERT_ERROR);
+        assert!(st.error.contains("acme.json"), "{}", st.error);
+
+        std::fs::remove_file(&path).unwrap();
+        m.ensure(&wanted, &[], now()).await;
+        assert_eq!(fake.calls(), 1);
     }
 
     #[tokio::test]
