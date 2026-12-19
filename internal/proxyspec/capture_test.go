@@ -5,6 +5,9 @@
 // Traefik v3.7 binary:
 //
 //	DOCKFLY_CAPTURE=1 TRAEFIK_BIN=/path/to/traefik go test ./internal/proxyspec -run TestCaptureProxySpec
+//
+// After a recapture, rerun rs/tests/fixtures/make-go-proxy-fixture.sh and commit
+// everything: certificates and password hashes are regenerated each time.
 package proxyspec
 
 import (
@@ -327,7 +330,7 @@ type snapshotFile struct {
 
 func i64(v int64) *int64 { return &v }
 
-func upURL(scheme, name string) (host string, port int) {
+func upURL(name string) (host string, port int) {
 	return "127.0.0.1", upstreamPorts[name]
 }
 
@@ -342,7 +345,7 @@ func buildSnapshot(t *testing.T) snapshotFile {
 		return string(h)
 	}
 	host := func(id int64, domains []string, target string, mod func(*store.ProxyHost)) *store.ProxyHost {
-		h, p := upURL("http", target)
+		h, p := upURL(target)
 		ph := &store.ProxyHost{
 			ID: id, Domains: domains, TargetType: "external", ForwardScheme: "http", ForwardHost: h, ForwardPort: p,
 			PreserveHost: true, Enabled: true, Locations: []store.ProxyLocation{}, CreatedAt: at, UpdatedAt: at,
@@ -353,7 +356,7 @@ func buildSnapshot(t *testing.T) snapshotFile {
 		return ph
 	}
 	loc := func(path, target string, mod func(*store.ProxyLocation)) store.ProxyLocation {
-		h, p := upURL("http", target)
+		h, p := upURL(target)
 		l := store.ProxyLocation{
 			Path: path, TargetType: "external", ForwardScheme: "http", ForwardHost: h, ForwardPort: p, Access: store.LocationAccessInherit,
 		}
@@ -426,6 +429,11 @@ func secure(c specCase) specCase {
 	return c
 }
 
+func withSNI(c specCase, sni string) specCase {
+	c.Request.SNI = sni
+	return c
+}
+
 func basic(user, pass string) map[string]string {
 	return map[string]string{"Authorization": "Basic " + base64.StdEncoding.EncodeToString([]byte(user+":"+pass))}
 }
@@ -449,6 +457,8 @@ func buildCases() []specCase {
 		secure(get("https unknown SNI", "unknown.test", "/", nil)),
 		secure(get("https unknown host under the custom certificate", "unknown.own.com", "/", nil)),
 
+		get("http Host with an explicit port", "plain.test:8080", "/", nil),
+		withSNI(secure(get("https Host with an explicit port", "secure.own.com:8443", "/", nil)), "secure.own.com"),
 		get("http nohost.test with a path", "nohost.test", "/x/y?z=1", nil),
 
 		get("app.test / is denied by the IP list even with credentials", "app.test", "/", basic("ana", "secret1")),
@@ -560,6 +570,9 @@ func TestCaptureProxySpec(t *testing.T) {
 	bin := os.Getenv("TRAEFIK_BIN")
 	if os.Getenv("DOCKFLY_CAPTURE") != "1" || bin == "" {
 		t.Skip("set DOCKFLY_CAPTURE=1 and TRAEFIK_BIN to capture Traefik's behavior")
+	}
+	if out, err := exec.Command(bin, "version").CombinedOutput(); err != nil || !strings.Contains(string(out), "3.7") {
+		t.Fatalf("TRAEFIK_BIN must be Traefik v3.7, got %v:\n%s", err, out)
 	}
 	fixtures, err := filepath.Abs("../../rs/tests/fixtures")
 	if err != nil {

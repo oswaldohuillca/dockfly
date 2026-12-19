@@ -418,6 +418,64 @@
     }
   },
   {
+    "name": "http Host with an explicit port",
+    "request": {
+      "method": "GET",
+      "scheme": "http",
+      "host": "plain.test:8080",
+      "path": "/",
+      "headers": {}
+    },
+    "expect": {
+      "status": 200,
+      "headers": {},
+      "upstream": {
+        "name": "a",
+        "method": "GET",
+        "path": "/",
+        "host": "plain.test:8080",
+        "headers": {
+          "X-Forwarded-For": "127.0.0.1",
+          "X-Forwarded-Host": "plain.test:8080",
+          "X-Forwarded-Port": "8080",
+          "X-Forwarded-Proto": "http",
+          "X-Real-Ip": "127.0.0.1"
+        }
+      }
+    }
+  },
+  {
+    "name": "https Host with an explicit port",
+    "request": {
+      "method": "GET",
+      "scheme": "https",
+      "host": "secure.own.com:8443",
+      "sni": "secure.own.com",
+      "path": "/",
+      "headers": {}
+    },
+    "expect": {
+      "status": 200,
+      "headers": {
+        "Strict-Transport-Security": "max-age=31536000; includeSubDomains"
+      },
+      "cert_cn": "own.com",
+      "upstream": {
+        "name": "a",
+        "method": "GET",
+        "path": "/",
+        "host": "secure.own.com:8443",
+        "headers": {
+          "X-Forwarded-For": "127.0.0.1",
+          "X-Forwarded-Host": "secure.own.com:8443",
+          "X-Forwarded-Port": "8443",
+          "X-Forwarded-Proto": "https",
+          "X-Real-Ip": "127.0.0.1"
+        }
+      }
+    }
+  },
+  {
     "name": "http nohost.test with a path",
     "request": {
       "method": "GET",

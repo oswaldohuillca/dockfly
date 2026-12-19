@@ -301,7 +301,7 @@
       "users": [
         {
           "username": "ana",
-          "password_hash": "$2a$10$8HzN57u.ZLxIf2MaE.9bnukk0NmNkv.gbmpk2KDCI8MlTR24zTxEK"
+          "password_hash": "$2a$10$QnQ8s4.WBTXBWLAaOtSpYehw8sjMwmbF/iKi0JXO9IspqOd8gnyDG"
         }
       ],
       "allow_ips": [
@@ -315,7 +315,7 @@
       "users": [
         {
           "username": "bob",
-          "password_hash": "$2a$10$aVcH2qF3p6pkB9CwWRJPfu.Z5z7qBxncS7A83yqVdnaIQlN13OUSG"
+          "password_hash": "$2a$10$NwiT5wb8lFHdGPMXQwF6Puc1X7Fgfa02dKdDODAMZdlkV2Law.Jnq"
         }
       ],
       "allow_ips": [],
