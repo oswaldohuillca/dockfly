@@ -14,6 +14,7 @@ use super::access_lists::check_access_list;
 use super::domains::{DOMAIN_IN_USE, is_valid_host, normalize_domains};
 use super::errors::{ApiError, internal};
 use super::users::path_id;
+use super::json::null_default;
 use super::{AppState, JsonBody};
 use crate::store::{
     LOCATION_ACCESS_INHERIT, LOCATION_ACCESS_LIST, LOCATION_ACCESS_PUBLIC, ProxyHost, ProxyLocation, TARGET_DOCKER,
@@ -71,18 +72,28 @@ pub const OWNER_REDIRECT: &str = "redirect";
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields, default)]
 pub struct ProxyHostInput {
+    #[serde(deserialize_with = "null_default")]
     domains: Vec<String>,
+    #[serde(deserialize_with = "null_default")]
     target_type: String,
+    #[serde(deserialize_with = "null_default")]
     forward_scheme: String,
+    #[serde(deserialize_with = "null_default")]
     forward_host: String,
+    #[serde(deserialize_with = "null_default")]
     forward_port: i64,
+    #[serde(deserialize_with = "null_default")]
     ssl: bool,
+    #[serde(deserialize_with = "null_default")]
     force_https: bool,
+    #[serde(deserialize_with = "null_default")]
     hsts: bool,
+    #[serde(deserialize_with = "null_default")]
     skip_tls_verify: bool,
     preserve_host: Option<bool>,
     access_list_id: Option<i64>,
     enabled: Option<bool>,
+    #[serde(deserialize_with = "null_default")]
     locations: Vec<LocationInput>,
 }
 
@@ -90,12 +101,19 @@ pub struct ProxyHostInput {
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields, default)]
 pub struct LocationInput {
+    #[serde(deserialize_with = "null_default")]
     path: String,
+    #[serde(deserialize_with = "null_default")]
     target_type: String,
+    #[serde(deserialize_with = "null_default")]
     forward_scheme: String,
+    #[serde(deserialize_with = "null_default")]
     forward_host: String,
+    #[serde(deserialize_with = "null_default")]
     forward_port: i64,
+    #[serde(deserialize_with = "null_default")]
     strip_prefix: bool,
+    #[serde(deserialize_with = "null_default")]
     access: String,
     access_list_id: Option<i64>,
 }

@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 
 use axum::Json;
+use bcrypt::BcryptError;
 use axum::extract::{FromRequest, Path, Request, State};
 use axum::http::StatusCode;
 use ipnet::IpNet;
@@ -14,6 +15,7 @@ use serde_json::{Value, json};
 use super::errors::{ApiError, UNEXPECTED, internal};
 use super::proxy_hosts::apply;
 use super::users::path_id;
+use super::json::null_default;
 use super::{AppState, JsonBody};
 use crate::auth::hash_password;
 use crate::routing;
@@ -49,16 +51,21 @@ const MIN_PASSWORD: usize = 6;
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields, default)]
 pub struct AccessListInput {
+    #[serde(deserialize_with = "null_default")]
     name: String,
+    #[serde(deserialize_with = "null_default")]
     users: Vec<UserInput>,
+    #[serde(deserialize_with = "null_default")]
     allow_ips: Vec<String>,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields, default)]
 pub struct UserInput {
+    #[serde(deserialize_with = "null_default")]
     username: String,
     /// Empty when editing = keep the current one.
+    #[serde(deserialize_with = "null_default")]
     password: String,
 }
 
@@ -83,8 +90,13 @@ impl AccessListInput {
                 if u.password.len() < MIN_PASSWORD {
                     return Err(PASSWORD_SHORT.with("username", username).with("min", MIN_PASSWORD));
                 }
-                hash = hash_password(&u.password)
-                    .map_err(|e| ApiError { status: StatusCode::BAD_REQUEST, ..UNEXPECTED.with("detail", e) })?;
+                hash = hash_password(&u.password).map_err(|e| {
+                    let detail = match e {
+                        BcryptError::Truncation(_) => "bcrypt: password length exceeds 72 bytes".to_string(),
+                        e => e.to_string(),
+                    };
+                    ApiError { status: StatusCode::BAD_REQUEST, ..UNEXPECTED.with("detail", detail) }
+                })?;
             }
             if hash.is_empty() {
                 return Err(PASSWORD_MISSING.with("username", username));

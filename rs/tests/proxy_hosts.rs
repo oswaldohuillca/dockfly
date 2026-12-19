@@ -95,6 +95,14 @@ async fn proxy_host_locations() {
         let (code, body) = send(&app, Method::POST, "/api/proxy-hosts", &host(locations)).await;
         assert_eq!((code, body["code"].as_str()), (StatusCode::BAD_REQUEST, Some(want)), "{name}: {body}");
     }
+    for path in ["/a b", "/a?b", "/a#b", "/a`b"] {
+        let loc = json!([{"path": path, "target_type": "external", "forward_host": "api", "forward_port": 1}]);
+        let (code, body) = send(&app, Method::POST, "/api/proxy-hosts", &host(&loc.to_string())).await;
+        assert_eq!((code, body["code"].as_str()), (StatusCode::BAD_REQUEST, Some("location_path_invalid")), "{path}");
+    }
+    let missing = r#"[{"path":"/api","target_type":"external","forward_host":"api","forward_port":1,"access":"list","access_list_id":99}]"#;
+    let (code, body) = send(&app, Method::POST, "/api/proxy-hosts", &host(missing)).await;
+    assert_eq!((code, body["code"].as_str()), (StatusCode::BAD_REQUEST, Some("access_list_missing")));
     let (_, body) = send(&app, Method::POST, "/api/proxy-hosts", &host(r#"[{"path":"/api","target_type":"external","forward_host":"api"}]"#)).await;
     assert_eq!(body["error"], "Location /api: The port must be between 1 and 65535");
     assert_eq!(body["params"], json!({"path": "/api", "detail": "The port must be between 1 and 65535"}));
@@ -211,4 +219,29 @@ async fn collections_accept_trailing_slash() {
     assert_eq!(send(&app, Method::POST, "/api/proxy-hosts", host).await.0, StatusCode::CREATED);
     let (code, body) = send(&app, Method::PUT, "/api/proxy-hosts/1/", host).await;
     assert_eq!((code, body["code"].as_str()), (StatusCode::NOT_FOUND, Some("route_not_found")));
+}
+
+#[tokio::test]
+async fn locations_are_capped_and_null_means_default() {
+    let app = started().await;
+    // Like Go, locations past the 50th are dropped without an error.
+    let locations: Vec<Value> = (0..51)
+        .map(|i| json!({"path": format!("/p{i}"), "target_type": "external", "forward_host": "api", "forward_port": 1}))
+        .collect();
+    let body = json!({"domains": ["a.test"], "target_type": "external", "forward_host": "x", "forward_port": 80, "locations": locations});
+    let (code, body) = send(&app, Method::POST, "/api/proxy-hosts", &body.to_string()).await;
+    assert_eq!(code, StatusCode::CREATED, "{body}");
+    assert_eq!(body["proxy_host"]["locations"].as_array().unwrap().len(), 50);
+
+    // An explicit null is the zero value, as in Go's decoder.
+    let host = r#"{"domains":["b.test"],"target_type":"external","forward_scheme":null,"forward_host":"x","forward_port":80,"ssl":null,"locations":null}"#;
+    let (code, body) = send(&app, Method::POST, "/api/proxy-hosts", host).await;
+    assert_eq!(code, StatusCode::CREATED, "{body}");
+    assert_eq!((&body["proxy_host"]["locations"], &body["proxy_host"]["forward_scheme"]), (&json!([]), &json!("http")));
+    let (code, body) = send(&app, Method::POST, "/api/proxy-hosts", r#"{"domains":null}"#).await;
+    assert_eq!((code, body["code"].as_str()), (StatusCode::BAD_REQUEST, Some("no_domains")));
+    let (code, body) = send(&app, Method::POST, "/api/access-lists", r#"{"name":"x","users":null,"allow_ips":["10.0.0.1"]}"#).await;
+    assert_eq!((code, body), (StatusCode::CREATED, json!({"id": 1})));
+    let (code, body) = send(&app, Method::POST, "/api/redirects", r#"{"domains":["c.test"],"target":null}"#).await;
+    assert_eq!((code, body["code"].as_str()), (StatusCode::BAD_REQUEST, Some("redirect_target_invalid")));
 }

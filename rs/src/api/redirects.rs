@@ -10,6 +10,7 @@ use super::domains::normalize_domains;
 use super::errors::{ApiError, internal};
 use super::proxy_hosts::{OWNER_REDIRECT, apply, check_domains, check_ssl};
 use super::users::path_id;
+use super::json::null_default;
 use super::{AppState, JsonBody};
 use crate::store::RedirectHost;
 
@@ -30,10 +31,13 @@ const NOT_FOUND: ApiError = ApiError::new(StatusCode::NOT_FOUND, "redirect_not_f
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields, default)]
 pub struct RedirectInput {
+    #[serde(deserialize_with = "null_default")]
     domains: Vec<String>,
+    #[serde(deserialize_with = "null_default")]
     target: String,
     permanent: Option<bool>,
     preserve_path: Option<bool>,
+    #[serde(deserialize_with = "null_default")]
     ssl: bool,
     enabled: Option<bool>,
 }
@@ -42,6 +46,11 @@ impl RedirectInput {
     fn into_redirect(self) -> Result<RedirectHost, ApiError> {
         let domains = normalize_domains(&self.domains)?;
         let target = self.target.trim().trim_end_matches('/').to_string();
+        // Go's url.Parse rejects what the WHATWG parser would strip or keep: control bytes
+        // and malformed escapes.
+        if target.contains(|c: char| c.is_ascii_control()) || !valid_escapes(&target) {
+            return Err(TARGET_INVALID);
+        }
         let u = url::Url::parse(&target).map_err(|_| TARGET_INVALID)?;
         // Go's url.Parse leaves `https:new.com` without a host.
         let has_authority = target[u.scheme().len()..].starts_with("://");
@@ -66,6 +75,11 @@ impl RedirectInput {
             ..Default::default()
         })
     }
+}
+
+/// Whether every `%` is followed by two hex digits.
+fn valid_escapes(s: &str) -> bool {
+    s.split('%').skip(1).all(|rest| rest.len() >= 2 && rest.as_bytes()[..2].iter().all(u8::is_ascii_hexdigit))
 }
 
 pub async fn list(State(st): State<AppState>) -> Result<Json<Vec<RedirectHost>>, ApiError> {

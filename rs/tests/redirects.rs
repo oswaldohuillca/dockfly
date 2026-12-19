@@ -32,6 +32,11 @@ async fn redirect_rules() {
         ("https:new.com", "redirect_target_invalid"),
         ("https://new.com/$1", "redirect_target_dollar"),
         ("https://old.com/", "redirect_loop"),
+        // The WHATWG parser would strip these; Go rejects them.
+        ("https://new.com/a\nb", "redirect_target_invalid"),
+        ("https://new\r\n.com", "redirect_target_invalid"),
+        ("https://new.com/\tx", "redirect_target_invalid"),
+        ("https://new.com/%zz", "redirect_target_invalid"),
     ] {
         let (code, body) = send(&app, Method::POST, "/api/redirects", &redirect("old.com", target)).await;
         assert_eq!((code, body["code"].as_str()), (StatusCode::BAD_REQUEST, Some(want)), "{target}");

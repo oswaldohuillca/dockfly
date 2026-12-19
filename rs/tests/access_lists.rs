@@ -128,6 +128,12 @@ async fn access_list_usage_and_fail_closed() {
     // The /admin location carries the list's middleware.
     let steps = &router(&app, "ph-1-loc0").steps;
     assert!(matches!(&steps[0], Step::IpAllow(n) if n[0].to_string() == "10.0.0.0/8"), "{steps:?}");
+
+    // A list deleted anyway leaves the location denied, not open.
+    other.delete_access_list(1).await.unwrap();
+    app.state.apply().await.unwrap();
+    let steps = &router(&app, "ph-1-loc0").steps;
+    assert_eq!(steps.first(), Some(&Step::Deny), "{steps:?}");
 }
 
 #[tokio::test]
@@ -139,6 +145,11 @@ async fn access_list_rules() {
     assert_eq!(body["code"], "access_list_password_too_short");
     assert_eq!(body["params"], json!({"username": "ana", "min": "6"}));
     assert_eq!(body["error"], "The password for ana must be at least 6 characters long");
+
+    let long = json!({"name": "x", "users": [{"username": "ana", "password": "a".repeat(73)}]});
+    let (code, body) = send(&app, Method::POST, "/api/access-lists", &long.to_string()).await;
+    assert_eq!((code, body["code"].as_str()), (StatusCode::BAD_REQUEST, Some("unexpected_error")));
+    assert_eq!(body["error"], "bcrypt: password length exceeds 72 bytes");
 
     let dup = r#"{"name":"x","users":[{"username":"ana","password":"secret1"},{"username":"ana","password":"secret2"}]}"#;
     let (code, body) = send(&app, Method::POST, "/api/access-lists", dup).await;
