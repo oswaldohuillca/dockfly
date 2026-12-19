@@ -204,7 +204,7 @@ impl Store {
 }
 
 /// Fails with `RecordNotFound` if a change touched no row.
-fn must_affect(rows: u64, what: &str, id: i64) -> Result<(), DbErr> {
+pub(super) fn must_affect(rows: u64, what: &str, id: i64) -> Result<(), DbErr> {
     if rows == 0 { Err(DbErr::RecordNotFound(format!("{what} {id}"))) } else { Ok(()) }
 }
 

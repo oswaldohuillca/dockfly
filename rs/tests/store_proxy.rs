@@ -115,13 +115,14 @@ async fn update_keeps_created_at() {
     let mut h = host("a.test");
     s.create_proxy_host(&mut h).await.unwrap();
     let created = text(&s, "SELECT created_at FROM proxy_hosts").await;
+    s.db().execute_unprepared("UPDATE proxy_hosts SET updated_at = '2020-01-01 00:00:00+00:00'").await.unwrap();
     let mut edit = ProxyHost { forward_port: 2, ..h.clone() };
     edit.created_at = Default::default();
     s.update_proxy_host(&mut edit).await.unwrap();
     assert_eq!(text(&s, "SELECT created_at FROM proxy_hosts").await, created);
     let got = s.get_proxy_host(h.id).await.unwrap().unwrap();
     assert_eq!(got.forward_port, 2);
-    assert!(got.updated_at >= h.updated_at);
+    assert!(got.updated_at.to_string().as_str() > "2020-01-01 00:00:00+00:00" && got.updated_at > "2020-01-01 00:00:00+00:00".parse().unwrap());
 }
 
 #[tokio::test]
@@ -151,4 +152,26 @@ async fn partial_updates_and_secrets() {
     let json = serde_json::to_string(&c).unwrap();
     assert!(!json.contains("PEM") && !json.contains("key_enc"), "{json}");
     assert!(json.contains("\"not_after\""));
+}
+
+#[tokio::test]
+async fn redirect_and_stream_text_and_access_list_delete() {
+    let (s, _d) = fresh().await;
+    let mut r = RedirectHost { domains: vec!["old.test".into()], target: "https://new.test".into(), permanent: true, ..Default::default() };
+    s.create_redirect(&mut r).await.unwrap();
+    assert_eq!(text(&s, "SELECT domains FROM redirect_hosts").await, r#"["old.test"]"#);
+    let re = regex::Regex::new(r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(\.\d{1,6})?\+00:00$").unwrap();
+    assert!(re.is_match(&text(&s, "SELECT updated_at FROM redirect_hosts").await));
+    let mut st = Stream { protocol: "tcp".into(), listen_port: 1, forward_host: "h".into(), forward_port: 2, enabled: true, ..Default::default() };
+    s.create_stream(&mut st).await.unwrap();
+    assert!(re.is_match(&text(&s, "SELECT created_at FROM streams").await));
+    assert_eq!(text(&s, "SELECT protocol || listen_port || forward_host || forward_port FROM streams").await, "tcp1h2");
+
+    let mut l = AccessList { name: "t".into(), ..Default::default() };
+    s.create_access_list(&mut l).await.unwrap();
+    let mut h = host("a.test");
+    h.access_list_id = Some(l.id);
+    s.create_proxy_host(&mut h).await.unwrap();
+    s.delete_access_list(l.id).await.unwrap();
+    assert_eq!(s.get_proxy_host(h.id).await.unwrap().unwrap().access_list_id, None);
 }

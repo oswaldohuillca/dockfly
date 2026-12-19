@@ -8,6 +8,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use super::go_time::GoTime;
+use super::users::must_affect;
 use super::{Store, access_list, certificate, dns_provider, proxy_host, redirect_host, stream};
 
 /// Target types of a proxy host.
@@ -23,17 +24,9 @@ pub const LOCATION_ACCESS_LIST: &str = "list";
 pub const SETTING_PREVIEW_DOMAIN: &str = "preview_domain";
 pub const SETTING_PREVIEW_ACCESS_LIST: &str = "preview_access_list";
 
-// Lets the structs below derive `Default` (go_time.rs is not this module's to edit).
-#[allow(clippy::derivable_impls)]
-impl Default for GoTime {
-    fn default() -> Self {
-        GoTime(Default::default())
-    }
-}
-
-/// A custom location of a proxy host; it is also API input.
+/// A custom location of a proxy host. Lenient on read like Go; the API input type validates strictly.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct ProxyLocation {
     pub path: String,
     pub target_type: String,
@@ -148,10 +141,6 @@ fn enc<T: Serialize>(v: &T) -> String {
 /// A `null` column reads as an empty list, like Go's `json.Unmarshal`.
 fn dec<T: DeserializeOwned>(s: &str) -> Result<Vec<T>, DbErr> {
     serde_json::from_str::<Option<Vec<T>>>(s).map(Option::unwrap_or_default).map_err(|e| DbErr::Json(e.to_string()))
-}
-
-fn must_affect(rows: u64, what: &str, id: i64) -> Result<(), DbErr> {
-    if rows == 0 { Err(DbErr::RecordNotFound(format!("{what} {id}"))) } else { Ok(()) }
 }
 
 /// An update that matched no row is "not found".
