@@ -323,25 +323,30 @@ impl AcmeJson {
 
     /// Writes with mode 0600 through a temporary file and a rename.
     pub fn save(&self, path: &Path) -> Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
-        std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-        let tmp = path.with_extension("json.tmp");
-        let data = serde_json::to_vec_pretty(&self.root)?;
-        let _ = std::fs::remove_file(&tmp);
-        let write = || -> std::io::Result<()> {
-            let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
-            f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-            f.write_all(&data)?;
-            f.sync_all()?;
-            std::fs::rename(&tmp, path)?;
-            std::fs::File::open(dir)?.sync_all()
-        };
-        write().map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            anyhow::Error::new(e).context(format!("write {}", path.display()))
-        })
+        write_private(path, &serde_json::to_vec_pretty(&self.root)?)
     }
+}
+
+/// Writes `data` to `path` with mode 0600, atomically: a temporary file (removed on error), a rename, and a
+/// sync of the directory. Creates the directory when missing.
+pub fn write_private(path: &Path, data: &[u8]) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    let tmp = path.with_extension("json.tmp");
+    let _ = std::fs::remove_file(&tmp);
+    let write = || -> std::io::Result<()> {
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)?;
+        std::fs::File::open(dir)?.sync_all()
+    };
+    write().map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        anyhow::Error::new(e).context(format!("write {}", path.display()))
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -372,6 +377,14 @@ impl CertTracker {
         let mut errors = self.errors.lock().expect("tracker lock");
         for d in domains {
             errors.insert(d.to_lowercase(), (msg.to_string(), at));
+        }
+    }
+
+    /// Forgets the errors of `domains` (a certificate was just issued for them).
+    pub fn clear(&self, domains: &[String]) {
+        let mut errors = self.errors.lock().expect("tracker lock");
+        for d in domains {
+            errors.remove(&d.to_lowercase());
         }
     }
 
@@ -443,7 +456,9 @@ pub fn hint(msg: &str) -> &'static str {
         "Let's Encrypt rate-limited the requests for this domain: wait a while before retrying."
     } else if has("caa") {
         "A CAA record on the domain does not allow Let's Encrypt to issue certificates."
-    } else if has("timeout") || has("connection refused") || has("connection reset") {
+    } else if has("wasn't visible on public dns") {
+        "The DNS provider did not publish the challenge record in time: check its credentials and that it manages the domain's zone."
+    } else if has("timeout") || has("timed out") || has("connection refused") || has("connection reset") {
         "Let's Encrypt could not reach port 80 on this server: check the firewall and that the DNS points here."
     } else if has("unauthorized") || has("invalid response") {
         "The domain seems to point at another server: Let's Encrypt did not find the challenge response here."
@@ -639,6 +654,8 @@ mod tests {
             ("connection refused", "port 80"),
             ("urn:acme:error:unauthorized", "another server"),
             ("rejectedIdentifier", "does not issue"),
+            ("timed out waiting for an order update", "port 80"),
+            ("the TXT record _acme-challenge.x wasn't visible on public DNS after 120s", "DNS provider"),
         ] {
             assert!(hint(msg).contains(want), "{msg}");
         }
