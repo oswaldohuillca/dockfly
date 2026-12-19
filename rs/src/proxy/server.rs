@@ -14,7 +14,10 @@ use async_trait::async_trait;
 use pingora::listeners::tls::TlsSettings;
 use pingora::listeners::{TcpSocketOptions, TlsAccept};
 use pingora::server::configuration::ServerConf;
-use pingora::server::{RunArgs, Server, ShutdownSignal, ShutdownSignalWatch};
+use pingora::server::{
+    ListenFds, RunArgs, Server, ShutdownSignal, ShutdownSignalWatch, ShutdownWatch,
+};
+use pingora::services::Service;
 use serde::Serialize;
 use tokio::sync::{oneshot, watch};
 
@@ -23,8 +26,8 @@ use crate::store::go_time::GoTime;
 
 /// How long a shutdown waits for the requests in flight.
 const DRAIN: Duration = Duration::from_secs(10);
-/// How long `start` waits for Pingora's listeners to accept.
-const LISTEN_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long `start` waits for Pingora to report a listener it could not bind.
+const BIND_WAIT: Duration = Duration::from_millis(200);
 
 /// The proxy's state as `/api/status` shows it (Go's Traefik `Status`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -82,10 +85,6 @@ pub fn start(
         });
     }
     drop(bound);
-    let probes: Vec<_> = [&http_addr, &https_addr]
-        .into_iter()
-        .filter_map(|a| probe_addr(a))
-        .collect();
 
     let tls = public_tls_settings(&shared)?;
     let (stop, stop_rx) = watch::channel(false);
@@ -105,6 +104,17 @@ pub fn start(
         in_flight: in_flight.clone(),
     };
     let thread_status = status.clone();
+    let (failed_tx, failed) = std::sync::mpsc::channel();
+    let report = ReportPanic {
+        inner: None,
+        status: status.clone(),
+        failed: failed_tx,
+    };
+    *status.lock().expect("proxy status lock") = ProxyStatus {
+        running: true,
+        started_at: Some(GoTime::now()),
+        last_error: String::new(),
+    };
     std::thread::Builder::new()
         .name("proxy".into())
         .spawn(move || {
@@ -117,47 +127,19 @@ pub fn start(
             );
             svc.add_tcp_with_settings(&http_addr, sock_opts(&http_addr));
             svc.add_tls_with_settings(&https_addr, Some(sock_opts(&https_addr)), tls);
-            server.add_service(svc);
+            server.add_service(ReportPanic {
+                inner: Some(svc),
+                ..report
+            });
             server.run(RunArgs {
                 shutdown_signal: Box::new(bridge),
             });
             thread_status.lock().expect("proxy status lock").running = false;
             let _ = stopped_tx.send(());
         })?;
-    // Another process can still take a port between the check and Pingora's bind (which
-    // then panics in its own task): running only once both accept connections.
-    let deadline = Instant::now() + LISTEN_TIMEOUT;
-    let unbound = loop {
-        let unbound: Vec<String> = probes
-            .iter()
-            .filter(|a| {
-                std::net::TcpStream::connect_timeout(a, Duration::from_millis(200)).is_err()
-            })
-            .map(|a| a.to_string())
-            .collect();
-        if unbound.is_empty() || Instant::now() >= deadline {
-            break unbound;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    };
-    *status.lock().expect("proxy status lock") = if unbound.is_empty() {
-        ProxyStatus {
-            running: true,
-            started_at: Some(GoTime::now()),
-            last_error: String::new(),
-        }
-    } else {
-        let e = format!(
-            "Cannot start the proxy: nothing listens on {} after {LISTEN_TIMEOUT:?}",
-            unbound.join(", ")
-        );
-        tracing::error!("{e}");
-        ProxyStatus {
-            running: false,
-            started_at: None,
-            last_error: e,
-        }
-    };
+    // Another process can still take a port between the check and Pingora's bind; then
+    // `ReportPanic` sets the status. Pingora binds right away, so a short wait shows it.
+    let _ = failed.recv_timeout(BIND_WAIT);
     Ok(ProxyHandle {
         status,
         stop: Some(stop),
@@ -165,17 +147,50 @@ pub fn start(
     })
 }
 
-/// Where to check that a listener accepts: its own address, loopback for a wildcard.
-fn probe_addr(addr: &str) -> Option<std::net::SocketAddr> {
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
-    let mut a = addr.to_socket_addrs().ok()?.next()?;
-    if a.ip().is_unspecified() {
-        a.set_ip(match a.ip() {
-            IpAddr::V4(_) => Ipv4Addr::LOCALHOST.into(),
-            IpAddr::V6(_) => Ipv6Addr::LOCALHOST.into(),
-        });
+/// Pingora's listening service, whose failure to bind (a panic in a task nobody joins) is
+/// reported in the status instead of lost. Temps' `ExitOnPanic`, without the exit.
+struct ReportPanic<S> {
+    inner: Option<S>,
+    status: Arc<Mutex<ProxyStatus>>,
+    failed: std::sync::mpsc::Sender<String>,
+}
+
+#[async_trait]
+impl<S: Service + 'static> Service for ReportPanic<S> {
+    async fn start_service(
+        &mut self,
+        fds: Option<ListenFds>,
+        shutdown: ShutdownWatch,
+        listeners_per_fd: usize,
+    ) {
+        let Some(mut inner) = self.inner.take() else {
+            return;
+        };
+        let task =
+            tokio::spawn(async move { inner.start_service(fds, shutdown, listeners_per_fd).await });
+        let Err(e) = task.await else { return };
+        let Ok(panic) = e.try_into_panic() else {
+            return;
+        };
+        let msg = panic
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
+            .unwrap_or_default();
+        let msg = format!("Cannot start the proxy: {msg}");
+        tracing::error!("{msg}");
+        let mut status = self.status.lock().expect("proxy status lock");
+        *status = ProxyStatus {
+            running: false,
+            started_at: None,
+            last_error: msg.clone(),
+        };
+        let _ = self.failed.send(msg);
     }
-    Some(a)
+
+    fn name(&self) -> &str {
+        "Dockfly proxy"
+    }
 }
 
 /// Go's `:80` means every interface; `[::]` covers IPv4 too where the host has IPv6.

@@ -23,7 +23,7 @@ use pingora::upstreams::peer::HttpPeer;
 use pingora::{Error, ErrorType, Result};
 
 use super::certs::CertStore;
-use super::table::{RouteTable, Router, Step};
+use super::table::{RouteTable, Router, Step, Upstream};
 use crate::acme::Challenges;
 
 /// Where Let's Encrypt looks for the HTTP-01 answer.
@@ -86,6 +86,8 @@ pub struct RequestCtx {
     peer: Option<IpAddr>,
     /// The sanitized path, still escaped, without the query: what is forwarded.
     path: String,
+    /// The query as sent (raw bytes, without `?`).
+    query: Option<Vec<u8>>,
     _in_flight: InFlight,
 }
 
@@ -100,6 +102,7 @@ impl ProxyHttp for DockflyProxy {
             secure: false,
             peer: None,
             path: String::new(),
+            query: None,
             _in_flight: InFlight(self.in_flight.clone()),
         }
     }
@@ -116,19 +119,31 @@ impl ProxyHttp for DockflyProxy {
             .client_addr()
             .and_then(|a| a.as_inet())
             .map(|a| a.ip().to_canonical());
+        // Traefik's `denyFragment`: a `#` in the path is a 400. Pingora drops the fragment
+        // from the URI, so look at the request line itself.
+        if session
+            .as_http1()
+            .is_some_and(|h1| path_has_fragment(&h1.get_headers_raw_bytes()))
+        {
+            return respond(session, 400, &[], String::new()).await;
+        }
         let req = session.req_header();
         let host = request_host(req);
-        let query = query(req);
+        let (raw_path, query) = target(req);
         let is_get = req.method == "GET";
         // Traefik routes on Go's decoded and cleaned path, so `/%61dmin` or `/x/../admin`
         // cannot slip past an `/admin` location.
-        let Some(escaped) = sanitize_path(req.uri.path()) else {
+        let Some(escaped) = sanitize_path(&raw_path) else {
             let ct = [("Content-Type", TEXT_UTF8)];
             return respond(session, 400, &ct, "400 Bad Request".into()).await;
         };
         let path = percent_decode(&escaped);
-        let uri = format!("{escaped}{query}");
+        let uri = match &query {
+            Some(q) => format!("{escaped}?{}", String::from_utf8_lossy(q)),
+            None => escaped.clone(),
+        };
         ctx.path = escaped;
+        ctx.query = query;
 
         // Traefik's ACME router has the highest priority on the plain entrypoint and owns
         // the whole prefix: an unknown token is a 404, never a fall-through.
@@ -289,14 +304,7 @@ impl ProxyHttp for DockflyProxy {
             .as_ref()
             .expect("request_filter checked the upstream");
         if !up.pass_host {
-            let default_port =
-                matches!((up.scheme.as_str(), up.port), ("http", 80) | ("https", 443));
-            let host = if default_port {
-                up.host.clone()
-            } else {
-                format!("{}:{}", up.host, up.port)
-            };
-            set(upstream, "Host", host)?;
+            set(upstream, "Host", upstream_host(up))?;
         }
         let mut path = ctx.path.clone();
         for step in &router.steps {
@@ -312,12 +320,14 @@ impl ProxyHttp for DockflyProxy {
                 _ => {}
             }
         }
-        // The sanitized path goes upstream, as Traefik forwards it; the query is untouched.
-        let uri = format!("{path}{}", query(upstream));
-        let uri = uri.parse().map_err(|_| {
-            Error::explain(ErrorType::InternalError, format!("bad upstream URI {uri}"))
-        })?;
-        upstream.set_uri(uri);
+        // The sanitized path goes upstream, as Traefik forwards it; the query keeps its
+        // bytes except `;`, which Traefik's `rewriteRequestBuilder` turns into `&`.
+        let mut target = path.into_bytes();
+        if let Some(q) = &ctx.query {
+            target.push(b'?');
+            target.extend(q.iter().map(|&b| if b == b';' { b'&' } else { b }));
+        }
+        upstream.set_raw_path(&target)?;
         Ok(())
     }
 
@@ -361,9 +371,44 @@ fn request_host(req: &RequestHeader) -> String {
         .unwrap_or_default()
 }
 
-/// `?query`, or nothing.
-fn query(req: &RequestHeader) -> String {
-    req.uri.query().map(|q| format!("?{q}")).unwrap_or_default()
+/// The path and the query (without `?`) of the request-target as sent: raw bytes, since
+/// the URI is only a lossy view of a non-UTF-8 target.
+fn target(req: &RequestHeader) -> (Vec<u8>, Option<Vec<u8>>) {
+    let raw = req.raw_path();
+    let raw = if raw.starts_with(b"/") {
+        raw
+    } else {
+        // Absolute-form: the URI holds its path and query.
+        req.uri
+            .path_and_query()
+            .map_or(b"/".as_slice(), |p| p.as_str().as_bytes())
+    };
+    match raw.iter().position(|&b| b == b'?') {
+        Some(i) => (raw[..i].to_vec(), Some(raw[i + 1..].to_vec())),
+        None => (raw.to_vec(), None),
+    }
+}
+
+/// The Host sent when `passHostHeader` is off: Traefik uses the target's host as written,
+/// and Go's `BackendURL` always writes the port (`backend:80` included).
+fn upstream_host(up: &Upstream) -> String {
+    format!("{}:{}", up.host, up.port)
+}
+
+/// Whether the path in an HTTP/1 request line has a `#` (a `#` in the query is not one).
+fn path_has_fragment(head: &[u8]) -> bool {
+    let line = head.split(|&b| b == b'\n').next().unwrap_or_default();
+    let target = line.split(|&b| b == b' ').nth(1).unwrap_or_default();
+    target
+        .split(|&b| b == b'?')
+        .next()
+        .unwrap_or_default()
+        .contains(&b'#')
+}
+
+/// Bytes Go's `EscapedPath` leaves as they are in a path (`shouldEscape` and `validEncoded`).
+fn path_safe(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"-_.~$&+,/:;=@!'()*[]".contains(&b)
 }
 
 /// Traefik's entrypoint path handling on the escaped path: `normalizePath` (unreserved
@@ -371,28 +416,33 @@ fn query(req: &RequestHeader) -> String {
 /// empty segments dropped, then `.`, `..` and `//` cleaned like Go's `URL.JoinPath`).
 /// `None` for a malformed escape, which Go's server rejects with a 400. Traefik's
 /// `encodedCharacters` would reject more, but Go's configuration leaves it unset (allow all).
-fn sanitize_path(raw: &str) -> Option<String> {
-    if !raw.starts_with('/') {
-        return Some(raw.to_string()); // `*` and the like: Go leaves relative paths alone
+fn sanitize_path(b: &[u8]) -> Option<String> {
+    if !b.starts_with(b"/") {
+        // `*` and the like: Go leaves relative paths alone.
+        return Some(String::from_utf8_lossy(b).into_owned());
     }
-    let b = raw.as_bytes();
-    let mut norm = String::with_capacity(raw.len());
+    let mut norm = String::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
         if b[i] != b'%' {
-            norm.push(b[i] as char);
+            // Raw bytes Go would escape (non-ASCII, controls, space, `\`, `"`...) are
+            // escaped, as `EscapedPath` re-escapes them.
+            if path_safe(b[i]) {
+                norm.push(b[i] as char);
+            } else {
+                norm.push_str(&format!("%{:02X}", b[i]));
+            }
             i += 1;
             continue;
         }
-        let hex = raw
+        let hex = b
             .get(i + 1..i + 3)
-            .filter(|h| h.bytes().all(|c| c.is_ascii_hexdigit()))?;
-        let c = u8::from_str_radix(hex, 16).ok()?;
+            .filter(|h| h.iter().all(|c| c.is_ascii_hexdigit()))?;
+        let c = u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?;
         if c.is_ascii_alphanumeric() || b"-._~".contains(&c) {
             norm.push(c as char);
         } else {
-            norm.push('%');
-            norm.push_str(&hex.to_ascii_uppercase());
+            norm.push_str(&format!("%{c:02X}"));
         }
         i += 3;
     }
@@ -608,6 +658,20 @@ mod tests {
     }
 
     #[test]
+    fn upstream_host_keeps_the_default_port() {
+        let up = |scheme: &str, port| Upstream {
+            scheme: scheme.into(),
+            host: "backend".into(),
+            port,
+            pass_host: false,
+            verify: true,
+        };
+        assert_eq!(upstream_host(&up("http", 80)), "backend:80");
+        assert_eq!(upstream_host(&up("https", 443)), "backend:443");
+        assert_eq!(upstream_host(&up("http", 8080)), "backend:8080");
+    }
+
+    #[test]
     fn redirect_statuses() {
         assert_eq!(redirect_status(true, true), 301);
         assert_eq!(redirect_status(true, false), 308);
@@ -642,10 +706,17 @@ mod tests {
             ("/admin%", None),
             ("/admin%zz", None),
             ("/admin%+1", None),
+            ("/\u{e9}", Some("/%C3%A9")),
+            ("/\\admin", Some("/%5Cadmin")),
+            ("/a b\"{}|^`<>", Some("/a%20b%22%7B%7D%7C%5E%60%3C%3E")),
+            ("/!$&'()*+,;=:@[]", Some("/!$&'()*+,;=:@[]")),
         ] {
-            assert_eq!(sanitize_path(raw).as_deref(), want, "{raw}");
+            assert_eq!(sanitize_path(raw.as_bytes()).as_deref(), want, "{raw}");
         }
         assert_eq!(percent_decode("/a%2Fb%20c"), "/a/b c");
+        assert_eq!(sanitize_path(b"/\xff").as_deref(), Some("/%FF"));
+        assert!(path_has_fragment(b"GET /a#b HTTP/1.1\r\nHost: x\r\n"));
+        assert!(!path_has_fragment(b"GET /a?b#c HTTP/1.1\r\nHost: x\r\n"));
         assert_eq!(strip_prefix("/api/v2%2Fx", "/api/v2"), "/%2Fx");
     }
 

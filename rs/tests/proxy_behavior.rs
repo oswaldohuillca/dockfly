@@ -872,3 +872,35 @@ async fn https_routes_by_host_not_sni() {
     assert_eq!(r.status, 404);
     proxy.handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn raw_bytes_fragments_and_query_semicolons_like_traefik() {
+    let hits: Hits = Arc::default();
+    let up = free_port();
+    start_upstream("a", up, false, hits.clone());
+    let proxy = start_proxy(shared(table(vec![route("plain", "plain.test", up)])));
+    let http = proxy.http.clone();
+    let get = move |path: &'static str| {
+        let http = http.clone();
+        blocking(move || send(&http, None, "GET", "plain.test", path, &[]))
+    };
+    for (path, seen) in [
+        ("/\u{e9}", "/%C3%A9"),
+        ("/\\admin", "/%5Cadmin"),
+        ("/q?a=1;b=2", "/q?a=1&b=2"),
+        ("/a?b#c", "/a?b"),
+    ] {
+        hits.lock().unwrap().clear();
+        assert_eq!(get(path).await.status, 200, "{path}");
+        assert_eq!(hits.lock().unwrap()[0]["path"], seen, "{path}");
+    }
+    hits.lock().unwrap().clear();
+    let r = get("/admin#x").await;
+    assert_eq!(
+        (r.status, r.body.as_slice()),
+        (400, b"".as_slice()),
+        "Traefik's denyFragment"
+    );
+    assert!(hits.lock().unwrap().is_empty());
+    proxy.handle.shutdown().await;
+}
