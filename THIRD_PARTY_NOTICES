@@ -5,3 +5,5 @@ Temps (https://github.com/gotempsh/temps)
   Adapted files (filled in by the tasks that adapt them; each keeps its SPDX header):
     crates/temps-proxy/src/tls_cert_loader.rs -> rs/src/proxy/certs.rs
     crates/temps-domains/src/dns_provider.rs (Cloudflare) -> rs/src/acme/dns/cloudflare.rs
+    crates/temps-domains/src/tls/providers.rs -> rs/src/acme/mod.rs
+    crates/temps-domains/src/domain_service/dns01.rs -> rs/src/acme/mod.rs
