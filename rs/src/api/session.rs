@@ -19,12 +19,12 @@ use super::{AppState, JsonBody};
 use crate::auth::{check_password, dummy_hash, hash_password};
 use crate::store::user;
 
-const MIN_PASSWORD: usize = 8;
-const MFA_TICKET_TTL: Duration = Duration::from_secs(5 * 60);
+pub(super) const MIN_PASSWORD: usize = 8;
+pub(super) const MFA_TICKET_TTL: Duration = Duration::from_secs(5 * 60);
 
-const NAME_REQUIRED: ApiError = ApiError::new(StatusCode::BAD_REQUEST, "name_required", "Name is required");
-const INVALID_EMAIL: ApiError = ApiError::new(StatusCode::BAD_REQUEST, "invalid_email", "Invalid email");
-const PASSWORD_TOO_SHORT: ApiError = ApiError::new(
+pub(super) const NAME_REQUIRED: ApiError = ApiError::new(StatusCode::BAD_REQUEST, "name_required", "Name is required");
+pub(super) const INVALID_EMAIL: ApiError = ApiError::new(StatusCode::BAD_REQUEST, "invalid_email", "Invalid email");
+pub(super) const PASSWORD_TOO_SHORT: ApiError = ApiError::new(
     StatusCode::BAD_REQUEST,
     "password_too_short",
     "The password must be at least {min} characters long",
@@ -78,7 +78,7 @@ pub fn start_session(st: &AppState, headers: &HeaderMap, u: &user::Model, body: 
 }
 
 /// A time like Go's JSON encoding of `time.Time` (RFC 3339, UTC, trailing zeros trimmed).
-fn go_time(t: DateTime<Utc>) -> String {
+pub fn go_time(t: DateTime<Utc>) -> String {
     let base = t.format("%Y-%m-%dT%H:%M:%S");
     let frac = format!("{:09}", t.nanosecond());
     match frac.trim_end_matches('0') {

@@ -1,5 +1,6 @@
 //! The HTTP API: router, shared state and middleware chain.
 
+pub mod account;
 pub mod auth_layer;
 pub mod errors;
 pub mod json;
@@ -7,7 +8,9 @@ pub mod middleware;
 pub mod rate_limit;
 pub mod session;
 mod setup_token;
+pub mod tokens;
 pub mod two_factor;
+pub mod users;
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -16,7 +19,7 @@ use anyhow::{Context, Result};
 use axum::Router;
 use axum::middleware::{from_fn, from_fn_with_state};
 use axum::handler::Handler;
-use axum::routing::{any, get, post};
+use axum::routing::{any, delete, get, post, put};
 use tower_http::catch_panic::CatchPanicLayer;
 
 use rate_limit::{Failures, RateLimit};
@@ -88,13 +91,21 @@ pub fn router_with_authed(state: AppState, extra: Router<AppState>, authed_extra
 
     let public = Router::new()
         .route("/setup", get(session::setup_status).post(session::setup.layer(auth_limit.clone())))
-        .route("/auth/login", post(session::login.layer(auth_limit)))
+        .route("/auth/login", post(session::login.layer(auth_limit.clone())))
         .route("/auth/login/2fa", post(two_factor::login_2fa.layer(mfa_limit)))
-        .route("/auth/logout", post(session::logout));
+        .route("/auth/logout", post(session::logout))
+        // Invitations and password changes: authenticated by the signed link.
+        .route("/invite/{token}", get(account::get_invite).post(account::accept_invite.layer(auth_limit)));
 
     // Routes that require a session or an API token.
     let authed = authed_extra
         .route("/auth/me", get(session::me))
+        .route("/auth/password", put(account::change_password.layer(account_limit.clone())))
+        .route("/tokens", get(tokens::list).post(tokens::create))
+        .route("/tokens/{id}", delete(tokens::remove))
+        .route("/users", get(users::list).post(users::invite))
+        .route("/users/{id}", put(users::update).delete(users::remove))
+        .route("/users/{id}/link", post(users::link))
         .route("/auth/2fa", get(two_factor::get))
         .route("/auth/2fa/setup", post(two_factor::setup.layer(account_limit.clone())))
         .route("/auth/2fa/enable", post(two_factor::enable.layer(account_limit.clone())))

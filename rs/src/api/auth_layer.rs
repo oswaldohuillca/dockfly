@@ -16,7 +16,7 @@ use super::errors::{ApiError, INVALID_API_TOKEN, UNAUTHENTICATED, internal};
 use super::session::{cookie_name, is_https};
 use crate::store::{api_token, user};
 
-const TOKEN_PREFIX: &str = "dfy_";
+pub(super) const TOKEN_PREFIX: &str = "dfy_";
 
 pub const PANEL_ONLY: ApiError =
     ApiError::new(StatusCode::FORBIDDEN, "panel_only", "This can only be done from the panel, not with an API token");
@@ -153,7 +153,7 @@ fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
         .find_map(|(k, v)| (k == name).then_some(v))
 }
 
-fn hash_token(token: &str) -> String {
+pub(super) fn hash_token(token: &str) -> String {
     Sha256::digest(token.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
 }
 

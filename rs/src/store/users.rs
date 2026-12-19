@@ -1,19 +1,24 @@
 //! Queries on users and API tokens (the Go `internal/store` equivalents).
 
-use chrono::{DurationRound, TimeDelta, Timelike, Utc};
+use chrono::{DateTime, DurationRound, TimeDelta, Timelike, Utc};
 use sea_orm::sea_query::{Expr, ExprTrait};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DbBackend, DbErr, Statement, EntityTrait, PaginatorTrait, QueryFilter, Set,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DbBackend, DbErr, Statement, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, Set,
     TransactionTrait,
 };
 
-use super::{Store, api_token, user};
+use super::{Store, api_token, setting, user};
 
 /// The current time as the Go server stores it (bun's SQLite format: space separator, trailing
 /// zeros of the microseconds trimmed, `+00:00`), so `ORDER BY` and the Go server keep working.
 /// sqlx would write RFC 3339 with a `T`, so timestamps are always written as this text.
 pub(super) fn now_text() -> String {
-    let t = Utc::now().duration_trunc(TimeDelta::microseconds(1)).expect("microsecond truncation");
+    go_text(Utc::now())
+}
+
+/// `t` in the same text format.
+fn go_text(t: DateTime<Utc>) -> String {
+    let t = t.duration_trunc(TimeDelta::microseconds(1)).expect("microsecond truncation");
     let frac = format!("{:06}", t.nanosecond() / 1000);
     let frac = frac.trim_end_matches('0');
     let dot = if frac.is_empty() { "" } else { "." };
@@ -38,6 +43,56 @@ impl Store {
             .ok_or_else(|| DbErr::RecordNotInserted)?;
         let id: i64 = row.try_get("", "id")?;
         self.user_by_id(id).await?.ok_or(DbErr::RecordNotFound(format!("user {id}")))
+    }
+
+    pub async fn list_users(&self) -> Result<Vec<user::Model>, DbErr> {
+        user::Entity::find().order_by_asc(user::Column::Id).all(&self.db).await
+    }
+
+    /// Changes the name and the role.
+    pub async fn update_user_profile(&self, id: i64, name: &str, role: &str) -> Result<(), DbErr> {
+        let res = user::Entity::update_many()
+            .col_expr(user::Column::Name, Expr::value(name))
+            .col_expr(user::Column::Role, Expr::value(role))
+            .filter(user::Column::Id.eq(id))
+            .exec(&self.db)
+            .await?;
+        must_affect(res.rows_affected, "user", id)
+    }
+
+    pub async fn delete_user(&self, id: i64) -> Result<(), DbErr> {
+        let res = user::Entity::delete_by_id(id).exec(&self.db).await?;
+        must_affect(res.rows_affected, "user", id)
+    }
+
+    /// The administrators whose account is already activated.
+    pub async fn count_admins(&self) -> Result<u64, DbErr> {
+        user::Entity::find()
+            .filter(user::Column::Role.eq("admin"))
+            .filter(user::Column::PasswordHash.ne(""))
+            .count(&self.db)
+            .await
+    }
+
+    /// Changes the password and bumps the session version (which logs out the
+    /// other sessions). It returns the new version.
+    pub async fn set_password(&self, id: i64, hash: &str) -> Result<i64, DbErr> {
+        let row = self
+            .db
+            .query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                "UPDATE users SET password_hash = ?, session_version = session_version + 1 WHERE id = ? \
+                 RETURNING session_version",
+                [hash.into(), id.into()],
+            ))
+            .await?
+            .ok_or_else(|| DbErr::RecordNotFound(format!("user {id}")))?;
+        row.try_get("", "session_version")
+    }
+
+    /// The value of a setting, empty if it is not set.
+    pub async fn get_setting(&self, key: &str) -> Result<String, DbErr> {
+        Ok(setting::Entity::find_by_id(key).one(&self.db).await?.map(|s| s.value).unwrap_or_default())
     }
 
     pub async fn user_by_email(&self, email: &str) -> Result<Option<user::Model>, DbErr> {
@@ -110,6 +165,49 @@ impl Store {
         api_token::Entity::find().filter(api_token::Column::TokenHash.eq(hash)).one(&self.db).await
     }
 
+    /// Stores a new token (by its hash); it expires in `expires_days` days, never if 0.
+    pub async fn create_api_token(
+        &self,
+        user_id: i64,
+        name: &str,
+        token_hash: &str,
+        prefix: &str,
+        role: &str,
+        expires_days: i64,
+    ) -> Result<api_token::Model, DbErr> {
+        let expires = (expires_days > 0).then(|| go_text((Utc::now() + TimeDelta::days(expires_days)).duration_trunc(TimeDelta::seconds(1)).expect("second truncation")));
+        let row = self
+            .db
+            .query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                "INSERT INTO api_tokens (user_id, name, token_hash, prefix, role, expires_at, created_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id",
+                [user_id.into(), name.into(), token_hash.into(), prefix.into(), role.into(), expires.into(), now_text().into()],
+            ))
+            .await?
+            .ok_or(DbErr::RecordNotInserted)?;
+        let id: i64 = row.try_get("", "id")?;
+        api_token::Entity::find_by_id(id).one(&self.db).await?.ok_or(DbErr::RecordNotFound(format!("token {id}")))
+    }
+
+    /// The user's tokens, newest first.
+    pub async fn list_api_tokens(&self, user_id: i64) -> Result<Vec<api_token::Model>, DbErr> {
+        api_token::Entity::find()
+            .filter(api_token::Column::UserId.eq(user_id))
+            .order_by_desc(api_token::Column::Id)
+            .all(&self.db)
+            .await
+    }
+
+    pub async fn delete_api_token(&self, user_id: i64, id: i64) -> Result<(), DbErr> {
+        let res = api_token::Entity::delete_many()
+            .filter(api_token::Column::Id.eq(id))
+            .filter(api_token::Column::UserId.eq(user_id))
+            .exec(&self.db)
+            .await?;
+        must_affect(res.rows_affected, "token", id)
+    }
+
     pub async fn touch_api_token(&self, id: i64) -> Result<(), DbErr> {
         api_token::Entity::update_many()
             .col_expr(api_token::Column::LastUsedAt, Expr::value(now_text()))
@@ -118,6 +216,11 @@ impl Store {
             .await?;
         Ok(())
     }
+}
+
+/// Fails with `RecordNotFound` if a change touched no row.
+fn must_affect(rows: u64, what: &str, id: i64) -> Result<(), DbErr> {
+    if rows == 0 { Err(DbErr::RecordNotFound(format!("{what} {id}"))) } else { Ok(()) }
 }
 
 /// The hashes of the user's unused recovery codes.

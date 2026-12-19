@@ -27,7 +27,7 @@ const LOGIN_EXPIRED: ApiError =
 const TOO_MANY_CODES: ApiError =
     ApiError::new(StatusCode::TOO_MANY_REQUESTS, "too_many_wrong_codes", "Too many wrong codes; wait a few minutes");
 const WRONG_CODE: ApiError = ApiError::new(StatusCode::UNAUTHORIZED, "wrong_2fa_code", "Wrong code");
-const WRONG_PASSWORD: ApiError = ApiError::new(StatusCode::FORBIDDEN, "wrong_password", "Wrong password");
+pub(super) const WRONG_PASSWORD: ApiError = ApiError::new(StatusCode::FORBIDDEN, "wrong_password", "Wrong password");
 const ALREADY_ENABLED: ApiError =
     ApiError::new(StatusCode::CONFLICT, "two_factor_already_enabled", "Two-step verification is already enabled");
 const SETUP_REQUIRED: ApiError =
@@ -100,7 +100,7 @@ pub struct PasswordInput {
 
 /// Checks the password of the session's user: operations on the second
 /// factor ask for it even when there is a session.
-async fn require_password(u: &user::Model, password: String) -> Result<(), ApiError> {
+pub(super) async fn require_password(u: &user::Model, password: String) -> Result<(), ApiError> {
     if check_password_blocking(u.password_hash.clone(), password).await { Ok(()) } else { Err(WRONG_PASSWORD) }
 }
 
