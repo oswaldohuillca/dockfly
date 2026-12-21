@@ -1,5 +1,10 @@
 //! Long-running app containers: deploys, lifecycle, the console and scheduled jobs (Go's
-//! `internal/apps`). Skeleton: the bodies come with the apps manager task.
+//! `internal/apps`).
+
+/// Logs are informational: like Go, a full disk does not fail the deploy.
+macro_rules! say {
+    ($log:expr, $($arg:tt)*) => { let _ = writeln!($log, $($arg)*); };
+}
 
 pub mod compose;
 pub mod cron;
@@ -7,26 +12,36 @@ pub mod deploy;
 pub mod jobs;
 pub mod lifecycle;
 
-use std::fmt;
+use std::collections::hash_map::{Entry, HashMap};
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
+use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
+use sea_orm::DbErr;
 use serde::Serialize;
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, mpsc};
+use tokio_util::sync::CancellationToken;
 
 use crate::docker::Docker;
 use crate::dockerproxy;
 use crate::gitauth::Providers;
+use crate::gitprovider::Commit;
 use crate::secrets::SecretBox;
 use crate::store::{self, Store};
 
 pub use compose::compose_project;
 pub use cron::Schedule;
+pub use jobs::ExecError;
 pub use lifecycle::split_command;
 
 /// Labels of the app containers.
 pub const LABEL_APP: &str = "dockfly.app";
 pub const LABEL_DEPLOYMENT: &str = "dockfly.app.deployment";
+
+const QUEUE_SIZE: usize = 256;
+pub(crate) const NO_DOCKER: &str = "Docker is not available: mount /var/run/docker.sock";
 
 pub struct Config {
     pub store: Arc<Store>,
@@ -37,9 +52,11 @@ pub struct Config {
     pub log_dir: PathBuf,
     /// Dockfly's network: the proxy and the apps meet there.
     pub network: String,
-    /// The least-privilege Docker proxy the Compose helper talks to, when there is one.
+    /// The least-privilege Docker proxy the Compose helper talks to, when there is one. Moved into
+    /// the manager by `new`: read it with `compose_proxy()`.
     pub compose_proxy: Option<Arc<dockerproxy::Proxy>>,
-    /// Dockfly's own container, which joins the internal network of every Compose run.
+    /// Dockfly's own container, which joins the internal network of every Compose run. Moved like
+    /// `compose_proxy`.
     pub self_container: String,
     /// The Docker socket's path on the host, which the Compose helper mounts without the proxy.
     pub host_docker_socket: String,
@@ -58,11 +75,50 @@ pub trait Hooks: Send + Sync {
 
 pub struct Manager {
     cfg: Config,
+    /// The Compose proxy and Dockfly's container, set at startup (Go's `SetComposeProxy`).
+    compose: RwLock<(Option<Arc<dockerproxy::Proxy>>, String)>,
+    /// Set by `run` (or `set_hooks`): the API's side.
+    hooks: OnceLock<Arc<dyn Hooks>>,
+    queue: mpsc::Sender<i64>,
+    /// The other end of `queue`, read by the single worker.
+    waiting: AsyncMutex<mpsc::Receiver<i64>>,
+    /// What stops each running deployment.
+    running: Mutex<HashMap<i64, CancellationToken>>,
+    /// One operation at a time per app.
+    app_locks: Mutex<HashMap<i64, Arc<AsyncMutex<()>>>>,
+    /// Scheduled jobs running right now.
+    jobs: Mutex<HashSet<i64>>,
 }
 
 impl Manager {
-    pub fn new(cfg: Config) -> Manager {
-        Manager { cfg }
+    pub fn new(mut cfg: Config) -> Manager {
+        let (queue, waiting) = mpsc::channel(QUEUE_SIZE);
+        let compose = (cfg.compose_proxy.take(), std::mem::take(&mut cfg.self_container));
+        Manager {
+            cfg,
+            compose: RwLock::new(compose),
+            hooks: OnceLock::new(),
+            queue,
+            waiting: AsyncMutex::new(waiting),
+            running: Mutex::default(),
+            app_locks: Mutex::default(),
+            jobs: Mutex::default(),
+        }
+    }
+
+    /// Enables the socket proxy for the Compose helper. Called at startup, before `run`.
+    pub fn set_compose_proxy(&self, proxy: Arc<dockerproxy::Proxy>, self_container: String) {
+        *self.compose.write().unwrap() = (Some(proxy), self_container);
+    }
+
+    /// The Compose proxy, if any, and Dockfly's own container.
+    pub fn compose_proxy(&self) -> (Option<Arc<dockerproxy::Proxy>>, String) {
+        self.compose.read().unwrap().clone()
+    }
+
+    /// Gives the manager the API's hooks. `run` does it; only the first call counts.
+    pub fn set_hooks(&self, hooks: Arc<dyn Hooks>) {
+        let _ = self.hooks.set(hooks);
     }
 
     /// The Docker where the app runs: the local one, or `None` (remote servers come later).
@@ -72,6 +128,123 @@ impl Manager {
 
     pub fn log_path(&self, deployment_id: i64) -> PathBuf {
         self.cfg.log_dir.join(format!("app-{deployment_id}.log"))
+    }
+
+    /// Regenerates the routes; a no-op until the hooks are set.
+    pub(super) async fn apply(&self) -> Result<()> {
+        match self.hooks.get() {
+            Some(h) => h.apply().await,
+            None => Ok(()),
+        }
+    }
+
+    async fn lock_app(&self, id: i64) -> OwnedMutexGuard<()> {
+        let l = self.app_locks.lock().unwrap().entry(id).or_default().clone();
+        l.lock_owned().await
+    }
+
+    /// Runs the deploy queue until the process ends. First it cleans up what a restart in the
+    /// middle of a deploy left behind and queues the deployments that were waiting.
+    pub async fn run(self: Arc<Self>, hooks: Arc<dyn Hooks>) {
+        self.set_hooks(hooks.clone());
+        if let Err(e) = tokio::fs::create_dir_all(&self.cfg.log_dir).await {
+            tracing::error!("creating the log directory: {e}");
+        }
+        let queued = self.recover().await;
+        // The worker already runs while the queue fills: there may be more than it holds.
+        let requeue = async {
+            for id in queued {
+                let _ = self.queue.send(id).await;
+            }
+        };
+        tokio::join!(requeue, self.work(&hooks));
+    }
+
+    /// Marks the deployments a restart cut short as failed, removes their containers and starts
+    /// the current one again (a deploy with volumes stops it first). Returns the queued ones.
+    async fn recover(&self) -> Vec<i64> {
+        let st = &self.cfg.store;
+        for d in st.list_app_deployments_by_status(store::DEPLOY_RUNNING).await.unwrap_or_default() {
+            let _ = st.finish_app_deployment(d.id, store::DEPLOY_FAILED, "interrupted by a Dockfly restart").await;
+            let Ok(Some(app)) = st.get_app(d.app_id).await else { continue };
+            let Some(dc) = self.docker_for(&app) else { continue };
+            if !d.container.is_empty() {
+                let _ = dc.remove_container(&d.container).await;
+            }
+            // Already running: Docker answers 304 and nothing happens.
+            if let Some(cur) = app.current.as_ref().filter(|c| !app.stopped && !c.container.is_empty() && c.container != d.container) {
+                let _ = dc.start_container(&cur.container).await;
+            }
+        }
+        let queued = st.list_app_deployments_by_status(store::DEPLOY_QUEUED).await.unwrap_or_default();
+        queued.into_iter().map(|d| d.id).collect()
+    }
+
+    /// The single worker: one deployment at a time, as in Go.
+    async fn work(self: &Arc<Self>, hooks: &Arc<dyn Hooks>) {
+        loop {
+            let Some(id) = self.waiting.lock().await.recv().await else { return };
+            let canceled = CancellationToken::new();
+            match self.running.lock().unwrap().entry(id) {
+                // Queued by the recovery and by an enqueue at the same time.
+                Entry::Occupied(_) => continue,
+                Entry::Vacant(e) => e.insert(canceled.clone()),
+            };
+            // In a task of its own, so that a panic does not take the worker with it.
+            if let Err(e) = tokio::spawn(self.clone().run_deployment(id, hooks.clone(), canceled)).await {
+                tracing::error!(deployment = id, "the deployment crashed: {e}");
+                let _ = self.cfg.store.finish_app_deployment(id, store::DEPLOY_FAILED, "internal error").await;
+            }
+            self.running.lock().unwrap().remove(&id);
+        }
+    }
+
+    /// Queues a deployment. With `image` not empty that image is reused without building (a
+    /// rollback to an earlier version).
+    pub async fn enqueue(&self, app_id: i64, trigger: &str, commit: Commit, image: &str) -> Result<store::AppDeployment> {
+        let st = self.cfg.store.clone();
+        let app = st.get_app(app_id).await?.ok_or_else(|| anyhow!(DbErr::RecordNotFound(format!("app {app_id}"))))?;
+        if self.docker_for(&app).is_none() {
+            bail!(NO_DOCKER);
+        }
+        let mut d = store::AppDeployment {
+            app_id,
+            status: store::DEPLOY_QUEUED.into(),
+            trigger: trigger.into(),
+            commit_sha: commit.sha,
+            commit_message: commit.message,
+            image: image.into(),
+            ..Default::default()
+        };
+        let queue = self.queue.clone();
+        // A client that disconnects must not leave a row that nobody deploys.
+        tokio::spawn(async move {
+            st.create_app_deployment(&mut d).await?;
+            let _ = st.supersede_queued_app(app_id, d.id).await;
+            if queue.try_send(d.id).is_err() {
+                let _ = st.finish_app_deployment(d.id, store::DEPLOY_FAILED, "the deployment queue is full").await;
+                bail!("the deployment queue is full");
+            }
+            Ok(d)
+        })
+        .await?
+    }
+
+    /// Stops a running deployment or takes it out of the queue.
+    pub async fn cancel(&self, deployment_id: i64) -> Result<()> {
+        if self.stop_deployment(deployment_id) {
+            return Ok(());
+        }
+        if !self.cfg.store.finish_app_deployment(deployment_id, store::DEPLOY_CANCELED, "canceled").await? {
+            bail!("the deployment has already finished");
+        }
+        // The worker may have picked it up in the meantime.
+        self.stop_deployment(deployment_id);
+        Ok(())
+    }
+
+    fn stop_deployment(&self, id: i64) -> bool {
+        self.running.lock().unwrap().get(&id).inspect(|c| c.cancel()).is_some()
     }
 }
 
@@ -86,17 +259,16 @@ pub struct ExecResult {
     pub no_shell: bool,
 }
 
-/// The app has no container yet to run anything in.
-#[derive(Debug)]
-pub struct ErrNotDeployed;
-
-impl fmt::Display for ErrNotDeployed {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("the app is not deployed")
+/// An app's environment variables, opened. Never logged.
+pub fn env(secrets: &SecretBox, app: &store::App) -> Result<BTreeMap<String, String>> {
+    if app.env_enc.is_empty() {
+        return Ok(BTreeMap::new());
     }
+    let raw = secrets.open(&app.env_enc)?;
+    // serde's error quotes the values.
+    let env: Option<_> = serde_json::from_slice(&raw).map_err(|_| anyhow!("invalid JSON"))?;
+    Ok(env.unwrap_or_default())
 }
-
-impl std::error::Error for ErrNotDeployed {}
 
 /// The container name of a deployment. Each has its own: during a zero-downtime deploy the old and
 /// the new coexist.
@@ -107,4 +279,25 @@ pub fn container_name(app: &store::App, deployment_id: i64) -> String {
 /// The Docker volume behind an app volume, kept across deployments: the data lives there.
 pub fn volume_name(app: &store::App, volume: &store::AppVolume) -> String {
     format!("dockfly-app-{}-{}", app.name, volume.name)
+}
+
+/// Go's `Duration.String` for whole seconds (`0s`, `45s`, `2m0s`, `1h0m3s`).
+pub(crate) fn go_secs(s: u64) -> String {
+    match (s / 3600, s / 60 % 60, s % 60) {
+        (0, 0, sec) => format!("{sec}s"),
+        (0, m, sec) => format!("{m}m{sec}s"),
+        (h, m, sec) => format!("{h}h{m}m{sec}s"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn durations_like_go() {
+        for (s, want) in [(0, "0s"), (45, "45s"), (60, "1m0s"), (120, "2m0s"), (65, "1m5s"), (3603, "1h0m3s")] {
+            assert_eq!(go_secs(s), want);
+        }
+    }
 }
