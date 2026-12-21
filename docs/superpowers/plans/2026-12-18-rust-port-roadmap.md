@@ -30,14 +30,15 @@ After phase 6: switch the Dockerfile to the Rust binary (static musl on `scratch
 
 ## Carried from phase 2
 
-Phase 2 is done (`rs/`, 206 tests; Go v0.9.0 and Rust answer the same JSON on the proxy fixture). Items left for later phases:
+Phase 2 is done (`rs/`, 244 tests; Go v0.9.0 and Rust answer the same JSON on the proxy fixture). Items left for later phases:
 
 - **Phase 3:** sites, apps and previews in the routing snapshot (filled empty today); `check_domains`, `/certificates` and access-list usage must also look at sites; the static table.
 - **Phase 4:** the same for apps; Docker reachability for `docker` targets, `/docker/containers` (a stub today), stream `published` (`null` today), `docker_available` (`false` today).
-- **Phase 5:** traffic metrics (in-process counters replace Traefik's Prometheus entrypoint), certificate-error notifications.
-- **Phase 6:** remote route pushes and the agent's proxy.
+- **Phase 5:** traffic metrics (in-process counters replace Traefik's Prometheus entrypoint), certificate-error notifications, `acme-account.json` in the backup (Go's backup has no such file).
+- **Phase 6:** remote route pushes and the agent's proxy; the `healthcheck` subcommand, which the Dockerfile's `HEALTHCHECK` runs.
 - **Frontend wording:** the panel header still says "Traefik".
-- **Pending from phase 2:** the ACME end-to-end run against Pebble and the arm64 image build.
+- **Before release:** a limit on connections per client IP (an open HTTP/2 request body has no read limit); try `panic = "abort"` and `cargo bloat` for size; release note that DNS providers outside the nine in the catalog can't renew.
+- **Pending from phase 2:** the ACME end-to-end run against Pebble and the arm64 image build. The browser walk of the proxy pages joins phase 3's panel check.
 
 ## Carried from phase 1
 
