@@ -23,7 +23,7 @@ use crate::proxy::streams::BIND_RETRY;
 use crate::proxy::table::RouteTable;
 use crate::routing::{self, PreviewDeployment, Previews, Snapshot};
 use crate::serve::{HEADER_TIMEOUT, SHUTDOWN_GRACE, serve};
-use crate::store::{Certificate, DnsProvider, SETTING_PREVIEW_ACCESS_LIST, SETTING_PREVIEW_DOMAIN};
+use crate::store::{App, Certificate, DnsProvider, SETTING_PREVIEW_ACCESS_LIST, SETTING_PREVIEW_DOMAIN};
 
 /// Where each SSL route's certificate comes from: one of ours that covers it, Let's Encrypt
 /// over DNS if it sits in a configured zone, or Let's Encrypt over HTTP.
@@ -117,7 +117,7 @@ impl AppState {
         Ok(())
     }
 
-    /// Everything that affects routing. Apps come in a later phase.
+    /// Everything that affects routing.
     pub async fn snapshot(&self) -> Result<Snapshot> {
         let s = &self.store;
         let plan = self.load_cert_plan().await?;
@@ -162,10 +162,11 @@ impl AppState {
                 active_deployment_id: s.active_deployment_id,
             })
             .collect();
+        let apps = s.list_apps().await?.into_iter().map(routing_app).collect();
         Ok(Snapshot {
             hosts: s.list_proxy_hosts().await?,
             sites,
-            apps: Vec::new(),
+            apps,
             redirects: s.list_redirects().await?,
             streams: s.list_streams().await?,
             access_lists: s.list_access_lists().await?,
@@ -250,6 +251,22 @@ impl AppState {
     }
 }
 
+/// An app as far as routing cares.
+fn routing_app(a: App) -> routing::App {
+    routing::App {
+        id: a.id,
+        port: a.port,
+        domains: a.domains,
+        ssl: a.ssl,
+        force_https: a.force_https,
+        hsts: a.hsts,
+        access_list_id: a.access_list_id,
+        stopped: a.stopped,
+        server_id: a.server_id,
+        current: a.current.map(|c| routing::AppCurrent { container: c.container }),
+    }
+}
+
 /// `GET /api/status`. The `traefik` key stays for the panel; it now describes the proxy.
 pub async fn status(State(st): State<AppState>) -> Json<Value> {
     let proxy = if st.config.proxy {
@@ -268,6 +285,7 @@ pub async fn status(State(st): State<AppState>) -> Json<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::AppDeployment;
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
@@ -289,5 +307,15 @@ mod tests {
         assert_eq!(plan.resolver(&s(&["other.com"])), "");
         assert_eq!(plan.resolver(&s(&["zone.com", "other.com"])), "");
         assert!(!in_zone("zone.com", "badzone.com"));
+    }
+
+    #[test]
+    fn routing_app_takes_the_current_container() {
+        let current = AppDeployment { container: "dockfly-app-web-3".into(), ..Default::default() };
+        let app = App { id: 7, port: 80, stopped: true, server_id: Some(2), current: Some(current), ..Default::default() };
+        let r = routing_app(app);
+        assert_eq!((r.id, r.port, r.stopped, r.server_id), (7, 80, true, Some(2)));
+        assert_eq!(r.current.unwrap().container, "dockfly-app-web-3");
+        assert!(routing_app(App::default()).current.is_none());
     }
 }
