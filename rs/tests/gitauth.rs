@@ -3,6 +3,7 @@
 mod common;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use common::fake_git::{self, FakeGit};
@@ -20,9 +21,17 @@ async fn sql(st: &AppState, q: &str, args: Vec<sea_orm::Value>) {
 }
 
 async fn github_app(st: &AppState, g: &FakeGit, webhook_active: bool) -> GitHubApp {
+    github_app_with(st, g.url(), webhook_active).await
+}
+
+async fn github_app_at(st: &AppState, url: &str) -> GitHubApp {
+    github_app_with(st, url, false).await
+}
+
+async fn github_app_with(st: &AppState, url: &str, webhook_active: bool) -> GitHubApp {
     let mut app = GitHubApp {
         web_url: "https://github.com".into(),
-        api_url: g.url().into(),
+        api_url: url.into(),
         app_id: 1,
         slug: "d".into(),
         name: "d".into(),
@@ -39,10 +48,14 @@ async fn github_app(st: &AppState, g: &FakeGit, webhook_active: bool) -> GitHubA
 }
 
 async fn installation(st: &AppState, g: &FakeGit, app: &GitHubApp) -> GitConnection {
+    installation_at(st, g.url(), app).await
+}
+
+async fn installation_at(st: &AppState, url: &str, app: &GitHubApp) -> GitConnection {
     let mut conn = GitConnection {
         provider: "github".into(),
         auth_type: store::AUTH_GITHUB_APP.into(),
-        base_url: g.url().into(),
+        base_url: url.into(),
         username: "org".into(),
         github_app_id: Some(app.id),
         installation_id: Some(9),
@@ -64,14 +77,16 @@ async fn token_conn(st: &AppState, g: &FakeGit) -> GitConnection {
     conn
 }
 
-/// A GitLab connection whose token is stored without an expiry, which counts as expired.
-async fn gitlab_conn(st: &AppState, g: &FakeGit) -> GitConnection {
-    let mut app = GitLabApp { web_url: g.url().into(), client_id: "cid".into(), client_secret_enc: st.secrets.seal(b"sec"), ..Default::default() };
+/// A GitLab connection whose token expires `minutes` from now (negative: already expired); `None`
+/// leaves the column NULL.
+async fn gitlab_conn_expiring(st: &AppState, url: &str, minutes: Option<i64>) -> GitConnection {
+    let mut app = GitLabApp { web_url: url.into(), client_id: "cid".into(), client_secret_enc: st.secrets.seal(b"sec"), ..Default::default() };
     st.store.save_gitlab_app(&mut app).await.unwrap();
     let mut conn = GitConnection {
         provider: "gitlab".into(),
         auth_type: store::AUTH_GITLAB_OAUTH.into(),
-        base_url: format!("{}/api/v4", g.url()),
+        base_url: format!("{url}/api/v4"),
+        token_expires_at: minutes.map(|m| (chrono::Utc::now() + chrono::Duration::minutes(m)).into()),
         username: "oswa".into(),
         token_enc: st.secrets.seal(b"at-old"),
         refresh_token_enc: st.secrets.seal(b"rt-1"),
@@ -81,6 +96,34 @@ async fn gitlab_conn(st: &AppState, g: &FakeGit) -> GitConnection {
     };
     st.store.create_git_connection(&mut conn).await.unwrap();
     conn
+}
+
+/// A minute in the past, like Go's test.
+async fn gitlab_conn(st: &AppState, g: &FakeGit) -> GitConnection {
+    gitlab_conn_expiring(st, g.url(), Some(-1)).await
+}
+
+/// What `FakeGit` cannot do: `/oauth/token` answers without `expires_in` and installation tokens
+/// expire `install_minutes` from now. Returns the URL and the counts of both calls.
+async fn stub(install_minutes: i64) -> (String, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    let (oauth, installs) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (o, i) = (oauth.clone(), installs.clone());
+    let app = axum::Router::new().fallback(move |req: axum::http::Request<axum::body::Body>| {
+        let (o, i) = (o.clone(), i.clone());
+        async move {
+            if req.uri().path() == "/oauth/token" {
+                let n = o.fetch_add(1, Ordering::SeqCst) + 1;
+                return axum::Json(serde_json::json!({"access_token": format!("at-{n}"), "refresh_token": format!("rt-{}", n + 1)}));
+            }
+            let n = i.fetch_add(1, Ordering::SeqCst) + 1;
+            let expires = chrono::Utc::now() + chrono::Duration::minutes(install_minutes);
+            axum::Json(serde_json::json!({"token": format!("ghs_{n}"), "expires_at": expires.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)}))
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (url, oauth, installs)
 }
 
 async fn stored_refresh(st: &AppState, id: i64) -> String {
@@ -116,12 +159,19 @@ async fn gitlab_token_refreshes_once() {
     let (g, app) = (fake_git::start().await, common::start().await);
     let conn = gitlab_conn(&app.state, &g).await;
     let r = Arc::new(Resolver::new(app.state.store.clone(), app.state.secrets.clone()));
+    g.stall_refresh();
     let calls: Vec<_> = (0..10)
         .map(|_| {
             let (r, conn) = (r.clone(), conn.clone());
             tokio::spawn(async move { r.provider(&conn).await.map(|_| ()) })
         })
         .collect();
+    // The callers pile up behind the held answer before it is released.
+    while g.refreshes() == 0 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    g.release();
     for c in calls {
         c.await.unwrap().unwrap();
     }
@@ -146,7 +196,15 @@ async fn refresh_is_saved_when_the_caller_is_dropped() {
     }
     caller.abort();
     assert!(caller.await.unwrap_err().is_cancelled());
+    // The refresh task still owns the lock: a second caller waits for it instead of refreshing again.
+    let second = {
+        let (r, conn) = (r.clone(), conn.clone());
+        tokio::spawn(async move { r.provider(&conn).await.map(|_| ()) })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!second.is_finished());
     g.release();
+    second.await.unwrap().unwrap();
     for _ in 0..200 {
         if stored_refresh(&app.state, conn.id).await == "rt-2" {
             break;
@@ -154,8 +212,6 @@ async fn refresh_is_saved_when_the_caller_is_dropped() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert_eq!(stored_refresh(&app.state, conn.id).await, "rt-2");
-    // The lock was released and the saved token is reused.
-    r.provider(&conn).await.unwrap();
     assert_eq!(g.refreshes(), 1);
 }
 
@@ -305,4 +361,52 @@ async fn in_use_counts_apps() {
     let e = repo_hooks::refuse_if_in_use(st, &[conn.id]).await.unwrap_err();
     assert_eq!(e.params["sites"], "blog, worker");
     assert_eq!(e.text(), "These sites and apps use it; disconnect them first: blog, worker");
+}
+
+#[tokio::test]
+async fn a_null_expiry_uses_the_stored_token() {
+    let (g, app) = (fake_git::start().await, common::start().await);
+    let conn = gitlab_conn_expiring(&app.state, g.url(), None).await;
+    let r = Resolver::new(app.state.store.clone(), app.state.secrets.clone());
+    r.provider(&conn).await.unwrap();
+    assert_eq!(g.refreshes(), 0);
+    assert_eq!(stored_refresh(&app.state, conn.id).await, "rt-1");
+}
+
+#[tokio::test]
+async fn a_refresh_without_expiry_is_saved_as_expired() {
+    let app = common::start().await;
+    let (url, oauth, _) = stub(60).await;
+    let conn = gitlab_conn(&app.state, &fake_git::start().await).await;
+    sql(&app.state, "UPDATE gitlab_apps SET web_url = ?", vec![url.as_str().into()]).await;
+    let r = Resolver::new(app.state.store.clone(), app.state.secrets.clone());
+    r.provider(&conn).await.unwrap();
+    let saved = app.state.store.get_git_connection(conn.id).await.unwrap().unwrap();
+    assert_eq!(saved.token_expires_at, Some(store::go_time::GoTime::default()));
+    assert_eq!(oauth.load(Ordering::SeqCst), 1);
+    r.provider(&conn).await.unwrap();
+    assert_eq!(oauth.load(Ordering::SeqCst), 2, "Go's zero time refreshes on the next use");
+}
+
+#[tokio::test]
+async fn tokens_are_renewed_when_ten_minutes_are_left() {
+    let app = common::start().await;
+    let r = Resolver::new(app.state.store.clone(), app.state.secrets.clone());
+    for (minutes, want_refreshes, want_installs) in [(5, 1, 2), (15, 0, 1)] {
+        let (url, oauth, installs) = stub(minutes).await;
+        let conn = gitlab_conn_expiring(&app.state, &url, Some(minutes)).await;
+        r.provider(&conn).await.unwrap();
+        assert_eq!(oauth.load(Ordering::SeqCst), want_refreshes, "GitLab token with {minutes} minutes left");
+        sql(&app.state, "DELETE FROM git_connections", vec![]).await;
+
+        let gh = github_app_at(&app.state, &url).await;
+        let conn = installation_at(&app.state, &url, &gh).await;
+        r.forget(conn.id);
+        for _ in 0..2 {
+            r.provider(&conn).await.unwrap();
+        }
+        assert_eq!(installs.load(Ordering::SeqCst), want_installs, "installation token with {minutes} minutes left");
+        sql(&app.state, "DELETE FROM git_connections", vec![]).await;
+        sql(&app.state, "DELETE FROM github_apps", vec![]).await;
+    }
 }

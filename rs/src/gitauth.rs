@@ -82,7 +82,12 @@ impl Resolver {
         let (store, secrets, id, username) = (self.store.clone(), self.secrets.clone(), conn.id, conn.username.clone());
         tokio::spawn(async move {
             let _guard = guard;
-            gitlab_token(&store, &secrets, id, &username).await
+            let result = gitlab_token(&store, &secrets, id, &username).await;
+            if let Err(e) = &result {
+                // The caller may be gone: this is the only trace of a failed refresh or save.
+                tracing::warn!(connection = id, error = %e, "couldn't renew the GitLab token");
+            }
+            result
         })
         .await?
     }
@@ -92,8 +97,9 @@ async fn gitlab_token(store: &Store, secrets: &SecretBox, id: i64, username: &st
     // Re-read the connection inside the lock: another build may have renewed the token while we
     // waited, and the previous refresh token is dead.
     let mut fresh = store.get_git_connection(id).await?.ok_or_else(|| anyhow!("not found"))?;
-    // No expiry stored means already expired, as with Go's zero time.
-    if fresh.token_expires_at.is_some_and(|t| t.0 - Utc::now() > REFRESH_MARGIN) {
+    // No expiry stored (NULL) means the token does not expire. A refresh answer without expiry is
+    // saved as Go's zero time instead, so the next use refreshes again.
+    if fresh.token_expires_at.is_none_or(|t| t.0 - Utc::now() > REFRESH_MARGIN) {
         return Ok(String::from_utf8(secrets.open(&fresh.token_enc).map_err(|e| anyhow!(e))?)?);
     }
     let app_id = fresh.gitlab_app_id.ok_or_else(|| anyhow!("the connection {username} has no GitLab application"))?;
@@ -106,7 +112,7 @@ async fn gitlab_token(store: &Store, secrets: &SecretBox, id: i64, username: &st
         .map_err(|e| anyhow!("GitLab has to be connected again ({username}): {e}"))?;
     fresh.token_enc = secrets.seal(tok.access_token.as_bytes());
     fresh.refresh_token_enc = secrets.seal(tok.refresh_token.as_bytes());
-    fresh.token_expires_at = tok.expires_at.map(GoTime);
+    fresh.token_expires_at = Some(tok.expires_at.map(GoTime).unwrap_or_default());
     store.update_connection_tokens(&fresh).await?;
     Ok(tok.access_token)
 }

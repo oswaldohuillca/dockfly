@@ -42,8 +42,8 @@ pub fn authorize_url(web_url: &str, client_id: &str, redirect_uri: &str, state: 
 pub struct OAuthToken {
     pub access_token: String,
     pub refresh_token: String,
-    /// `None` when GitLab does not say. Treat it as already expired, not as "never expires": Go stores
-    /// a zero time here and so refreshes on every use.
+    /// `None` when GitLab does not say. After the first authorization it is stored as NULL (the token
+    /// is used as it is); after a refresh Go stores a zero time, so the next use refreshes again.
     pub expires_at: Option<DateTime<Utc>>,
 }
 
