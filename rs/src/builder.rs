@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::collections::hash_map::{Entry, HashMap};
 use std::fs::File;
 use std::io::{self, Read, Write};
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -15,7 +16,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use flate2::bufread::MultiGzDecoder;
 use futures_util::future::join_all;
-use futures_util::{StreamExt, TryStreamExt};
+use futures_util::{FutureExt, StreamExt, TryStreamExt};
+use sea_orm::DbErr;
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use tokio_util::io::{StreamReader, SyncIoBridge};
 use tokio_util::sync::CancellationToken;
@@ -32,6 +34,9 @@ const QUEUE_SIZE: usize = 256;
 /// The free disk space needed to start a build.
 const MIN_BUILD_FREE_BYTES: u64 = 2 << 30;
 const STATUS_TIMEOUT: Duration = Duration::from_secs(15);
+/// A database error must not leave a build unfinished: only a restart would pick it up again.
+const DB_ATTEMPTS: u32 = 5;
+const DB_PAUSE: Duration = Duration::from_secs(1);
 
 /// What the API provides to the builder.
 #[async_trait]
@@ -155,7 +160,7 @@ impl Manager {
     async fn recover(&self) -> Result<Vec<store::Build>> {
         let st = &self.config.store;
         for b in st.list_builds_by_status(store::BUILD_RUNNING).await? {
-            let _ = st.finish_build(b.id, store::BUILD_FAILED, "interrupted by a Dockfly restart", None).await;
+            finish(st, b.id, store::BUILD_FAILED, "interrupted by a Dockfly restart", None).await;
         }
         if let Some(c) = &self.config.container {
             c.recover().await;
@@ -172,10 +177,10 @@ impl Manager {
                 Entry::Occupied(_) => continue,
                 Entry::Vacant(e) => e.insert(canceled.clone()),
             };
-            // In a task of its own, so that a panic does not take the worker with it.
+            // In a task of its own, so that a panic in a hook does not take the worker with it.
             if let Err(e) = tokio::spawn(self.clone().run_build(id, hooks.clone(), canceled)).await {
                 tracing::error!(build = id, "the build crashed: {e}");
-                let _ = self.config.store.finish_build(id, store::BUILD_FAILED, "internal error", None).await;
+                finish(&self.config.store, id, store::BUILD_FAILED, "internal error", None).await;
             }
             self.running.lock().unwrap().remove(&id);
         }
@@ -199,12 +204,13 @@ impl Manager {
         // A client that disconnects must not leave a row that nobody builds.
         tokio::spawn(async move {
             st.create_build(&mut b).await?;
+            if queue.try_send(b.id).is_err() {
+                finish(&st, b.id, store::BUILD_FAILED, "the build queue is full", None).await;
+                bail!("the build queue is full; try again in a few minutes");
+            }
+            // Only now that this one will be built: with a full queue, the earlier one still is.
             if let Err(e) = st.supersede_queued(site_id, b.id).await {
                 tracing::error!(site = site_id, "canceling earlier builds: {e}");
-            }
-            if queue.try_send(b.id).is_err() {
-                let _ = st.finish_build(b.id, store::BUILD_FAILED, "the build queue is full", None).await;
-                bail!("the build queue is full; try again in a few minutes");
             }
             Ok(b)
         })
@@ -242,13 +248,12 @@ impl Manager {
 
     async fn run_build(self: Arc<Self>, id: i64, hooks: Arc<dyn Hooks>, canceled: CancellationToken) {
         let st = &self.config.store;
-        // Not started if it was canceled while it waited in the queue.
-        if !st.mark_build_started(id).await.unwrap_or(false) {
-            return;
+        let fail = async |message: String| finish(st, id, store::BUILD_FAILED, &message, None).await;
+        match retry(id, "starting the build", || st.mark_build_started(id)).await {
+            Ok(true) => {}
+            Ok(false) => return, // canceled while it waited in the queue
+            Err(e) => return fail(format!("could not start the build: {e}")).await,
         }
-        let fail = async |message: String| {
-            let _ = st.finish_build(id, store::BUILD_FAILED, &message, None).await;
-        };
         // A build can write GiBs, so it does not start if the disk is nearly full.
         // shortcut: only looks at the filesystem of the logs (/data); phase 4's containers may
         // write to another disk, which needs its own check.
@@ -259,7 +264,11 @@ impl Manager {
                 return fail(format!("not enough disk space: {free} MiB free, at least {min} MiB are needed")).await;
             }
         }
-        let Ok(Some(mut b)) = st.get_build(id).await else { return };
+        let mut b = match retry(id, "reading the build", || st.get_build(id)).await {
+            Ok(Some(b)) => b,
+            Ok(None) => return, // its site was deleted
+            Err(e) => return fail(format!("could not start the build: {e}")).await,
+        };
         let path = self.log_path(id);
         let mut log = match blocking(move || File::create(path)).await.and_then(|f| Ok(f?)) {
             Ok(file) => CappedWriter::new(file),
@@ -270,13 +279,15 @@ impl Manager {
         // Fires on a cancel and on the timeout.
         let stop = canceled.child_token();
         let mut timed_out = false;
-        let (deployment_id, result) = {
+        let mut deployment_id = None;
+        let result = {
             let work = async {
-                match self.assemble(&hooks, &mut b, &mut log, &stop).await {
-                    Ok((staging, dep)) => self.publish(&hooks, staging, dep).await,
-                    Err(e) => (None, Err(e)),
-                }
+                let (staging, dep) = self.assemble(&hooks, &mut b, &mut log, &stop).await?;
+                self.publish(&hooks, staging, dep, &stop, &mut deployment_id).await
             };
+            // A panic ends the build like any other failure; its details go to the server's output.
+            let work = AssertUnwindSafe(work).catch_unwind();
+            let work = work.map(|done| done.unwrap_or_else(|_| Err(anyhow!("internal error"))));
             tokio::pin!(work);
             tokio::select! {
                 biased;
@@ -306,9 +317,8 @@ impl Manager {
         } else {
             say!(log, "\n✘ {message}");
         }
-        if let Err(e) = st.finish_build(id, status, &message, deployment_id).await {
-            tracing::error!(build = id, "saving the build result: {e}");
-        }
+        // Before telling anyone about the result.
+        finish(st, id, status, &message, deployment_id).await;
         if status != store::BUILD_CANCELED {
             hooks.on_finish(id).await;
         }
@@ -387,11 +397,9 @@ impl Manager {
             self.build_in_container(&*provider, &site, b, &commit, log, stop).await?
         };
         // On an error the staging folder is deleted here, on the blocking pool.
-        let stopped = stop.clone();
         let (staging, file_count, total_bytes) = blocking(move || {
-            anyhow::ensure!(!stopped.is_cancelled(), "canceled");
             let (files, bytes) = staging.finish()?;
-            Ok((staging, files, bytes))
+            anyhow::Ok((staging, files, bytes))
         })
         .await??;
         say!(log, "▶ Publishing {file_count} files ({})…", human_bytes(total_bytes));
@@ -459,20 +467,49 @@ impl Manager {
     }
 
     /// Creates the deployment, moves its files into place and activates it. These steps must not be
-    /// left half done, so nothing cancels them. A failed activation still returns the deployment.
-    async fn publish(&self, hooks: &Arc<dyn Hooks>, staging: Staging, mut dep: store::Deployment) -> (Option<i64>, Result<()>) {
+    /// left half done, so `stop` only counts before the first. `published` gets the deployment as
+    /// soon as its files are in place, even if activating it fails.
+    async fn publish(
+        &self,
+        hooks: &Arc<dyn Hooks>,
+        staging: Staging,
+        mut dep: store::Deployment,
+        stop: &CancellationToken,
+        published: &mut Option<i64>,
+    ) -> Result<()> {
         let st = &self.config.store;
-        if let Err(e) = st.create_deployment(&mut dep).await {
-            let _ = blocking(move || drop(staging)).await;
-            return (None, Err(e.into()));
+        let created = match stop.is_cancelled() {
+            true => Err(anyhow!("canceled")),
+            false => st.create_deployment(&mut dep).await.map_err(Into::into),
+        };
+        if let Err(e) = created {
+            blocking(move || drop(staging)).await?;
+            return Err(e);
         }
         let (pages, site_id, id) = (self.config.pages.clone(), dep.site_id, dep.id);
         if let Err(e) = blocking(move || pages.commit(staging, site_id, id)).await.and_then(|r| Ok(r?)) {
             let _ = st.delete_deployment(site_id, id).await;
-            return (None, Err(e));
+            return Err(e);
         }
-        (Some(id), hooks.publish(site_id, id).await.context("publishing"))
+        *published = Some(id);
+        hooks.publish(site_id, id).await.context("publishing")
     }
+}
+
+/// Repeats a database call that fails, and logs the error if it keeps failing.
+async fn retry<T, F: Future<Output = Result<T, DbErr>>>(build: i64, what: &str, call: impl Fn() -> F) -> Result<T, DbErr> {
+    for _ in 1..DB_ATTEMPTS {
+        if let Ok(v) = call().await {
+            return Ok(v);
+        }
+        tokio::time::sleep(DB_PAUSE).await;
+    }
+    call().await.inspect_err(|e| tracing::error!(build, "{what}: {e}"))
+}
+
+/// Saves how a build ended. A row that already ended, or that is gone, stays as it is.
+async fn finish(st: &Store, id: i64, status: &str, error: &str, deployment_id: Option<i64>) {
+    let _ = retry(id, "saving the build result", || st.finish_build(id, status, error, deployment_id)).await;
 }
 
 /// Runs `f` where it may block. If it panics, the details only go to the server's output.

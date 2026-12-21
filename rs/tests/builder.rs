@@ -2,7 +2,7 @@
 
 mod common;
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -16,6 +16,7 @@ use dockfly::gitprovider::Commit;
 use dockfly::pages::{DEFAULT_LIMITS, Limits, Storage};
 use dockfly::secrets::SecretBox;
 use dockfly::store::{self, Build, Deployment, GitConnection, Site, SiteGit, Store};
+use sea_orm::ConnectionTrait;
 use tokio::sync::Semaphore;
 
 const NO_DOCKER: &str = "Docker is unavailable: mount /var/run/docker.sock to be able to run builds";
@@ -25,6 +26,7 @@ struct FakeHooks {
     published: Mutex<Vec<i64>>,
     finished: Mutex<Vec<i64>>,
     fail: AtomicBool,
+    panic: AtomicBool,
     entered: Semaphore,
     /// `publish` takes a permit, so a test without any holds it there.
     gate: Semaphore,
@@ -35,6 +37,7 @@ impl Hooks for FakeHooks {
     async fn publish(&self, site_id: i64, deployment_id: i64) -> anyhow::Result<()> {
         self.entered.add_permits(1);
         self.gate.acquire().await?.forget();
+        assert!(!self.panic.load(Ordering::SeqCst), "panic in publish");
         anyhow::ensure!(!self.fail.load(Ordering::SeqCst), "boom");
         self.published.lock().unwrap().push(deployment_id);
         Ok(self.store.set_active_deployment(site_id, Some(deployment_id)).await?)
@@ -99,6 +102,7 @@ async fn setup(site_git: SiteGit, limits: Limits, configure: impl FnOnce(&mut Bu
         published: Mutex::default(),
         finished: Mutex::default(),
         fail: AtomicBool::new(false),
+        panic: AtomicBool::new(false),
         entered: Semaphore::new(0),
         gate: Semaphore::new(1000),
     });
@@ -124,6 +128,10 @@ async fn eventually<T, F: Future<Output = Option<T>>>(what: &str, mut check: imp
 }
 
 impl Env {
+    async fn sql(&self, q: &str) {
+        self.st.db().execute_unprepared(q).await.unwrap();
+    }
+
     fn run(&self) {
         tokio::spawn(self.mgr.clone().run(self.hooks.clone()));
     }
@@ -327,19 +335,29 @@ enum Act {
     Panic,
     /// Writes a file, then waits for the cancellation.
     Wait,
+    /// Fills the log, a FIFO, so that the builder's next line waits for a reader.
+    FillLog,
 }
 
 struct FakeContainer {
     act: Act,
     recovered: AtomicBool,
     runs: AtomicUsize,
+    /// The path of the log, for `FillLog`.
+    log: Mutex<Option<PathBuf>>,
     seen: Mutex<Option<(serde_json::Value, Commit, String)>>,
 }
 
 impl FakeContainer {
     fn new(act: Act) -> Arc<FakeContainer> {
-        Arc::new(FakeContainer { act, recovered: AtomicBool::new(false), runs: AtomicUsize::new(0), seen: Mutex::default() })
+        Arc::new(FakeContainer { act, recovered: AtomicBool::new(false), runs: AtomicUsize::new(0), log: Mutex::default(), seen: Mutex::default() })
     }
+}
+
+/// Opens a FIFO without ever blocking.
+fn fifo(path: &std::path::Path) -> std::fs::File {
+    use rustix::fs::{Mode, OFlags};
+    rustix::fs::open(path, OFlags::RDWR | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty()).unwrap().into()
 }
 
 #[async_trait]
@@ -361,6 +379,10 @@ impl ContainerBuild for FakeContainer {
                 }
             }
             Act::Panic => assert!(run > 0, "first run"),
+            Act::FillLog => {
+                let mut fifo = fifo(self.log.lock().unwrap().as_ref().unwrap());
+                while fifo.write(b"x").is_ok() {}
+            }
             Act::Wait => {
                 job.cancel.cancelled().await;
                 anyhow::bail!("stopped");
@@ -411,11 +433,135 @@ async fn queue_survives_a_panic() {
     let e = setup(commands(), DEFAULT_LIMITS, |cfg| cfg.container = Some(c)).await;
     e.run();
     let first = e.enqueue().await;
-    let (got, _) = e.wait(first).await;
+    let (got, log) = e.wait(first).await;
     assert_eq!((got.status.as_str(), got.error.as_str()), ("failed", "internal error"));
     assert_eq!(e.site_folder(), [""; 0]);
+    assert!(log.ends_with("\n✘ internal error\n"), "{log}");
+    let st = e.statuses(2).await;
+    assert_eq!((&st[1]["state"], &st[1]["description"]), (&"failure".into(), &"internal error".into()));
+    assert_eq!(*e.hooks.finished.lock().unwrap(), [first]);
     let second = e.enqueue().await;
     assert_eq!(e.wait(second).await.0.status, "success");
+}
+
+/// The site is already published when the activation panics, so the build keeps its deployment.
+#[tokio::test(flavor = "multi_thread")]
+async fn panic_while_publishing_keeps_the_deployment() {
+    let e = start(SiteGit::default()).await;
+    e.hooks.panic.store(true, Ordering::SeqCst);
+    let id = e.enqueue().await;
+    let (got, _) = e.wait(id).await;
+    assert_eq!((got.status.as_str(), got.error.as_str()), ("failed", "internal error"));
+    assert!(e.file(&got, "index.html").is_some());
+}
+
+/// Makes the database refuse to move a build to one of `statuses`.
+async fn refuse(e: &Env, statuses: &str) {
+    e.sql(&format!(
+        "CREATE TRIGGER refuse BEFORE UPDATE OF status ON builds WHEN NEW.status IN ({statuses}) \
+         BEGIN SELECT RAISE(ABORT, 'refused'); END"
+    ))
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn final_status_survives_database_errors() {
+    let e = start(SiteGit::default()).await;
+    refuse(&e, "'success', 'failed', 'canceled'").await;
+    let id = e.enqueue().await;
+    eventually("the last log line", || async { e.log(id).contains("✔ Published").then_some(()) }).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(e.build(id).await.status, "running");
+    // Nobody hears of a result that is not saved yet.
+    assert!(e.hooks.finished.lock().unwrap().is_empty());
+    assert_eq!(e.statuses(1).await.len(), 1);
+    e.sql("DROP TRIGGER refuse").await;
+    let (got, _) = e.wait(id).await;
+    assert_eq!(got.status, "success");
+    assert!(got.deployment_id.is_some());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn start_survives_database_errors() {
+    let e = start(SiteGit::default()).await;
+    refuse(&e, "'running'").await;
+    let id = e.enqueue().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(e.build(id).await.status, "queued");
+    e.sql("DROP TRIGGER refuse").await;
+    assert_eq!(e.wait(id).await.0.status, "success");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_that_cannot_start_fails() {
+    let e = start(SiteGit::default()).await;
+    refuse(&e, "'running'").await;
+    let id = e.enqueue().await;
+    let (got, _) = e.wait(id).await;
+    assert_eq!(got.status, "failed");
+    assert!(got.error.starts_with("could not start the build: "), "{}", got.error);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn log_that_cannot_be_created() {
+    let e = setup(SiteGit::default(), DEFAULT_LIMITS, |_| {}).await;
+    let id = e.enqueue().await;
+    std::fs::create_dir_all(e.mgr.log_path(id)).unwrap();
+    e.run();
+    let (got, _) = e.wait(id).await;
+    assert_eq!(got.status, "failed");
+    assert!(got.error.starts_with("could not create the log: "), "{}", got.error);
+    e.assert_nothing_published().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrency_runs_builds_at_once() {
+    let c = FakeContainer::new(Act::Wait);
+    let e = setup(commands(), DEFAULT_LIMITS, |cfg| {
+        cfg.container = Some(c.clone());
+        cfg.concurrency = 2;
+    })
+    .await;
+    e.run();
+    let mut ids = Vec::new();
+    for preview in ["a", "b"] {
+        let b = e.mgr.enqueue(e.site.id, store::TRIGGER_PUSH, "main", preview, Commit::default()).await.unwrap();
+        ids.push(b.id);
+    }
+    eventually("both builds", || async { (c.runs.load(Ordering::SeqCst) == 2).then_some(()) }).await;
+    for id in ids {
+        assert_eq!(e.build(id).await.status, "running");
+        e.mgr.cancel(id).await.unwrap();
+        assert_eq!(e.wait(id).await.0.status, "canceled");
+    }
+}
+
+/// Holds the builder between `finish` and the deployment: its log is a FIFO that is full.
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_after_the_files_are_ready() {
+    let c = FakeContainer::new(Act::FillLog);
+    let e = setup(commands(), DEFAULT_LIMITS, |cfg| cfg.container = Some(c.clone())).await;
+    let id = e.enqueue().await;
+    let path = e.mgr.log_path(id);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    rustix::fs::mknodat(rustix::fs::CWD, &path, rustix::fs::FileType::Fifo, rustix::fs::Mode::from_raw_mode(0o600), 0).unwrap();
+    let mut log = fifo(&path);
+    *c.log.lock().unwrap() = Some(path);
+    e.run();
+    // `finish` moves the only folder, `dist`, one level up.
+    eventually("finish", || async {
+        let staging = e.site_folder().into_iter().find(|n| n.starts_with(".staging-") && !n.ends_with(".hoist"))?;
+        e.pages.site_dir(e.site.id).join(staging).join("index.html").exists().then_some(())
+    })
+    .await;
+    e.mgr.cancel(id).await.unwrap();
+    let got = eventually("the build", || {
+        while matches!(log.read(&mut [0; 4096]), Ok(1..)) {}
+        async { Some(e.build(id).await).filter(Build::finished) }
+    })
+    .await;
+    assert_eq!((got.status.as_str(), got.deployment_id), ("canceled", None));
+    e.assert_nothing_published().await;
 }
 
 /// Waits until the build has a staging folder, that is, until it is writing files.
@@ -534,13 +680,16 @@ async fn cancel_while_queued() {
 #[tokio::test(flavor = "multi_thread")]
 async fn queue_full() {
     let e = setup(SiteGit::default(), DEFAULT_LIMITS, |_| {}).await;
+    let mut waiting = 0;
     for _ in 0..256 {
-        e.enqueue().await;
+        waiting = e.enqueue().await;
     }
     let err = e.mgr.enqueue(e.site.id, store::TRIGGER_PUSH, "main", "", Commit::default()).await.unwrap_err();
     assert_eq!(err.to_string(), "the build queue is full; try again in a few minutes");
     let last = e.st.list_builds(e.site.id, 1).await.unwrap().remove(0);
     assert_eq!((last.status.as_str(), last.error.as_str()), ("failed", "the build queue is full"));
+    // The one that waited is still worth building.
+    assert_eq!(e.build(waiting).await.status, "queued");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -601,6 +750,7 @@ async fn broken_download_does_not_show_the_link() {
     let id = e.enqueue().await;
     let (got, log) = e.wait(id).await;
     assert_eq!(got.status, "failed");
+    assert!(got.error.contains("reading a body"), "{}", got.error);
     for secret in ["TEMPORARY", "ghp_test", &addr.to_string()] {
         assert!(!got.error.contains(secret) && !log.contains(secret), "{log}");
     }
