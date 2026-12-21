@@ -5,7 +5,7 @@ use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
 use super::Error;
-use super::http::{go_json, parse_http_url, post_form, query};
+use super::http::{go_json, mask, parse_http_url, post_form, query};
 
 /// `api` is needed to register the push webhooks (`read_repository` is not enough).
 const SCOPE: &str = "api";
@@ -42,7 +42,8 @@ pub fn authorize_url(web_url: &str, client_id: &str, redirect_uri: &str, state: 
 pub struct OAuthToken {
     pub access_token: String,
     pub refresh_token: String,
-    /// `None` when GitLab does not say.
+    /// `None` when GitLab does not say. Treat it as already expired, not as "never expires": Go stores
+    /// a zero time here and so refreshes on every use.
     pub expires_at: Option<DateTime<Utc>>,
 }
 
@@ -86,7 +87,9 @@ async fn token(web_url: &str, form: &[(&str, &str)]) -> Result<OAuthToken, Error
     let raw: Raw = go_json(&body).map_err(|_| Error::Other(format!("invalid response from GitLab ({})", status.as_u16())))?;
     if status.as_u16() >= 300 || raw.access_token.is_empty() {
         let msg = [raw.error_description, raw.error].into_iter().find(|m| !m.is_empty()).unwrap_or_else(|| status.to_string());
-        return Err(Error::Other(format!("GitLab rejected the authorization: {msg}")));
+        let secret = |k: &str| matches!(k, "client_secret" | "code" | "refresh_token");
+        let sent: Vec<&str> = form.iter().filter(|(k, _)| secret(k)).map(|(_, v)| *v).collect();
+        return Err(Error::Other(format!("GitLab rejected the authorization: {}", mask(&msg, &sent))));
     }
     let created = if raw.created_at > 0 { raw.created_at } else { Utc::now().timestamp() };
     let expires_at = if raw.expires_in > 0 { DateTime::from_timestamp(created.saturating_add(raw.expires_in), 0) } else { None };

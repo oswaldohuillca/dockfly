@@ -258,10 +258,19 @@ async fn gitlab_oauth_flow() {
         (sent["grant_type"].as_str(), sent["refresh_token"].as_str(), sent["redirect_uri"].as_str()),
         ("refresh_token", "rt-1", "http://x")
     );
-    let err = gitlab_oauth::exchange_code(g.url(), "cid", "wrong", "c", "r").await.err().unwrap();
+    let err = gitlab_oauth::exchange_code(g.url(), "cid", "wrong", "code2", "r").await.err().unwrap();
     assert_eq!(err.to_string(), "GitLab rejected the authorization: Client authentication failed");
     let err = gitlab_oauth::refresh(g.url(), "cid", "sec", "stale", "r").await.err().unwrap();
     assert_eq!(err.to_string(), "GitLab rejected the authorization: invalid_grant");
+    let echo = |r: &Recorded| {
+        let sent = String::from_utf8(r.body.clone()).unwrap();
+        respond(400, None, serde_json::json!({"error": "invalid_grant", "error_description": sent}).to_string())
+    };
+    let (echo, _) = serve(echo).await;
+    let used_code = gitlab_oauth::exchange_code(&echo, "cid", "s3cr3t", "c0d3", "r").await.err().unwrap().to_string();
+    assert!(used_code.contains("client_secret=***&code=***&"), "{used_code}");
+    let refreshed = gitlab_oauth::refresh(&echo, "cid", "s3cr3t", "rt-0ld", "r").await.err().unwrap().to_string();
+    assert!(refreshed.contains("client_secret=***&") && refreshed.ends_with("refresh_token=***"), "{refreshed}");
     let (html, _) = serve(|_| respond(502, None, "<html>")).await;
     let err = gitlab_oauth::refresh(&html, "cid", "sec", "rt", "r").await.err().unwrap();
     assert_eq!(err.to_string(), "invalid response from GitLab (502)");

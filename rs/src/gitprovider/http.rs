@@ -134,6 +134,19 @@ fn network_error(e: reqwest::Error) -> Error {
     Error::Other(text)
 }
 
+/// Whether a redirect may carry the credentials along: only to the same origin, since another scheme
+/// or port may be another server, or from http to https on the same host with the default ports,
+/// which is how an instance saved as `http://` sends its users to TLS.
+fn keeps_credentials(from: &Url, to: &Url) -> bool {
+    let at = |u: &Url, scheme, port| u.scheme() == scheme && u.port_or_known_default() == Some(port);
+    from.origin() == to.origin() || (at(from, "http", 80) && at(to, "https", 443) && from.host() == to.host())
+}
+
+/// Hides the secrets we sent, in case the server echoes them in its message.
+pub(super) fn mask(text: &str, secrets: &[&str]) -> String {
+    secrets.iter().filter(|s| !s.is_empty()).fold(text.to_string(), |t, s| t.replace(s, "***"))
+}
+
 /// A request that can be sent again after a redirect. Never `Debug`: it holds credentials.
 struct Outgoing {
     method: Method,
@@ -148,7 +161,7 @@ impl Outgoing {
         Ok(Outgoing { method, url, headers: HeaderMap::new(), body: None })
     }
 
-    /// Follows redirects as Go does, except that credentials stop at the origin.
+    /// Follows redirects as Go does, except that credentials stop where `keeps_credentials` says.
     async fn send(mut self) -> Result<Response, Error> {
         for _ in 0..MAX_REQUESTS {
             check_destination(&self.url)?;
@@ -175,8 +188,7 @@ impl Outgoing {
                 self.method = Method::GET;
             }
         }
-        // Another scheme or port may be another server, so only the exact origin keeps the credentials.
-        if to.origin() != self.url.origin() {
+        if !keeps_credentials(&self.url, &to) {
             self.headers.remove(AUTHORIZATION);
             self.headers.remove(PRIVATE_TOKEN);
             // Bodies hold webhook secrets, OAuth client secrets and refresh tokens.
@@ -286,10 +298,7 @@ impl Client {
         let body = read_body(resp, MAX_ERROR_BODY).await.unwrap_or_default();
         let v: Value = serde_json::from_slice(&body).unwrap_or_default();
         let text = |k: &str| v[k].as_str().filter(|s| !s.is_empty());
-        let mut message = text("message").or(text("error")).unwrap_or_default().to_string();
-        if !self.token.is_empty() {
-            message = message.replace(&self.token, "***"); // a server may echo the request
-        }
+        let message = mask(text("message").or(text("error")).unwrap_or_default(), &[&self.token]);
         Err(Error::Api { status, message })
     }
 
@@ -344,6 +353,36 @@ mod tests {
         assert!(check_destination(&Url::parse("http://127.0.0.1:8080/").unwrap()).is_ok());
     }
 
+    /// Names go through the filter too: a literal resolves to itself, without DNS or a hosts file.
+    #[tokio::test]
+    async fn the_resolver_filters_its_answers() {
+        use reqwest::dns::Resolve;
+        let err = SafeResolver.resolve("169.254.169.254".parse().unwrap()).await.err().unwrap();
+        assert_eq!(err.to_string(), "destination not allowed (metadata/link-local): 169.254.169.254");
+        assert_eq!(SafeResolver.resolve("127.0.0.1".parse().unwrap()).await.ok().unwrap().count(), 1);
+    }
+
+    #[test]
+    fn credentials_follow_an_upgrade_to_https_on_the_same_host() {
+        for (from, to, keeps) in [
+            ("http://git.example/a", "https://git.example/a", true),
+            ("http://git.example:80/a", "https://GIT.example:443/b", true),
+            ("http://10.0.0.5/a", "https://10.0.0.5/a", true),
+            ("http://git.example:8080/a", "https://git.example/a", false),
+            ("http://git.example/a", "https://git.example:8443/a", false),
+            ("http://git.example:443/a", "https://git.example/a", false),
+            ("http://git.example/a", "http://git.example:8080/a", false),
+            ("https://git.example/a", "http://git.example/a", false),
+            ("https://git.example:80/a", "http://git.example:443/a", false),
+            ("http://git.example/a", "https://sub.git.example/a", false),
+            ("http://sub.git.example/a", "https://git.example/a", false),
+            ("http://git.example/a", "https://evil.test/a", false),
+            ("http://git.example/a", "https://git.example@evil.test/a", false),
+        ] {
+            assert_eq!(keeps_credentials(&Url::parse(from).unwrap(), &Url::parse(to).unwrap()), keeps, "{from} to {to}");
+        }
+    }
+
     fn outgoing(url: &str, body: Option<&str>) -> Outgoing {
         let mut o = Outgoing::new(if body.is_some() { Method::POST } else { Method::GET }, url).unwrap();
         o.headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer tok"));
@@ -379,6 +418,10 @@ mod tests {
             o.redirect(StatusCode::FOUND, &HeaderValue::from_static(to)).unwrap();
         }
         assert!(o.headers.is_empty());
+
+        let mut o = outgoing("http://git.example/api/x", None);
+        o.redirect(StatusCode::MOVED_PERMANENTLY, &HeaderValue::from_static(from)).unwrap();
+        assert!(o.headers.contains_key(AUTHORIZATION) && o.headers.contains_key(PRIVATE_TOKEN));
     }
 
     #[test]
@@ -390,6 +433,10 @@ mod tests {
         assert!(o.redirect(StatusCode::PERMANENT_REDIRECT, &away).is_err());
         o.redirect(StatusCode::FOUND, &away).unwrap();
         assert_eq!((o.method.as_str(), o.body.as_deref()), ("GET", None));
+
+        let mut o = outgoing("http://git.example/a", Some("secret"));
+        o.redirect(StatusCode::PERMANENT_REDIRECT, &HeaderValue::from_static("https://git.example/a")).unwrap();
+        assert_eq!((o.method.as_str(), o.body.as_deref()), ("POST", Some(&b"secret"[..])));
     }
 
     #[test]
