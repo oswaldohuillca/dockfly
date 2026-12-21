@@ -141,8 +141,14 @@ impl Staging {
         let archive_len = r.seek(SeekFrom::End(0))?;
         let source = RefCell::new(r);
         let budget = Cell::new(self.max_zip_index());
-        let Ok(mut zip) = zip::ZipArchive::new(Budgeted { inner: &source, budget: &budget }) else {
-            if budget.get() == 0 && declared_entries(&source) > self.limits.max_files {
+        let declared = Cell::new(0);
+        let reader = ZipIndex {
+            inner: Budgeted { inner: &source, budget: &budget },
+            declared: &declared,
+            max_entries: self.max_zip_index() / 46,
+        };
+        let Ok(mut zip) = zip::ZipArchive::new(reader) else {
+            if budget.get() == 0 && declared.get() > self.limits.max_files as u64 {
                 return self.too_many_files();
             }
             return invalid("not a valid .zip file");
@@ -318,17 +324,6 @@ fn is_pax_sparse(entry: &mut tar::Entry<impl Read>) -> io::Result<bool> {
     Ok(records.any(|r| r.is_ok_and(|r| r.key_bytes().starts_with(b"GNU.sparse."))))
 }
 
-/// The entry count in the end record of a .zip without a comment; 0 if it is not there.
-fn declared_entries(zip: &RefCell<impl Read + Seek>) -> usize {
-    let mut zip = zip.borrow_mut();
-    let mut end = [0; 22];
-    let read = zip.seek(SeekFrom::End(-22)).and_then(|_| zip.read_exact(&mut end));
-    if read.is_err() || !end.starts_with(b"PK\x05\x06") {
-        return 0;
-    }
-    u16::from_le_bytes([end[10], end[11]]).into()
-}
-
 /// Fails once `budget` bytes have been read.
 struct Budgeted<'a, R> {
     inner: &'a RefCell<R>,
@@ -351,6 +346,49 @@ impl<R: Read> Read for Budgeted<'_, R> {
 impl<R: Seek> Seek for Budgeted<'_, R> {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
         self.inner.borrow_mut().seek(pos)
+    }
+}
+
+/// Refuses a .zip whose end record declares more than `max_entries`: the crate reserves memory for
+/// the declared count before it reads any header, and only checks it against the archive's size.
+///
+/// The count is taken from the very record the crate is reading. Parsing the end record separately
+/// (e.g. with the crate's `ZipIterable`) may settle on another one, because the two do not agree
+/// on when to fall back to an earlier record.
+struct ZipIndex<'a, R> {
+    inner: Budgeted<'a, R>,
+    /// The count in the last end record read.
+    declared: &'a Cell<u64>,
+    max_entries: u64,
+}
+
+impl<R: Read> Read for ZipIndex<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.inner.read(buf)
+    }
+
+    // The crate reads the fixed part of every record with one call.
+    fn read_exact(&mut self, buf: &mut [u8]) -> io::Result<()> {
+        self.inner.read_exact(buf)?;
+        let count = match (buf.len(), &*buf) {
+            (22, [b'P', b'K', 5, 6, ..]) => &buf[10..12],
+            (56, [b'P', b'K', 6, 6, ..]) => &buf[32..40],
+            _ => return Ok(()),
+        };
+        let count = count.iter().rfold(0, |n, b| n << 8 | u64::from(*b));
+        self.declared.set(count);
+        if count > self.max_entries {
+            // Nothing else can be read, so the crate cannot fall back to an earlier record.
+            self.inner.budget.set(0);
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(())
+    }
+}
+
+impl<R: Seek> Seek for ZipIndex<'_, R> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.inner.seek(pos)
     }
 }
 
@@ -630,8 +668,80 @@ mod tests {
         assert_invalid(s.add_zip(Cursor::new(zip)), "not a valid .zip file");
 
         let (_tmp, mut s) = staging(small(10, 100));
-        let zip = raw_zip(numbered(11), 11, &tiny_fields, b"");
+        let zip = raw_zip(numbered(11), 11, &tiny_fields, b"a comment");
         assert_invalid(s.add_zip(Cursor::new(zip)), "more than 10 files");
+    }
+
+    /// Reads as `zeros` zero bytes followed by `tail`, without holding the zeros in memory.
+    struct ZerosThen {
+        zeros: u64,
+        tail: Vec<u8>,
+        pos: u64,
+    }
+
+    impl Read for ZerosThen {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = if self.pos < self.zeros {
+                io::repeat(0).take(self.zeros - self.pos).read(buf)?
+            } else {
+                (&self.tail[((self.pos - self.zeros) as usize).min(self.tail.len())..]).read(buf)?
+            };
+            self.pos += n as u64;
+            Ok(n)
+        }
+    }
+
+    impl Seek for ZerosThen {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            let len = self.zeros + self.tail.len() as u64;
+            self.pos = match pos {
+                SeekFrom::Start(n) => Some(n),
+                SeekFrom::End(n) => len.checked_add_signed(n),
+                SeekFrom::Current(n) => self.pos.checked_add_signed(n),
+            }
+            .ok_or(io::ErrorKind::InvalidInput)?;
+            Ok(self.pos)
+        }
+    }
+
+    /// The three records that close a zip64 whose index starts at `index`; they start at `at`.
+    fn zip64_end(entries: u64, index: u64, at: u64) -> Vec<u8> {
+        let mut out = b"PK\x06\x06".to_vec();
+        out.extend(44u64.to_le_bytes());
+        out.extend([0; 12]);
+        for n in [entries, entries, at - index, index] {
+            out.extend(n.to_le_bytes());
+        }
+        out.extend(b"PK\x06\x07\0\0\0\0");
+        out.extend(at.to_le_bytes());
+        out.extend(1u32.to_le_bytes());
+        out.extend(b"PK\x05\x06\0\0\0\0");
+        out.extend([0xff; 12]);
+        out.extend([0; 2]);
+        out
+    }
+
+    #[test]
+    fn zip64_that_declares_millions_of_entries_is_refused() {
+        // Enough room for that many headers, which is all the crate checks before reserving.
+        const ENTRIES: u64 = 3_000_000;
+        let zeros = ENTRIES * 47;
+        // An empty zip ends right before: the crate must not fall back to it either.
+        let mut tail = b"PK\x05\x06".to_vec();
+        tail.resize(16, 0);
+        tail.extend((zeros as u32).to_le_bytes());
+        tail.extend([0; 2]);
+        tail.extend(zip64_end(ENTRIES, ENTRIES, zeros + 22));
+        let (_tmp, mut s) = staging(DEFAULT_LIMITS);
+        let result = s.add_zip(ZerosThen { zeros, tail, pos: 0 });
+        assert_invalid(result, "more than 20000 files");
+
+        // An honest zip64 still opens.
+        let mut zip = raw_zip(numbered(10), 10, b"", b"");
+        zip.truncate(zip.len() - 22);
+        zip.extend(zip64_end(10, 30, zip.len() as u64));
+        s.add_zip(Cursor::new(zip)).unwrap();
+        assert_eq!(s.files, 10);
     }
 
     #[test]
