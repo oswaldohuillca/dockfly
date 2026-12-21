@@ -62,7 +62,7 @@ pub async fn create(
         return Err(ROLE_TOO_HIGH);
     }
     if !(0..=MAX_DAYS).contains(&input.expires_days) {
-        return Err(EXPIRY.with("max", MAX_DAYS));
+        return Err(EXPIRY.with_num("max", MAX_DAYS));
     }
     let mut raw = [0u8; 24];
     rand::fill(&mut raw[..]);

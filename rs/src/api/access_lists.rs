@@ -88,7 +88,7 @@ impl AccessListInput {
             let mut hash = old.get(username).copied().unwrap_or_default().to_string();
             if !u.password.is_empty() {
                 if u.password.len() < MIN_PASSWORD {
-                    return Err(PASSWORD_SHORT.with("username", username).with("min", MIN_PASSWORD));
+                    return Err(PASSWORD_SHORT.with("username", username).with_num("min", MIN_PASSWORD as i64));
                 }
                 hash = hash_password(&u.password).map_err(|e| {
                     let detail = match e {
@@ -167,7 +167,7 @@ pub async fn remove(State(st): State<AppState>, Path(id): Path<String>) -> Resul
     // Deleting it would make every host it protects public at once: better to let the
     // user decide host by host.
     if let Some(&count) = usage(&st).await?.get(&id).filter(|c| **c > 0) {
-        return Err(IN_USE.with("count", count));
+        return Err(IN_USE.with_num("count", count as i64));
     }
     match st.store.delete_access_list(id).await {
         Err(DbErr::RecordNotFound(_)) => Err(NOT_FOUND),

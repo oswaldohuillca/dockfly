@@ -129,17 +129,21 @@ pub async fn security_headers(req: Request, next: Next) -> Response {
     res
 }
 
-/// Like chi's `middleware.NoCache`.
+/// Like chi's `middleware.NoCache`. chi sets these headers before the handler runs, so a
+/// handler's own value wins: only the missing ones are inserted.
 pub async fn no_cache(req: Request, next: Next) -> Response {
     let mut res = next.run(req).await;
     let h = res.headers_mut();
-    h.insert(header::EXPIRES, HeaderValue::from_static("Thu, 01 Jan 1970 00:00:00 UTC"));
-    h.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("no-cache, no-store, no-transform, must-revalidate, private, max-age=0"),
-    );
-    h.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
-    h.insert(HeaderName::from_static("x-accel-expires"), HeaderValue::from_static("0"));
+    for (name, value) in [
+        (header::EXPIRES, "Thu, 01 Jan 1970 00:00:00 UTC"),
+        (header::CACHE_CONTROL, "no-cache, no-store, no-transform, must-revalidate, private, max-age=0"),
+        (header::PRAGMA, "no-cache"),
+        (HeaderName::from_static("x-accel-expires"), "0"),
+    ] {
+        if !h.contains_key(&name) {
+            h.insert(name, HeaderValue::from_static(value));
+        }
+    }
     res
 }
 

@@ -90,7 +90,7 @@ pub async fn accept_invite(
 ) -> Result<Response, ApiError> {
     let mut u = link_user(&st, &token).await?;
     if input.password.len() < MIN_PASSWORD {
-        return Err(PASSWORD_TOO_SHORT.with("min", MIN_PASSWORD));
+        return Err(PASSWORD_TOO_SHORT.with_num("min", MIN_PASSWORD as i64));
     }
     let hash = hash_blocking(input.password).await?;
     u.session_version = st.store.set_password(u.id, &hash).await.map_err(internal)?;
@@ -120,7 +120,7 @@ pub async fn change_password(
     let mut u = cur.user;
     require_password(&u, input.current).await?;
     if input.new.len() < MIN_PASSWORD {
-        return Err(PASSWORD_TOO_SHORT.with("min", MIN_PASSWORD));
+        return Err(PASSWORD_TOO_SHORT.with_num("min", MIN_PASSWORD as i64));
     }
     let hash = hash_blocking(input.new).await?;
     u.session_version = st.store.set_password(u.id, &hash).await.map_err(internal)?;

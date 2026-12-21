@@ -1,6 +1,8 @@
 // Shared by the integration tests; each test binary uses a different subset.
 #![allow(dead_code)]
 
+pub mod fake_git;
+
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -122,6 +124,7 @@ async fn start_with(
         ..Default::default()
     };
     let (mut http_port, mut https_port) = (free_port(), free_port());
+    cfg.static_addr = format!("127.0.0.1:{}", free_port());
     cfg.http_addr = format!("127.0.0.1:{http_port}");
     cfg.https_addr = format!("127.0.0.1:{https_port}");
     configure(&mut cfg);

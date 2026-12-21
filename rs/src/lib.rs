@@ -1,8 +1,12 @@
 pub mod acme;
 pub mod api;
 pub mod auth;
+pub mod builder;
 pub mod config;
+pub mod gitauth;
+pub mod gitprovider;
 mod keyfile;
+pub mod pages;
 pub mod proxy;
 pub mod routing;
 pub mod secrets;

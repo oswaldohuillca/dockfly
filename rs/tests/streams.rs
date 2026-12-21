@@ -51,12 +51,12 @@ async fn stream_rules() {
     }
     let (status, res) = send(&c, &app, Method::POST, "/api/streams", &stream("tcp", 81, "a", 1)).await;
     assert_eq!((status, res["code"].as_str()), (400, Some("stream_port_reserved")), "{res}");
-    assert_eq!(res["params"], json!({"port": "81", "addr": ":81"}));
+    assert_eq!(res["params"], json!({"port": 81, "addr": ":81"}));
     let (status, res) = send(&c, &app, Method::POST, "/api/streams", &stream("udp", 81, "a", 1)).await;
     assert_eq!(status, 201, "udp may use the panel's port: {res}");
     let (status, res) = send(&c, &app, Method::POST, "/api/streams", &stream("TCP", 25432, "b", 1)).await;
     assert_eq!((status, res["code"].as_str()), (400, Some("stream_port_taken")), "{res}");
-    assert_eq!(res["params"], json!({"protocol": "tcp", "port": "25432"}));
+    assert_eq!(res["params"], json!({"protocol": "tcp", "port": 25432}));
 
     // An edit may keep its own port, but not take another stream's.
     let (status, res) = send(&c, &app, Method::PUT, "/api/streams/1", &stream("tcp", 25432, "db2", 5432)).await;

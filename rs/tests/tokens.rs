@@ -40,7 +40,7 @@ async fn api_tokens() {
     let (code, b) = send(&admin, &app, Method::POST, "/api/tokens", r#"{"name":"x","role":"boss"}"#, None).await;
     assert_eq!((code, &b["code"]), (StatusCode::BAD_REQUEST, &json!("unknown_role")));
     let (code, b) = send(&admin, &app, Method::POST, "/api/tokens", r#"{"name":"x","role":"viewer","expires_days":3651}"#, None).await;
-    assert_eq!((code, &b["code"], &b["params"]["max"]), (StatusCode::BAD_REQUEST, &json!("token_expiry_out_of_range"), &json!("3650")));
+    assert_eq!((code, &b["code"], &b["params"]["max"]), (StatusCode::BAD_REQUEST, &json!("token_expiry_out_of_range"), &json!(3650)));
     assert_eq!(b["error"], "Expiry must be between 0 (never) and 3650 days");
     let (code, b) = send(&admin, &app, Method::POST, "/api/tokens", r#"{"name":"GitHub Actions","role":"deployer","expires_days":30}"#, None).await;
     assert_eq!(code, StatusCode::CREATED, "{b}");

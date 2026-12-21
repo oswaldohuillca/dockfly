@@ -14,7 +14,7 @@ pub struct ApiError {
     pub status: StatusCode,
     pub code: &'static str,
     pub message: &'static str,
-    pub params: BTreeMap<String, String>,
+    pub params: BTreeMap<String, Value>,
 }
 
 impl ApiError {
@@ -24,7 +24,13 @@ impl ApiError {
 
     /// Adds data for the message and the `params` field.
     pub fn with(mut self, key: &str, value: impl ToString) -> Self {
-        self.params.insert(key.to_string(), value.to_string());
+        self.params.insert(key.to_string(), Value::String(value.to_string()));
+        self
+    }
+
+    /// Like `with`, for a value the panel receives as a number (`min`, `max`, `port`...).
+    pub fn with_num(mut self, key: &str, value: i64) -> Self {
+        self.params.insert(key.to_string(), Value::from(value));
         self
     }
 
@@ -32,7 +38,10 @@ impl ApiError {
     pub fn text(&self) -> String {
         self.params
             .iter()
-            .fold(self.message.to_string(), |m, (k, v)| m.replace(&format!("{{{k}}}"), v))
+            .fold(self.message.to_string(), |m, (k, v)| match v {
+                Value::String(s) => m.replace(&format!("{{{k}}}"), s),
+                v => m.replace(&format!("{{{k}}}"), &v.to_string()),
+            })
     }
 }
 
@@ -40,7 +49,7 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let mut body = json!({"error": self.text(), "code": self.code});
         if !self.params.is_empty() {
-            body["params"] = Value::from_iter(self.params.iter().map(|(k, v)| (k.clone(), Value::from(v.as_str()))));
+            body["params"] = Value::from_iter(self.params.clone());
         }
         (self.status, Json(body)).into_response()
     }
@@ -79,5 +88,12 @@ mod tests {
         let e = INVALID_JSON.with("detail", "bad");
         assert_eq!(e.text(), "Invalid JSON: bad");
         assert_eq!(e.params["detail"], "bad");
+    }
+
+    #[test]
+    fn with_num_keeps_numbers() {
+        let e = ApiError::new(StatusCode::BAD_REQUEST, "x", "at least {min}").with_num("min", 8);
+        assert_eq!(e.text(), "at least 8");
+        assert_eq!(e.params["min"], 8);
     }
 }
