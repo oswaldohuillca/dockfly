@@ -99,7 +99,7 @@ impl Proxy {
                 return deny(StatusCode::FORBIDDEN, format!("Dockfly: {reason}"));
             }
             // Docker's own answer: forwarding the name could reach a container created since.
-            Err(Denied::Missing(name)) => return deny(StatusCode::NOT_FOUND, format!("No such container: {name}")),
+            Err(Denied::Missing(message)) => return deny(StatusCode::NOT_FOUND, message),
         }
         match self.forward(Request::from_parts(parts, body), stop).await {
             Ok(resp) => resp,
@@ -225,21 +225,16 @@ impl Proxy {
                 let container = as_str(Fields::new(&v, "")?.get("container"), "Container")?.to_string();
                 let pinned = self.own_container(&container, project).await?;
                 // …and only to the project's networks or Dockfly's, never to another app's.
-                if let Some((name, label)) = self.network_info(id).await?
-                    && name != self.network
-                    && !owned(&name)
-                    && label != project
-                {
+                let (name, label) = self.network_info(id).await?;
+                if name != self.network && !owned(&name) && label != project {
                     return Err(format!("network {name} does not belong to this project").into());
                 }
                 set_field(&mut v, "container", Value::String(pinned));
                 set_body(parts, body, &v);
             } else if action.is_empty() && method == Method::DELETE {
                 // Compose deletes them by ID: ask Docker whose they are.
-                if let Some((name, label)) = self.network_info(id).await?
-                    && label != project
-                    && !owned(&name)
-                {
+                let (name, label) = self.network_info(id).await?;
+                if label != project && !owned(&name) {
                     return Err(format!("network {name} does not belong to this project").into());
                 }
             } else {
@@ -260,7 +255,7 @@ impl Proxy {
             return Err(format!("container {id} does not belong to this project").into());
         }
         let path = format!("/containers/{}/json", utf8_percent_encode(id, SEGMENT));
-        let Some(info) = self.inspect(&path).await? else { return Err(Denied::Missing(id.to_string())) };
+        let Some(info) = self.inspect(&path).await? else { return Err(Denied::Missing(format!("No such container: {id}"))) };
         if info["Config"]["Labels"][PROJECT_LABEL].as_str() != Some(project) {
             return Err(format!("container {id} does not belong to this project").into());
         }
@@ -279,13 +274,13 @@ impl Proxy {
         }
     }
 
-    /// A network's name and project label; `None` when it does not exist (Docker answers its 404).
-    async fn network_info(&self, id: &str) -> Result<Option<(String, String)>, String> {
-        let info = self.inspect(&format!("/networks/{}", utf8_percent_encode(id, SEGMENT))).await?;
-        Ok(info.map(|i| {
-            let name = i["Name"].as_str().unwrap_or_default().to_string();
-            (name, i["Labels"][PROJECT_LABEL].as_str().unwrap_or_default().to_string())
-        }))
+    /// A network's name and project label. One Docker does not know is `Denied::Missing`.
+    async fn network_info(&self, id: &str) -> Result<(String, String), Denied> {
+        let Some(i) = self.inspect(&format!("/networks/{}", utf8_percent_encode(id, SEGMENT))).await? else {
+            return Err(Denied::Missing(format!("No such network: {id}")));
+        };
+        let name = i["Name"].as_str().unwrap_or_default().to_string();
+        Ok((name, i["Labels"][PROJECT_LABEL].as_str().unwrap_or_default().to_string()))
     }
 
     /// A GET against the real Docker, on a connection of its own; `None` when it answers 404.
@@ -323,6 +318,7 @@ fn deny(status: StatusCode, message: String) -> Response<ProxyBody> {
 /// by the proxy so the name is never forwarded).
 enum Denied {
     Refused(String),
+    /// Docker's 404 message.
     Missing(String),
 }
 
@@ -517,38 +513,42 @@ pub fn check_route(method: &str, route: &str, query: &str) -> Result<(), String>
 /// apps run, and the Compose helper's `docker:cli`). Exports stay allowed: `FROM` and `/archive`
 /// read the same content.
 pub fn check_images(method: &str, route: &str, query: &str) -> Result<(), String> {
-    let values = |key: &str| -> Vec<String> {
-        url::form_urlencoded::parse(query.as_bytes()).filter(|(k, _)| k == key).map(|(_, v)| v.into_owned()).collect()
-    };
-    // A non-empty tag replaces the reference's own, as Docker does; every value is checked.
-    let mut tags: Vec<String> = values("tag").into_iter().filter(|t| !t.is_empty()).collect();
-    let untagged = tags.is_empty();
-    if untagged {
-        tags.push(String::new());
+    if route != "/build" && !route.starts_with("/images/") {
+        return Ok(());
     }
-    let replaces = |names: Vec<String>| names.into_iter().find(|n| tags.iter().any(|t| dockfly_image(n, t)));
-    let refused = |name: String| Err(format!("{name} is one of Dockfly's images: it cannot be replaced"));
+    let pairs: Vec<(String, String)> = url::form_urlencoded::parse(query.as_bytes()).map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+    // Docker reads the first value of a parameter, so no client sends two; `t` on /build is the
+    // exception (every one is a tag, and every one is checked).
+    for (i, (k, _)) in pairs.iter().enumerate() {
+        if pairs[..i].iter().any(|(p, _)| p == k) && !(route == "/build" && k == "t") {
+            return Err(format!("the query parameter {k} is repeated"));
+        }
+    }
+    let first = |key: &str| pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str()).unwrap_or_default();
+    // A non-empty tag replaces the reference's own, as Docker does.
+    let tag = first("tag");
+    let refused = |name: &str| Err(format!("{name} is one of Dockfly's images: it cannot be replaced"));
     match method {
         "POST" if route == "/build" => {
-            if let Some(name) = values("t").into_iter().find(|t| dockfly_image(t, "")) {
-                return refused(name);
+            if let Some((_, name)) = pairs.iter().find(|(k, t)| k == "t" && dockfly_image(t, "")) {
+                return refused(name.as_str());
             }
         }
         "POST" if route == "/images/load" => return Err("/images/load is not allowed".into()),
         "POST" if route == "/images/create" => {
-            let mut names = values("fromImage");
-            names.extend(values("repo"));
-            // With no tag at all, Docker pulls every tag of the repository, "cli" among them.
-            if let Some(name) = names.iter().find(|n| untagged && !n.contains('@') && split_image(n) == ("docker".into(), String::new())) {
-                return refused(name.clone());
+            let from = first("fromImage");
+            // A pull with no tag anywhere fetches every tag of the repository, "cli" among them.
+            if tag.is_empty() && !from.contains('@') && split_image(from) == ("docker".into(), String::new()) {
+                return refused(from);
             }
-            if let Some(name) = replaces(names) {
+            if let Some(name) = [from, first("repo")].into_iter().find(|n| dockfly_image(n, tag)) {
                 return refused(name);
             }
         }
-        "POST" if route.starts_with("/images/") && route.ends_with("/tag") => {
-            if let Some(name) = replaces(values("repo")) {
-                return refused(name);
+        "POST" if route.ends_with("/tag") => {
+            let repo = first("repo");
+            if dockfly_image(repo, tag) {
+                return refused(repo);
             }
         }
         _ => {}
@@ -796,8 +796,8 @@ const CONFIG_FIELDS: &[&str] = &[
     "onbuild", "labels", "stopsignal", "stoptimeout", "shell", "hostconfig", "networkingconfig",
 ];
 
-/// Enforces the policy when creating a container. Returns the containers it shares namespaces with
-/// (`container:<x>`).
+/// Enforces the policy when creating a container. Returns the containers it names, for the caller
+/// to check: those it shares namespaces with (`container:<x>`) and its links' targets.
 pub fn check_create(body: &Value, project: &str, network: &str, protected: &[String]) -> Result<Vec<String>, String> {
     let req = Fields::new(body, "")?;
     // An older Docker reads HostConfig fields at the top level too: only Config's are let through.
@@ -1293,6 +1293,14 @@ mod tests {
             ("POST", "/images/create", "fromSrc=-&repo=docker:27&tag=cli"),
             ("POST", "/images/load", ""),
             ("POST", "/images/load", "quiet=1"),
+            // Fix round 3: repeated parameters, and an empty tag that leaves the reference's own.
+            ("POST", "/images/create", "fromImage=docker&tag=&tag=x"),
+            ("POST", "/images/create", "fromImage=redis&tag=&tag=x"),
+            ("POST", "/images/redis/tag", "repo=docker:cli&tag="),
+            ("POST", "/images/redis/tag", "repo=docker&tag=&tag=cli"),
+            ("POST", "/images/create", "fromImage=docker&tag="),
+            ("POST", "/images/create", "fromImage=docker:cli&tag="),
+            ("POST", "/build", "t=x&networkmode=a&networkmode=b"),
         ];
         for (method, route, query) in refused {
             assert!(check_images(method, route, query).is_err(), "{method} {route}?{query}");
@@ -1306,6 +1314,8 @@ mod tests {
             ("POST", "/images/create", "fromImage=docker:27"),
             ("POST", "/images/redis/tag", "repo=dockfly-web-cache&tag=1"),
             ("POST", "/images/redis/tag", "repo=docker:cli&tag=27"),
+            ("POST", "/images/create", "fromSrc=-&repo=docker&tag="),
+            ("GET", "/images/json", "filters=a"),
             // Exports stay allowed (ruling): FROM and /archive read the same content.
             ("GET", "/images/dockfly/web:3/get", ""),
             ("GET", "/images/get", "names=redis&names=dockfly/web:3"),

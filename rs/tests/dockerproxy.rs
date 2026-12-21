@@ -350,6 +350,17 @@ async fn forwards_with_the_checked_ids() {
         assert!(code == 404 && answer.contains("No such container: ghost"), "{path} {body}: {code} {answer}");
         assert_eq!(seen(&e.fake, "POST", unversioned(path)), before, "{path} {body} must not reach Docker");
     }
+    // The same for a network Docker does not know.
+    for (method, path, body) in [
+        ("POST", "/v1.44/networks/ghostnet/connect", r#"{"Container":"mine"}"#),
+        ("POST", "/v1.44/networks/ghostnet/disconnect", r#"{"Container":"mine"}"#),
+        ("DELETE", "/v1.44/networks/ghostnet", ""),
+    ] {
+        let before = seen(&e.fake, method, unversioned(path));
+        let (code, answer) = call(e.addr, method, path, body).await;
+        assert!(code == 404 && answer.contains("No such network: ghostnet"), "{method} {path}: {code} {answer}");
+        assert_eq!(seen(&e.fake, method, unversioned(path)), before, "{method} {path} must not reach Docker");
+    }
 }
 
 #[tokio::test]
