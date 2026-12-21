@@ -1,0 +1,2680 @@
+{
+  "mtime_unix": 1577934245,
+  "routes": {
+    "*.wild.example.com": {
+      "dir": "site",
+      "spa": false,
+      "deployment_id": 7
+    },
+    "bare.example.com": {
+      "dir": "bare",
+      "spa": false,
+      "deployment_id": 3
+    },
+    "empty.example.com": {
+      "dir": "",
+      "spa": false,
+      "deployment_id": 0
+    },
+    "exact.wild.example.com": {
+      "dir": "bare",
+      "spa": false,
+      "deployment_id": 8
+    },
+    "gone.example.com": {
+      "dir": "gone",
+      "spa": false,
+      "deployment_id": 6
+    },
+    "rules.example.com": {
+      "dir": "rules",
+      "spa": false,
+      "deployment_id": 5
+    },
+    "site.example.com": {
+      "dir": "site",
+      "spa": false,
+      "deployment_id": 1
+    },
+    "spa.example.com": {
+      "dir": "site",
+      "spa": true,
+      "deployment_id": 2
+    },
+    "spabare.example.com": {
+      "dir": "bare",
+      "spa": true,
+      "deployment_id": 4
+    }
+  },
+  "cases": [
+    {
+      "name": "root",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com",
+        "path": "/",
+        "headers": {}
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "29",
+          "Content-Type": "text/html; charset=utf-8",
+          "ETag": "\"1-1d\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "\u003c!doctype html\u003e\u003ch1\u003ehome\u003c/h1\u003e\n"
+      }
+    },
+    {
+      "name": "about-html",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com",
+        "path": "/about",
+        "headers": {}
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "30",
+          "Content-Type": "text/html; charset=utf-8",
+          "ETag": "\"1-1e\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "\u003c!doctype html\u003e\u003ch1\u003eabout\u003c/h1\u003e\n"
+      }
+    },
+    {
+      "name": "about-explicit",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com",
+        "path": "/about.html",
+        "headers": {}
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "30",
+          "Content-Type": "text/html; charset=utf-8",
+          "ETag": "\"1-1e\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "\u003c!doctype html\u003e\u003ch1\u003eabout\u003c/h1\u003e\n"
+      }
+    },
+    {
+      "name": "docs-no-slash",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com",
+        "path": "/docs",
+        "headers": {}
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "29",
+          "Content-Type": "text/html; charset=utf-8",
+          "ETag": "\"1-1d\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "\u003c!doctype html\u003e\u003ch1\u003edocs\u003c/h1\u003e\n"
+      }
+    },
+    {
+      "name": "docs-slash",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com",
+        "path": "/docs/",
+        "headers": {}
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "29",
+          "Content-Type": "text/html; charset=utf-8",
+          "ETag": "\"1-1d\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "\u003c!doctype html\u003e\u003ch1\u003edocs\u003c/h1\u003e\n"
+      }
+    },
+    {
+      "name": "docs-index-explicit",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com",
+        "path": "/docs/index.html",
+        "headers": {}
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "29",
+          "Content-Type": "text/html; charset=utf-8",
+          "ETag": "\"1-1d\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "\u003c!doctype html\u003e\u003ch1\u003edocs\u003c/h1\u003e\n"
+      }
+    },
+    {
+      "name": "missing-404html",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com",
+        "path": "/nope",
+        "headers": {}
+      },
+      "expect": {
+        "status": 404,
+        "headers": {
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "35",
+          "Content-Type": "text/html; charset=utf-8",
+          "ETag": "\"1-23\"",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "\u003c!doctype html\u003e\u003ch1\u003ecustom 404\u003c/h1\u003e\n"
+      }
+    },
+    {
+      "name": "missing-spa-404html",
+      "request": {
+        "method": "GET",
+        "host": "spa.example.com",
+        "path": "/nope",
+        "headers": {}
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "29",
+          "Content-Type": "text/html; charset=utf-8",
+          "ETag": "\"2-1d\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "\u003c!doctype html\u003e\u003ch1\u003ehome\u003c/h1\u003e\n"
+      }
+    },
+    {
+      "name": "missing-bare",
+      "request": {
+        "method": "GET",
+        "host": "bare.example.com",
+        "path": "/nope",
+        "headers": {}
+      },
+      "expect": {
+        "status": 404,
+        "headers": {
+          "Content-Length": "19",
+          "Content-Type": "text/plain; charset=utf-8",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "404 page not found\n"
+      }
+    },
+    {
+      "name": "missing-spa-bare",
+      "request": {
+        "method": "GET",
+        "host": "spabare.example.com",
+        "path": "/nope",
+        "headers": {}
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "29",
+          "Content-Type": "text/html; charset=utf-8",
+          "ETag": "\"4-1d\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "\u003c!doctype html\u003e\u003ch1\u003ebare\u003c/h1\u003e\n"
+      }
+    },
+    {
+      "name": "missing-nested-spa",
+      "request": {
+        "method": "GET",
+        "host": "spa.example.com",
+        "path": "/a/b/c",
+        "headers": {}
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "29",
+          "Content-Type": "text/html; charset=utf-8",
+          "ETag": "\"2-1d\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "\u003c!doctype html\u003e\u003ch1\u003ehome\u003c/h1\u003e\n"
+      }
+    },
+    {
+      "name": "root-bare",
+      "request": {
+        "method": "GET",
+        "host": "bare.example.com",
+        "path": "/",
+        "headers": {}
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "29",
+          "Content-Type": "text/html; charset=utf-8",
+          "ETag": "\"3-1d\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "\u003c!doctype html\u003e\u003ch1\u003ebare\u003c/h1\u003e\n"
+      }
+    },
+    {
+      "name": "head-root",
+      "request": {
+        "method": "HEAD",
+        "host": "site.example.com",
+        "path": "/",
+        "headers": {}
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "29",
+          "Content-Type": "text/html; charset=utf-8",
+          "ETag": "\"1-1d\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": ""
+      }
+    },
+    {
+      "name": "head-missing",
+      "request": {
+        "method": "HEAD",
+        "host": "site.example.com",
+        "path": "/nope",
+        "headers": {}
+      },
+      "expect": {
+        "status": 404,
+        "headers": {
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Type": "text/html; charset=utf-8",
+          "ETag": "\"1-23\"",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": ""
+      }
+    },
+    {
+      "name": "post-root",
+      "request": {
+        "method": "POST",
+        "host": "site.example.com",
+        "path": "/",
+        "headers": {}
+      },
+      "expect": {
+        "status": 405,
+        "headers": {
+          "Allow": "GET, HEAD",
+          "Content-Length": "19",
+          "Content-Type": "text/plain; charset=utf-8",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "method not allowed\n"
+      }
+    },
+    {
+      "name": "put-root",
+      "request": {
+        "method": "PUT",
+        "host": "site.example.com",
+        "path": "/",
+        "headers": {}
+      },
+      "expect": {
+        "status": 405,
+        "headers": {
+          "Allow": "GET, HEAD",
+          "Content-Length": "19",
+          "Content-Type": "text/plain; charset=utf-8",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "method not allowed\n"
+      }
+    },
+    {
+      "name": "options-root",
+      "request": {
+        "method": "OPTIONS",
+        "host": "site.example.com",
+        "path": "/",
+        "headers": {}
+      },
+      "expect": {
+        "status": 405,
+        "headers": {
+          "Allow": "GET, HEAD",
+          "Content-Length": "19",
+          "Content-Type": "text/plain; charset=utf-8",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "method not allowed\n"
+      }
+    },
+    {
+      "name": "unknown-host",
+      "request": {
+        "method": "GET",
+        "host": "nope.example.com",
+        "path": "/",
+        "headers": {}
+      },
+      "expect": {
+        "status": 404,
+        "headers": {
+          "Content-Length": "19",
+          "Content-Type": "text/plain; charset=utf-8",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "404 page not found\n"
+      }
+    },
+    {
+      "name": "host-with-port",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com:8080",
+        "path": "/",
+        "headers": {}
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "29",
+          "Content-Type": "text/html; charset=utf-8",
+          "ETag": "\"1-1d\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "\u003c!doctype html\u003e\u003ch1\u003ehome\u003c/h1\u003e\n"
+      }
+    },
+    {
+      "name": "host-upper",
+      "request": {
+        "method": "GET",
+        "host": "SITE.Example.COM",
+        "path": "/",
+        "headers": {}
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "29",
+          "Content-Type": "text/html; charset=utf-8",
+          "ETag": "\"1-1d\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "\u003c!doctype html\u003e\u003ch1\u003ehome\u003c/h1\u003e\n"
+      }
+    },
+    {
+      "name": "wildcard-one-level",
+      "request": {
+        "method": "GET",
+        "host": "x.wild.example.com",
+        "path": "/",
+        "headers": {}
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "29",
+          "Content-Type": "text/html; charset=utf-8",
+          "ETag": "\"7-1d\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "\u003c!doctype html\u003e\u003ch1\u003ehome\u003c/h1\u003e\n"
+      }
+    },
+    {
+      "name": "wildcard-upper",
+      "request": {
+        "method": "GET",
+        "host": "X.WILD.example.com:81",
+        "path": "/about",
+        "headers": {}
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "30",
+          "Content-Type": "text/html; charset=utf-8",
+          "ETag": "\"7-1e\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "\u003c!doctype html\u003e\u003ch1\u003eabout\u003c/h1\u003e\n"
+      }
+    },
+    {
+      "name": "wildcard-two-levels",
+      "request": {
+        "method": "GET",
+        "host": "x.y.wild.example.com",
+        "path": "/",
+        "headers": {}
+      },
+      "expect": {
+        "status": 404,
+        "headers": {
+          "Content-Length": "19",
+          "Content-Type": "text/plain; charset=utf-8",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "404 page not found\n"
+      }
+    },
+    {
+      "name": "wildcard-exact-wins",
+      "request": {
+        "method": "GET",
+        "host": "exact.wild.example.com",
+        "path": "/",
+        "headers": {}
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "29",
+          "Content-Type": "text/html; charset=utf-8",
+          "ETag": "\"8-1d\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "\u003c!doctype html\u003e\u003ch1\u003ebare\u003c/h1\u003e\n"
+      }
+    },
+    {
+      "name": "wildcard-apex",
+      "request": {
+        "method": "GET",
+        "host": "wild.example.com",
+        "path": "/",
+        "headers": {}
+      },
+      "expect": {
+        "status": 404,
+        "headers": {
+          "Content-Length": "19",
+          "Content-Type": "text/plain; charset=utf-8",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "404 page not found\n"
+      }
+    },
+    {
+      "name": "no-deployment",
+      "request": {
+        "method": "GET",
+        "host": "empty.example.com",
+        "path": "/",
+        "headers": {}
+      },
+      "expect": {
+        "status": 404,
+        "headers": {
+          "Cache-Control": "no-store",
+          "Content-Length": "292",
+          "Content-Type": "text/html; charset=utf-8"
+        },
+        "body": "\u003c!doctype html\u003e\u003cmeta charset=\"utf-8\"\u003e\u003ctitle\u003eSite not deployed\u003c/title\u003e\n\u003cstyle\u003ebody{font-family:system-ui,sans-serif;display:grid;place-items:center;min-height:100vh;margin:0;color:#555}\u003c/style\u003e\n\u003cdiv\u003e\u003ch1\u003eThis site has no deployments yet\u003c/h1\u003e\u003cp\u003eUpload the files from the Dockfly panel.\u003c/p\u003e\u003c/div\u003e"
+      }
+    },
+    {
+      "name": "no-deployment-path",
+      "request": {
+        "method": "GET",
+        "host": "empty.example.com",
+        "path": "/x",
+        "headers": {}
+      },
+      "expect": {
+        "status": 404,
+        "headers": {
+          "Cache-Control": "no-store",
+          "Content-Length": "292",
+          "Content-Type": "text/html; charset=utf-8"
+        },
+        "body": "\u003c!doctype html\u003e\u003cmeta charset=\"utf-8\"\u003e\u003ctitle\u003eSite not deployed\u003c/title\u003e\n\u003cstyle\u003ebody{font-family:system-ui,sans-serif;display:grid;place-items:center;min-height:100vh;margin:0;color:#555}\u003c/style\u003e\n\u003cdiv\u003e\u003ch1\u003eThis site has no deployments yet\u003c/h1\u003e\u003cp\u003eUpload the files from the Dockfly panel.\u003c/p\u003e\u003c/div\u003e"
+      }
+    },
+    {
+      "name": "missing-folder",
+      "request": {
+        "method": "GET",
+        "host": "gone.example.com",
+        "path": "/",
+        "headers": {}
+      },
+      "expect": {
+        "status": 503,
+        "headers": {
+          "Content-Length": "23",
+          "Content-Type": "text/plain; charset=utf-8",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "deployment unavailable\n"
+      }
+    },
+    {
+      "name": "path /.env",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com",
+        "path": "/.env",
+        "headers": {}
+      },
+      "expect": {
+        "status": 404,
+        "headers": {
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "35",
+          "Content-Type": "text/html; charset=utf-8",
+          "ETag": "\"1-23\"",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "\u003c!doctype html\u003e\u003ch1\u003ecustom 404\u003c/h1\u003e\n"
+      }
+    },
+    {
+      "name": "path /_redirects",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com",
+        "path": "/_redirects",
+        "headers": {}
+      },
+      "expect": {
+        "status": 404,
+        "headers": {
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "35",
+          "Content-Type": "text/html; charset=utf-8",
+          "ETag": "\"1-23\"",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "\u003c!doctype html\u003e\u003ch1\u003ecustom 404\u003c/h1\u003e\n"
+      }
+    },
+    {
+      "name": "path /_headers",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com",
+        "path": "/_headers",
+        "headers": {}
+      },
+      "expect": {
+        "status": 404,
+        "headers": {
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "35",
+          "Content-Type": "text/html; charset=utf-8",
+          "ETag": "\"1-23\"",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "\u003c!doctype html\u003e\u003ch1\u003ecustom 404\u003c/h1\u003e\n"
+      }
+    },
+    {
+      "name": "path /.well-known/x",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com",
+        "path": "/.well-known/x",
+        "headers": {}
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "13",
+          "Content-Type": "text/plain; charset=utf-8",
+          "ETag": "\"1-d\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "verification\n"
+      }
+    },
+    {
+      "name": "path /../x",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com",
+        "path": "/../x",
+        "headers": {}
+      },
+      "expect": {
+        "status": 404,
+        "headers": {
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "35",
+          "Content-Type": "text/html; charset=utf-8",
+          "ETag": "\"1-23\"",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "\u003c!doctype html\u003e\u003ch1\u003ecustom 404\u003c/h1\u003e\n"
+      }
+    },
+    {
+      "name": "path /%2e%2e/x",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com",
+        "path": "/%2e%2e/x",
+        "headers": {}
+      },
+      "expect": {
+        "status": 404,
+        "headers": {
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "35",
+          "Content-Type": "text/html; charset=utf-8",
+          "ETag": "\"1-23\"",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "\u003c!doctype html\u003e\u003ch1\u003ecustom 404\u003c/h1\u003e\n"
+      }
+    },
+    {
+      "name": "path /a%2fb",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com",
+        "path": "/a%2fb",
+        "headers": {}
+      },
+      "expect": {
+        "status": 404,
+        "headers": {
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "35",
+          "Content-Type": "text/html; charset=utf-8",
+          "ETag": "\"1-23\"",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "\u003c!doctype html\u003e\u003ch1\u003ecustom 404\u003c/h1\u003e\n"
+      }
+    },
+    {
+      "name": "path //x",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com",
+        "path": "//x",
+        "headers": {}
+      },
+      "expect": {
+        "status": 404,
+        "headers": {
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "35",
+          "Content-Type": "text/html; charset=utf-8",
+          "ETag": "\"1-23\"",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "\u003c!doctype html\u003e\u003ch1\u003ecustom 404\u003c/h1\u003e\n"
+      }
+    },
+    {
+      "name": "path //about",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com",
+        "path": "//about",
+        "headers": {}
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "30",
+          "Content-Type": "text/html; charset=utf-8",
+          "ETag": "\"1-1e\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "\u003c!doctype html\u003e\u003ch1\u003eabout\u003c/h1\u003e\n"
+      }
+    },
+    {
+      "name": "path /a%20b.txt",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com",
+        "path": "/a%20b.txt",
+        "headers": {}
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "11",
+          "Content-Type": "text/plain; charset=utf-8",
+          "ETag": "\"1-b\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "with space\n"
+      }
+    },
+    {
+      "name": "path /%C3%B1and%C3%BA.txt",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com",
+        "path": "/%C3%B1and%C3%BA.txt",
+        "headers": {}
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "10",
+          "Content-Type": "text/plain; charset=utf-8",
+          "ETag": "\"1-a\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "non ascii\n"
+      }
+    },
+    {
+      "name": "path /./about",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com",
+        "path": "/./about",
+        "headers": {}
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "30",
+          "Content-Type": "text/html; charset=utf-8",
+          "ETag": "\"1-1e\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "\u003c!doctype html\u003e\u003ch1\u003eabout\u003c/h1\u003e\n"
+      }
+    },
+    {
+      "name": "path /docs/../about",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com",
+        "path": "/docs/../about",
+        "headers": {}
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "30",
+          "Content-Type": "text/html; charset=utf-8",
+          "ETag": "\"1-1e\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "\u003c!doctype html\u003e\u003ch1\u003eabout\u003c/h1\u003e\n"
+      }
+    },
+    {
+      "name": "path /about/",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com",
+        "path": "/about/",
+        "headers": {}
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "30",
+          "Content-Type": "text/html; charset=utf-8",
+          "ETag": "\"1-1e\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "\u003c!doctype html\u003e\u003ch1\u003eabout\u003c/h1\u003e\n"
+      }
+    },
+    {
+      "name": "path /.env/",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com",
+        "path": "/.env/",
+        "headers": {}
+      },
+      "expect": {
+        "status": 404,
+        "headers": {
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "35",
+          "Content-Type": "text/html; charset=utf-8",
+          "ETag": "\"1-23\"",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "\u003c!doctype html\u003e\u003ch1\u003ecustom 404\u003c/h1\u003e\n"
+      }
+    },
+    {
+      "name": "path /docs/.env",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com",
+        "path": "/docs/.env",
+        "headers": {}
+      },
+      "expect": {
+        "status": 404,
+        "headers": {
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "35",
+          "Content-Type": "text/html; charset=utf-8",
+          "ETag": "\"1-23\"",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "\u003c!doctype html\u003e\u003ch1\u003ecustom 404\u003c/h1\u003e\n"
+      }
+    },
+    {
+      "name": "hidden-redirects-in-rules",
+      "request": {
+        "method": "GET",
+        "host": "rules.example.com",
+        "path": "/_redirects",
+        "headers": {}
+      },
+      "expect": {
+        "status": 404,
+        "headers": {
+          "Content-Length": "19",
+          "Content-Type": "text/plain; charset=utf-8",
+          "X-Content-Type-Options": "nosniff",
+          "X-Custom": "all",
+          "X-Frame-Options": "DENY"
+        },
+        "body": "404 page not found\n"
+      }
+    },
+    {
+      "name": "hidden-headers-in-rules",
+      "request": {
+        "method": "GET",
+        "host": "rules.example.com",
+        "path": "/_headers",
+        "headers": {}
+      },
+      "expect": {
+        "status": 404,
+        "headers": {
+          "Content-Length": "19",
+          "Content-Type": "text/plain; charset=utf-8",
+          "X-Content-Type-Options": "nosniff",
+          "X-Custom": "all",
+          "X-Frame-Options": "DENY"
+        },
+        "body": "404 page not found\n"
+      }
+    },
+    {
+      "name": "type index.html",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com",
+        "path": "/index.html",
+        "headers": {}
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "29",
+          "Content-Type": "text/html; charset=utf-8",
+          "ETag": "\"1-1d\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "\u003c!doctype html\u003e\u003ch1\u003ehome\u003c/h1\u003e\n"
+      }
+    },
+    {
+      "name": "type style.css",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com",
+        "path": "/style.css",
+        "headers": {}
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "16",
+          "Content-Type": "text/css; charset=utf-8",
+          "ETag": "\"1-10\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "body{color:red}\n"
+      }
+    },
+    {
+      "name": "type app.js",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com",
+        "path": "/app.js",
+        "headers": {}
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "15",
+          "Content-Type": "text/javascript; charset=utf-8",
+          "ETag": "\"1-f\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "console.log(1)\n"
+      }
+    },
+    {
+      "name": "type mod.mjs",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com",
+        "path": "/mod.mjs",
+        "headers": {}
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "17",
+          "Content-Type": "text/javascript; charset=utf-8",
+          "ETag": "\"1-11\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "export default 1\n"
+      }
+    },
+    {
+      "name": "type data.json",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com",
+        "path": "/data.json",
+        "headers": {}
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "8",
+          "Content-Type": "application/json",
+          "ETag": "\"1-8\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "{\"a\":1}\n"
+      }
+    },
+    {
+      "name": "type logo.svg",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com",
+        "path": "/logo.svg",
+        "headers": {}
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "42",
+          "Content-Type": "image/svg+xml",
+          "ETag": "\"1-2a\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "\u003csvg xmlns=\"http://www.w3.org/2000/svg\"/\u003e\n"
+      }
+    },
+    {
+      "name": "type pic.png",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com",
+        "path": "/pic.png",
+        "headers": {}
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "33",
+          "Content-Type": "image/png",
+          "ETag": "\"1-21\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "",
+        "body_base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ"
+      }
+    },
+    {
+      "name": "type pic.webp",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com",
+        "path": "/pic.webp",
+        "headers": {}
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "31",
+          "Content-Type": "image/webp",
+          "ETag": "\"1-1f\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "RIFF\u001a\u0000\u0000\u0000WEBPVP8 \u000e\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000"
+      }
+    },
+    {
+      "name": "type font.woff2",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com",
+        "path": "/font.woff2",
+        "headers": {}
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "12",
+          "Content-Type": "font/woff2",
+          "ETag": "\"1-c\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "wOF2\u0000\u0001\u0000\u0000\u0000\u0000\u0000\u0010"
+      }
+    },
+    {
+      "name": "type mod.wasm",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com",
+        "path": "/mod.wasm",
+        "headers": {}
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "8",
+          "Content-Type": "application/wasm",
+          "ETag": "\"1-8\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "\u0000asm\u0001\u0000\u0000\u0000"
+      }
+    },
+    {
+      "name": "type pic.gif",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com",
+        "path": "/pic.gif",
+        "headers": {}
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "7",
+          "Content-Type": "image/gif",
+          "ETag": "\"1-7\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "\u0000\u0001\u0002\u0003GIF"
+      }
+    },
+    {
+      "name": "type doc.pdf",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com",
+        "path": "/doc.pdf",
+        "headers": {}
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "7",
+          "Content-Type": "application/pdf",
+          "ETag": "\"1-7\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "\u0000\u0001\u0002\u0003PDF"
+      }
+    },
+    {
+      "name": "type favicon.ico",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com",
+        "path": "/favicon.ico",
+        "headers": {}
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "7",
+          "Content-Type": "image/vnd.microsoft.icon",
+          "ETag": "\"1-7\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "\u0001\u0002\u0003\u0004ICO"
+      }
+    },
+    {
+      "name": "type notes.txt",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com",
+        "path": "/notes.txt",
+        "headers": {}
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "12",
+          "Content-Type": "text/plain; charset=utf-8",
+          "ETag": "\"1-c\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "plain notes\n"
+      }
+    },
+    {
+      "name": "type feed.xml",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com",
+        "path": "/feed.xml",
+        "headers": {}
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "29",
+          "Content-Type": "text/xml; charset=utf-8",
+          "ETag": "\"1-1d\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "\u003c?xml version=\"1.0\"?\u003e\u003cfeed/\u003e\n"
+      }
+    },
+    {
+      "name": "type site.webmanifest",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com",
+        "path": "/site.webmanifest",
+        "headers": {}
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "13",
+          "Content-Type": "text/plain; charset=utf-8",
+          "ETag": "\"1-d\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "{\"name\":\"x\"}\n"
+      }
+    },
+    {
+      "name": "type file.xyz",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com",
+        "path": "/file.xyz",
+        "headers": {}
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "23",
+          "Content-Type": "text/plain; charset=utf-8",
+          "ETag": "\"1-17\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "unknown extension text\n"
+      }
+    },
+    {
+      "name": "type noext",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com",
+        "path": "/noext",
+        "headers": {}
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "23",
+          "Content-Type": "text/plain; charset=utf-8",
+          "ETag": "\"1-17\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "text without extension\n"
+      }
+    },
+    {
+      "name": "type noext-bin",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com",
+        "path": "/noext-bin",
+        "headers": {}
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "33",
+          "Content-Type": "image/png",
+          "ETag": "\"1-21\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "",
+        "body_base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ"
+      }
+    },
+    {
+      "name": "type noext-html",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com",
+        "path": "/noext-html",
+        "headers": {}
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "30",
+          "Content-Type": "text/html; charset=utf-8",
+          "ETag": "\"1-1e\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "\u003c!DOCTYPE html\u003e\u003cp\u003esniffed\u003c/p\u003e\n"
+      }
+    },
+    {
+      "name": "range-first",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com",
+        "path": "/range.txt",
+        "headers": {
+          "Range": "bytes=0-3"
+        }
+      },
+      "expect": {
+        "status": 206,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "4",
+          "Content-Range": "bytes 0-3/16",
+          "Content-Type": "text/plain; charset=utf-8",
+          "ETag": "\"1-10\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "0123"
+      }
+    },
+    {
+      "name": "range-middle",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com",
+        "path": "/range.txt",
+        "headers": {
+          "Range": "bytes=4-7"
+        }
+      },
+      "expect": {
+        "status": 206,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "4",
+          "Content-Range": "bytes 4-7/16",
+          "Content-Type": "text/plain; charset=utf-8",
+          "ETag": "\"1-10\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "4567"
+      }
+    },
+    {
+      "name": "range-suffix",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com",
+        "path": "/range.txt",
+        "headers": {
+          "Range": "bytes=-4"
+        }
+      },
+      "expect": {
+        "status": 206,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "4",
+          "Content-Range": "bytes 12-15/16",
+          "Content-Type": "text/plain; charset=utf-8",
+          "ETag": "\"1-10\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "cdef"
+      }
+    },
+    {
+      "name": "range-open-end",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com",
+        "path": "/range.txt",
+        "headers": {
+          "Range": "bytes=10-"
+        }
+      },
+      "expect": {
+        "status": 206,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "6",
+          "Content-Range": "bytes 10-15/16",
+          "Content-Type": "text/plain; charset=utf-8",
+          "ETag": "\"1-10\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "abcdef"
+      }
+    },
+    {
+      "name": "range-past-end-clamped",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com",
+        "path": "/range.txt",
+        "headers": {
+          "Range": "bytes=10-999"
+        }
+      },
+      "expect": {
+        "status": 206,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "6",
+          "Content-Range": "bytes 10-15/16",
+          "Content-Type": "text/plain; charset=utf-8",
+          "ETag": "\"1-10\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "abcdef"
+      }
+    },
+    {
+      "name": "range-unsatisfiable",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com",
+        "path": "/range.txt",
+        "headers": {
+          "Range": "bytes=100-200"
+        }
+      },
+      "expect": {
+        "status": 416,
+        "headers": {
+          "Content-Length": "33",
+          "Content-Range": "bytes */16",
+          "Content-Type": "text/plain; charset=utf-8",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "invalid range: failed to overlap\n"
+      }
+    },
+    {
+      "name": "range-bad-unit",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com",
+        "path": "/range.txt",
+        "headers": {
+          "Range": "items=0-1"
+        }
+      },
+      "expect": {
+        "status": 416,
+        "headers": {
+          "Content-Length": "14",
+          "Content-Type": "text/plain; charset=utf-8",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "invalid range\n"
+      }
+    },
+    {
+      "name": "range-multiple",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com",
+        "path": "/range.txt",
+        "headers": {
+          "Range": "bytes=0-1,4-5"
+        }
+      },
+      "expect": {
+        "status": 206,
+        "headers": {},
+        "body": "",
+        "content_type_prefix": "multipart/byteranges",
+        "rust_differs": true
+      }
+    },
+    {
+      "name": "head-range",
+      "request": {
+        "method": "HEAD",
+        "host": "site.example.com",
+        "path": "/range.txt",
+        "headers": {
+          "Range": "bytes=0-3"
+        }
+      },
+      "expect": {
+        "status": 206,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "4",
+          "Content-Range": "bytes 0-3/16",
+          "Content-Type": "text/plain; charset=utf-8",
+          "ETag": "\"1-10\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": ""
+      }
+    },
+    {
+      "name": "inm-match",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com",
+        "path": "/about",
+        "headers": {
+          "If-None-Match": "\"1-1e-15e5f2d5e8263200\""
+        }
+      },
+      "expect": {
+        "status": 304,
+        "headers": {
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "ETag": "\"1-1e\"",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": ""
+      }
+    },
+    {
+      "name": "inm-weak",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com",
+        "path": "/about",
+        "headers": {
+          "If-None-Match": "W/\"1-1e-15e5f2d5e8263200\""
+        }
+      },
+      "expect": {
+        "status": 304,
+        "headers": {
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "ETag": "\"1-1e\"",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": ""
+      }
+    },
+    {
+      "name": "inm-star",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com",
+        "path": "/about",
+        "headers": {
+          "If-None-Match": "*"
+        }
+      },
+      "expect": {
+        "status": 304,
+        "headers": {
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "ETag": "\"1-1e\"",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": ""
+      }
+    },
+    {
+      "name": "inm-mismatch",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com",
+        "path": "/about",
+        "headers": {
+          "If-None-Match": "\"other\""
+        }
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "30",
+          "Content-Type": "text/html; charset=utf-8",
+          "ETag": "\"1-1e\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "\u003c!doctype html\u003e\u003ch1\u003eabout\u003c/h1\u003e\n"
+      }
+    },
+    {
+      "name": "inm-list",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com",
+        "path": "/about",
+        "headers": {
+          "If-None-Match": "\"a\", \"1-1e-15e5f2d5e8263200\""
+        }
+      },
+      "expect": {
+        "status": 304,
+        "headers": {
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "ETag": "\"1-1e\"",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": ""
+      }
+    },
+    {
+      "name": "ims-equal",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com",
+        "path": "/about",
+        "headers": {
+          "If-Modified-Since": "Thu, 02 Jan 2020 03:04:05 GMT"
+        }
+      },
+      "expect": {
+        "status": 304,
+        "headers": {
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "ETag": "\"1-1e\"",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": ""
+      }
+    },
+    {
+      "name": "ims-older",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com",
+        "path": "/about",
+        "headers": {
+          "If-Modified-Since": "Thu, 02 Jan 2020 02:04:05 GMT"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "30",
+          "Content-Type": "text/html; charset=utf-8",
+          "ETag": "\"1-1e\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "\u003c!doctype html\u003e\u003ch1\u003eabout\u003c/h1\u003e\n"
+      }
+    },
+    {
+      "name": "ims-newer",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com",
+        "path": "/about",
+        "headers": {
+          "If-Modified-Since": "Thu, 02 Jan 2020 04:04:05 GMT"
+        }
+      },
+      "expect": {
+        "status": 304,
+        "headers": {
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "ETag": "\"1-1e\"",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": ""
+      }
+    },
+    {
+      "name": "ims-invalid",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com",
+        "path": "/about",
+        "headers": {
+          "If-Modified-Since": "yesterday"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "30",
+          "Content-Type": "text/html; charset=utf-8",
+          "ETag": "\"1-1e\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "\u003c!doctype html\u003e\u003ch1\u003eabout\u003c/h1\u003e\n"
+      }
+    },
+    {
+      "name": "inm-beats-ims",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com",
+        "path": "/about",
+        "headers": {
+          "If-Modified-Since": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "If-None-Match": "\"other\""
+        }
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "30",
+          "Content-Type": "text/html; charset=utf-8",
+          "ETag": "\"1-1e\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "\u003c!doctype html\u003e\u003ch1\u003eabout\u003c/h1\u003e\n"
+      }
+    },
+    {
+      "name": "if-range-match",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com",
+        "path": "/range.txt",
+        "headers": {
+          "If-Range": "\"1-10-15e5f2d5e8263200\"",
+          "Range": "bytes=0-3"
+        }
+      },
+      "expect": {
+        "status": 206,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "4",
+          "Content-Range": "bytes 0-3/16",
+          "Content-Type": "text/plain; charset=utf-8",
+          "ETag": "\"1-10\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "0123"
+      }
+    },
+    {
+      "name": "if-range-mismatch",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com",
+        "path": "/range.txt",
+        "headers": {
+          "If-Range": "\"other\"",
+          "Range": "bytes=0-3"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "16",
+          "Content-Type": "text/plain; charset=utf-8",
+          "ETag": "\"1-10\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "0123456789abcdef"
+      }
+    },
+    {
+      "name": "inm-on-404html",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com",
+        "path": "/nope",
+        "headers": {
+          "If-None-Match": "*"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "headers": {
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "35",
+          "Content-Type": "text/html; charset=utf-8",
+          "ETag": "\"1-23\"",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "\u003c!doctype html\u003e\u003ch1\u003ecustom 404\u003c/h1\u003e\n"
+      }
+    },
+    {
+      "name": "rule /old",
+      "request": {
+        "method": "GET",
+        "host": "rules.example.com",
+        "path": "/old",
+        "headers": {}
+      },
+      "expect": {
+        "status": 301,
+        "headers": {
+          "Content-Length": "39",
+          "Content-Type": "text/html; charset=utf-8",
+          "Location": "/new",
+          "X-Content-Type-Options": "nosniff",
+          "X-Custom": "all",
+          "X-Frame-Options": "DENY"
+        },
+        "body": "\u003ca href=\"/new\"\u003eMoved Permanently\u003c/a\u003e.\n\n"
+      }
+    },
+    {
+      "name": "rule /temp",
+      "request": {
+        "method": "GET",
+        "host": "rules.example.com",
+        "path": "/temp",
+        "headers": {}
+      },
+      "expect": {
+        "status": 302,
+        "headers": {
+          "Content-Length": "27",
+          "Content-Type": "text/html; charset=utf-8",
+          "Location": "/new",
+          "X-Content-Type-Options": "nosniff",
+          "X-Custom": "all",
+          "X-Frame-Options": "DENY"
+        },
+        "body": "\u003ca href=\"/new\"\u003eFound\u003c/a\u003e.\n\n"
+      }
+    },
+    {
+      "name": "rule /see",
+      "request": {
+        "method": "GET",
+        "host": "rules.example.com",
+        "path": "/see",
+        "headers": {}
+      },
+      "expect": {
+        "status": 303,
+        "headers": {
+          "Content-Length": "31",
+          "Content-Type": "text/html; charset=utf-8",
+          "Location": "/new",
+          "X-Content-Type-Options": "nosniff",
+          "X-Custom": "all",
+          "X-Frame-Options": "DENY"
+        },
+        "body": "\u003ca href=\"/new\"\u003eSee Other\u003c/a\u003e.\n\n"
+      }
+    },
+    {
+      "name": "rule /tmp307",
+      "request": {
+        "method": "GET",
+        "host": "rules.example.com",
+        "path": "/tmp307",
+        "headers": {}
+      },
+      "expect": {
+        "status": 307,
+        "headers": {
+          "Content-Length": "40",
+          "Content-Type": "text/html; charset=utf-8",
+          "Location": "/new",
+          "X-Content-Type-Options": "nosniff",
+          "X-Custom": "all",
+          "X-Frame-Options": "DENY"
+        },
+        "body": "\u003ca href=\"/new\"\u003eTemporary Redirect\u003c/a\u003e.\n\n"
+      }
+    },
+    {
+      "name": "rule /perm308",
+      "request": {
+        "method": "GET",
+        "host": "rules.example.com",
+        "path": "/perm308",
+        "headers": {}
+      },
+      "expect": {
+        "status": 308,
+        "headers": {
+          "Content-Length": "40",
+          "Content-Type": "text/html; charset=utf-8",
+          "Location": "/new",
+          "X-Content-Type-Options": "nosniff",
+          "X-Custom": "all",
+          "X-Frame-Options": "DENY"
+        },
+        "body": "\u003ca href=\"/new\"\u003ePermanent Redirect\u003c/a\u003e.\n\n"
+      }
+    },
+    {
+      "name": "rule /default",
+      "request": {
+        "method": "GET",
+        "host": "rules.example.com",
+        "path": "/default",
+        "headers": {}
+      },
+      "expect": {
+        "status": 302,
+        "headers": {
+          "Content-Length": "27",
+          "Content-Type": "text/html; charset=utf-8",
+          "Location": "/new",
+          "X-Content-Type-Options": "nosniff",
+          "X-Custom": "all",
+          "X-Frame-Options": "DENY"
+        },
+        "body": "\u003ca href=\"/new\"\u003eFound\u003c/a\u003e.\n\n"
+      }
+    },
+    {
+      "name": "rule /blog/a/b",
+      "request": {
+        "method": "GET",
+        "host": "rules.example.com",
+        "path": "/blog/a/b",
+        "headers": {}
+      },
+      "expect": {
+        "status": 301,
+        "headers": {
+          "Content-Length": "45",
+          "Content-Type": "text/html; charset=utf-8",
+          "Location": "/posts/a/b",
+          "X-Content-Type-Options": "nosniff",
+          "X-Custom": "all",
+          "X-Frame-Options": "DENY"
+        },
+        "body": "\u003ca href=\"/posts/a/b\"\u003eMoved Permanently\u003c/a\u003e.\n\n"
+      }
+    },
+    {
+      "name": "rule /blog/",
+      "request": {
+        "method": "GET",
+        "host": "rules.example.com",
+        "path": "/blog/",
+        "headers": {}
+      },
+      "expect": {
+        "status": 404,
+        "headers": {
+          "Content-Length": "19",
+          "Content-Type": "text/plain; charset=utf-8",
+          "X-Content-Type-Options": "nosniff",
+          "X-Custom": "all",
+          "X-Frame-Options": "DENY"
+        },
+        "body": "404 page not found\n"
+      }
+    },
+    {
+      "name": "rule /user/42",
+      "request": {
+        "method": "GET",
+        "host": "rules.example.com",
+        "path": "/user/42",
+        "headers": {}
+      },
+      "expect": {
+        "status": 302,
+        "headers": {
+          "Content-Length": "34",
+          "Content-Type": "text/html; charset=utf-8",
+          "Location": "/profile/42",
+          "X-Content-Type-Options": "nosniff",
+          "X-Custom": "all",
+          "X-Frame-Options": "DENY"
+        },
+        "body": "\u003ca href=\"/profile/42\"\u003eFound\u003c/a\u003e.\n\n"
+      }
+    },
+    {
+      "name": "rule /user/42/x",
+      "request": {
+        "method": "GET",
+        "host": "rules.example.com",
+        "path": "/user/42/x",
+        "headers": {}
+      },
+      "expect": {
+        "status": 404,
+        "headers": {
+          "Content-Length": "19",
+          "Content-Type": "text/plain; charset=utf-8",
+          "X-Content-Type-Options": "nosniff",
+          "X-Custom": "all",
+          "X-Frame-Options": "DENY"
+        },
+        "body": "404 page not found\n"
+      }
+    },
+    {
+      "name": "rule /withq",
+      "request": {
+        "method": "GET",
+        "host": "rules.example.com",
+        "path": "/withq",
+        "headers": {}
+      },
+      "expect": {
+        "status": 301,
+        "headers": {
+          "Content-Length": "46",
+          "Content-Type": "text/html; charset=utf-8",
+          "Location": "/target?x=1",
+          "X-Content-Type-Options": "nosniff",
+          "X-Custom": "all",
+          "X-Frame-Options": "DENY"
+        },
+        "body": "\u003ca href=\"/target?x=1\"\u003eMoved Permanently\u003c/a\u003e.\n\n"
+      }
+    },
+    {
+      "name": "rule /noq",
+      "request": {
+        "method": "GET",
+        "host": "rules.example.com",
+        "path": "/noq",
+        "headers": {}
+      },
+      "expect": {
+        "status": 301,
+        "headers": {
+          "Content-Length": "42",
+          "Content-Type": "text/html; charset=utf-8",
+          "Location": "/target",
+          "X-Content-Type-Options": "nosniff",
+          "X-Custom": "all",
+          "X-Frame-Options": "DENY"
+        },
+        "body": "\u003ca href=\"/target\"\u003eMoved Permanently\u003c/a\u003e.\n\n"
+      }
+    },
+    {
+      "name": "rule /force",
+      "request": {
+        "method": "GET",
+        "host": "rules.example.com",
+        "path": "/force",
+        "headers": {}
+      },
+      "expect": {
+        "status": 301,
+        "headers": {
+          "Content-Length": "39",
+          "Content-Type": "text/html; charset=utf-8",
+          "Location": "/new",
+          "X-Content-Type-Options": "nosniff",
+          "X-Custom": "all",
+          "X-Frame-Options": "DENY"
+        },
+        "body": "\u003ca href=\"/new\"\u003eMoved Permanently\u003c/a\u003e.\n\n"
+      }
+    },
+    {
+      "name": "rule /evil",
+      "request": {
+        "method": "GET",
+        "host": "rules.example.com",
+        "path": "/evil",
+        "headers": {}
+      },
+      "expect": {
+        "status": 404,
+        "headers": {
+          "Content-Length": "19",
+          "Content-Type": "text/plain; charset=utf-8",
+          "X-Content-Type-Options": "nosniff",
+          "X-Custom": "all",
+          "X-Frame-Options": "DENY"
+        },
+        "body": "404 page not found\n"
+      }
+    },
+    {
+      "name": "rule /back",
+      "request": {
+        "method": "GET",
+        "host": "rules.example.com",
+        "path": "/back",
+        "headers": {}
+      },
+      "expect": {
+        "status": 404,
+        "headers": {
+          "Content-Length": "19",
+          "Content-Type": "text/plain; charset=utf-8",
+          "X-Content-Type-Options": "nosniff",
+          "X-Custom": "all",
+          "X-Frame-Options": "DENY"
+        },
+        "body": "404 page not found\n"
+      }
+    },
+    {
+      "name": "rule /abs",
+      "request": {
+        "method": "GET",
+        "host": "rules.example.com",
+        "path": "/abs",
+        "headers": {}
+      },
+      "expect": {
+        "status": 301,
+        "headers": {
+          "Content-Length": "44",
+          "Content-Type": "text/html; charset=utf-8",
+          "Location": "/https:/x",
+          "X-Content-Type-Options": "nosniff",
+          "X-Custom": "all",
+          "X-Frame-Options": "DENY"
+        },
+        "body": "\u003ca href=\"/https:/x\"\u003eMoved Permanently\u003c/a\u003e.\n\n"
+      }
+    },
+    {
+      "name": "rule /real",
+      "request": {
+        "method": "GET",
+        "host": "rules.example.com",
+        "path": "/real",
+        "headers": {}
+      },
+      "expect": {
+        "status": 301,
+        "headers": {
+          "Content-Length": "39",
+          "Content-Type": "text/html; charset=utf-8",
+          "Location": "/new",
+          "X-Content-Type-Options": "nosniff",
+          "X-Custom": "all",
+          "X-Frame-Options": "DENY"
+        },
+        "body": "\u003ca href=\"/new\"\u003eMoved Permanently\u003c/a\u003e.\n\n"
+      }
+    },
+    {
+      "name": "rule /real.html",
+      "request": {
+        "method": "GET",
+        "host": "rules.example.com",
+        "path": "/real.html",
+        "headers": {}
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Content-Length": "29",
+          "Content-Type": "text/html; charset=utf-8",
+          "ETag": "\"5-1d\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff",
+          "X-Custom": "all",
+          "X-Frame-Options": "DENY"
+        },
+        "body": "\u003c!doctype html\u003e\u003ch1\u003ereal\u003c/h1\u003e\n"
+      }
+    },
+    {
+      "name": "rule-query-appended",
+      "request": {
+        "method": "GET",
+        "host": "rules.example.com",
+        "path": "/old?a=1\u0026b=2",
+        "headers": {}
+      },
+      "expect": {
+        "status": 301,
+        "headers": {
+          "Content-Length": "51",
+          "Content-Type": "text/html; charset=utf-8",
+          "Location": "/new?a=1\u0026b=2",
+          "X-Content-Type-Options": "nosniff",
+          "X-Custom": "all",
+          "X-Frame-Options": "DENY"
+        },
+        "body": "\u003ca href=\"/new?a=1\u0026amp;b=2\"\u003eMoved Permanently\u003c/a\u003e.\n\n"
+      }
+    },
+    {
+      "name": "rule-query-not-appended",
+      "request": {
+        "method": "GET",
+        "host": "rules.example.com",
+        "path": "/withq?a=1",
+        "headers": {}
+      },
+      "expect": {
+        "status": 301,
+        "headers": {
+          "Content-Length": "46",
+          "Content-Type": "text/html; charset=utf-8",
+          "Location": "/target?x=1",
+          "X-Content-Type-Options": "nosniff",
+          "X-Custom": "all",
+          "X-Frame-Options": "DENY"
+        },
+        "body": "\u003ca href=\"/target?x=1\"\u003eMoved Permanently\u003c/a\u003e.\n\n"
+      }
+    },
+    {
+      "name": "rule-query-splat",
+      "request": {
+        "method": "GET",
+        "host": "rules.example.com",
+        "path": "/blog/x?y=1",
+        "headers": {}
+      },
+      "expect": {
+        "status": 301,
+        "headers": {
+          "Content-Length": "47",
+          "Content-Type": "text/html; charset=utf-8",
+          "Location": "/posts/x?y=1",
+          "X-Content-Type-Options": "nosniff",
+          "X-Custom": "all",
+          "X-Frame-Options": "DENY"
+        },
+        "body": "\u003ca href=\"/posts/x?y=1\"\u003eMoved Permanently\u003c/a\u003e.\n\n"
+      }
+    },
+    {
+      "name": "rewrite-splat",
+      "request": {
+        "method": "GET",
+        "host": "rules.example.com",
+        "path": "/rw/anything",
+        "headers": {}
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "29",
+          "Content-Type": "text/html; charset=utf-8",
+          "ETag": "\"5-1d\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff",
+          "X-Custom": "all",
+          "X-Frame-Options": "DENY"
+        },
+        "body": "\u003c!doctype html\u003e\u003ch1\u003ereal\u003c/h1\u003e\n"
+      }
+    },
+    {
+      "name": "rewrite-missing-target",
+      "request": {
+        "method": "GET",
+        "host": "rules.example.com",
+        "path": "/rwmissing",
+        "headers": {}
+      },
+      "expect": {
+        "status": 404,
+        "headers": {
+          "Content-Length": "19",
+          "Content-Type": "text/plain; charset=utf-8",
+          "X-Content-Type-Options": "nosniff",
+          "X-Custom": "all",
+          "X-Frame-Options": "DENY"
+        },
+        "body": "404 page not found\n"
+      }
+    },
+    {
+      "name": "rewrite-to-unknown-ext",
+      "request": {
+        "method": "GET",
+        "host": "rules.example.com",
+        "path": "/rw-unk",
+        "headers": {}
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "26",
+          "Content-Type": "text/html; charset=utf-8",
+          "ETag": "\"5-1a\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff",
+          "X-Custom": "all",
+          "X-Frame-Options": "DENY"
+        },
+        "body": "\u003c!DOCTYPE html\u003e\u003cp\u003eraw\u003c/p\u003e\n"
+      }
+    },
+    {
+      "name": "rewrite-to-gif",
+      "request": {
+        "method": "GET",
+        "host": "rules.example.com",
+        "path": "/rw-gif",
+        "headers": {}
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "7",
+          "Content-Type": "image/gif",
+          "ETag": "\"5-7\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff",
+          "X-Custom": "all",
+          "X-Frame-Options": "DENY"
+        },
+        "body": "\u0000\u0001\u0002\u0003GIF"
+      }
+    },
+    {
+      "name": "headers-content-type-unknown-ext",
+      "request": {
+        "method": "GET",
+        "host": "rules.example.com",
+        "path": "/data.unk",
+        "headers": {}
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "11",
+          "Content-Type": "application/x-custom",
+          "ETag": "\"5-b\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff",
+          "X-Custom": "all",
+          "X-Frame-Options": "DENY"
+        },
+        "body": "plain data\n"
+      }
+    },
+    {
+      "name": "rules-gif",
+      "request": {
+        "method": "GET",
+        "host": "rules.example.com",
+        "path": "/pic.gif",
+        "headers": {}
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "7",
+          "Content-Type": "image/gif",
+          "ETag": "\"5-7\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff",
+          "X-Custom": "all",
+          "X-Frame-Options": "DENY"
+        },
+        "body": "\u0000\u0001\u0002\u0003GIF"
+      }
+    },
+    {
+      "name": "rewrite-existing-file-wins",
+      "request": {
+        "method": "GET",
+        "host": "rules.example.com",
+        "path": "/about",
+        "headers": {}
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=60",
+          "Content-Length": "36",
+          "Content-Type": "text/html; charset=utf-8",
+          "ETag": "\"5-24\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff",
+          "X-Custom": "about",
+          "X-Frame-Options": "DENY"
+        },
+        "body": "\u003c!doctype html\u003e\u003ch1\u003erules about\u003c/h1\u003e\n"
+      }
+    },
+    {
+      "name": "rewrite-existing-file-explicit",
+      "request": {
+        "method": "GET",
+        "host": "rules.example.com",
+        "path": "/about.html",
+        "headers": {}
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "36",
+          "Content-Type": "text/html; charset=utf-8",
+          "ETag": "\"5-24\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff",
+          "X-Custom": "all",
+          "X-Frame-Options": "DENY"
+        },
+        "body": "\u003c!doctype html\u003e\u003ch1\u003erules about\u003c/h1\u003e\n"
+      }
+    },
+    {
+      "name": "rules-index",
+      "request": {
+        "method": "GET",
+        "host": "rules.example.com",
+        "path": "/",
+        "headers": {}
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "35",
+          "Content-Type": "text/html; charset=utf-8",
+          "ETag": "\"5-23\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff",
+          "X-Custom": "all",
+          "X-Frame-Options": "DENY"
+        },
+        "body": "\u003c!doctype html\u003e\u003ch1\u003erules home\u003c/h1\u003e\n"
+      }
+    },
+    {
+      "name": "rules-index-explicit-removes-nosniff",
+      "request": {
+        "method": "GET",
+        "host": "rules.example.com",
+        "path": "/index.html",
+        "headers": {}
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "35",
+          "Content-Type": "text/html; charset=utf-8",
+          "ETag": "\"5-23\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Custom": "all",
+          "X-Frame-Options": "DENY"
+        },
+        "body": "\u003c!doctype html\u003e\u003ch1\u003erules home\u003c/h1\u003e\n"
+      }
+    },
+    {
+      "name": "rules-missing",
+      "request": {
+        "method": "GET",
+        "host": "rules.example.com",
+        "path": "/zzz",
+        "headers": {}
+      },
+      "expect": {
+        "status": 404,
+        "headers": {
+          "Content-Length": "19",
+          "Content-Type": "text/plain; charset=utf-8",
+          "X-Content-Type-Options": "nosniff",
+          "X-Custom": "all",
+          "X-Frame-Options": "DENY"
+        },
+        "body": "404 page not found\n"
+      }
+    },
+    {
+      "name": "headers-cookie",
+      "request": {
+        "method": "GET",
+        "host": "rules.example.com",
+        "path": "/cookie",
+        "headers": {}
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "31",
+          "Content-Type": "text/html; charset=utf-8",
+          "ETag": "\"5-1f\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff",
+          "X-Cookie-Rule": "yes",
+          "X-Custom": "all",
+          "X-Frame-Options": "DENY"
+        },
+        "body": "\u003c!doctype html\u003e\u003ch1\u003ecookie\u003c/h1\u003e\n"
+      }
+    },
+    {
+      "name": "headers-star-on-missing",
+      "request": {
+        "method": "GET",
+        "host": "rules.example.com",
+        "path": "/zzz",
+        "headers": {}
+      },
+      "expect": {
+        "status": 404,
+        "headers": {
+          "Content-Length": "19",
+          "Content-Type": "text/plain; charset=utf-8",
+          "X-Content-Type-Options": "nosniff",
+          "X-Custom": "all",
+          "X-Frame-Options": "DENY"
+        },
+        "body": "404 page not found\n"
+      }
+    }
+  ]
+}

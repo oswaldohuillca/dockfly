@@ -1,0 +1,2 @@
+/old /new 301
+/api/* /index.html 200
