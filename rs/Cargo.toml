@@ -49,6 +49,10 @@ tracing-subscriber = { version = "0.3.24", default-features = false, features = 
 url = "2.5"
 x509-parser = "0.18.1"
 
+# 0.9.1 can close a websocket right after its 101; see vendor/README.md for when to drop this.
+[patch.crates-io]
+pingora-proxy = { path = "vendor/pingora-proxy" }
+
 [profile.release]
 lto = true
 codegen-units = 1
