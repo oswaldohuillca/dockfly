@@ -147,6 +147,35 @@ impl Drop for Lease {
     }
 }
 
+/// Marks a backup row failed if it is dropped before `disarm`: a panic or a cancelled task must
+/// not leave it `running`.
+struct FailOnDrop {
+    store: Arc<Store>,
+    row: Option<store::DBBackup>,
+}
+
+impl FailOnDrop {
+    fn new(store: Arc<Store>, row: &store::DBBackup) -> Self {
+        FailOnDrop { store, row: Some(row.clone()) }
+    }
+
+    fn disarm(&mut self) {
+        self.row = None;
+    }
+}
+
+impl Drop for FailOnDrop {
+    fn drop(&mut self) {
+        let (Some(mut b), Ok(rt)) = (self.row.take(), tokio::runtime::Handle::try_current()) else { return };
+        let store = self.store.clone();
+        rt.spawn(async move {
+            b.status = store::DB_BACKUP_FAILED.into();
+            b.error = "the backup stopped unexpectedly".into();
+            let _ = store.finish_db_backup(&mut b).await;
+        });
+    }
+}
+
 /// A file in the temporary folder, deleted when it is dropped.
 struct TmpFile(PathBuf);
 
@@ -309,6 +338,7 @@ impl Manager {
     }
 
     async fn run_backup(self: &Arc<Self>, app: &store::App, b: &mut store::DBBackup) {
+        let mut guard = FailOnDrop::new(self.store.clone(), b);
         let result = match tokio::time::timeout(TIME_LIMIT, self.backup(app, b)).await {
             Ok(r) => r,
             Err(_) => Err(anyhow!("it took more than 2 hours")),
@@ -324,6 +354,7 @@ impl Manager {
         if let Err(e) = self.store.finish_db_backup(b).await {
             tracing::error!(app = %app.name, error = %e, "saving the backup result");
         }
+        guard.disarm();
         if b.status == store::DB_BACKUP_SUCCESS {
             self.prune(app).await;
         }
@@ -353,11 +384,17 @@ impl Manager {
         let ran = docker.exec_stream(&container, &dump, None::<tokio::io::Empty>, &mut out, &mut stderr).await;
         drop(out); // the compressor sees the end of the dump
         let compressed = compress.await;
+        // The compression failing (a full disk) is the real cause of the dump's write failing.
+        let compressed = match compressed {
+            Ok(Ok(size)) => size,
+            Ok(Err(e)) => bail!("compressing the dump: {e}"),
+            Err(e) => bail!("compressing the dump: {e}"),
+        };
         let code = ran.map_err(|e| anyhow!("running the dump: {e}"))?;
         if code != 0 {
             bail!("the dump exited with code {code}: {}", stderr.text());
         }
-        let size = compressed.map_err(|e| anyhow!("compressing the dump: {e}"))??;
+        let size = compressed;
         if size < 64 {
             bail!("the dump is empty");
         }
@@ -453,6 +490,12 @@ impl Manager {
 
     async fn restore_locked(&self, app: &store::App, b: &store::DBBackup, command: &[String]) -> anyhow::Result<()> {
         let container = self.container(app).await?;
+        let kind = engine(&app.image);
+        if kind != b.engine {
+            bail!("this backup is from a {} database, but the app runs {}", b.engine, if kind.is_empty() { "something else" } else { kind });
+        }
+        // Checked before anything is touched: a backup that cannot be read must not cost a safety backup.
+        let stored = self.open(b).await?;
         // No prune: it could delete the very backup about to be restored.
         let mut safety = store::DBBackup {
             app_id: app.id,
@@ -462,7 +505,10 @@ impl Manager {
             ..Default::default()
         };
         self.store.create_db_backup(&mut safety).await?;
-        if let Err(e) = self.backup(app, &mut safety).await {
+        let mut guard = FailOnDrop::new(self.store.clone(), &safety);
+        let taken = self.backup(app, &mut safety).await;
+        guard.disarm();
+        if let Err(e) = taken {
             safety.status = store::DB_BACKUP_FAILED.into();
             safety.error = e.to_string();
             let _ = self.store.finish_db_backup(&mut safety).await;
@@ -472,7 +518,7 @@ impl Manager {
         self.store.finish_db_backup(&mut safety).await?;
 
         let docker = self.docker(app)?;
-        let dump = gunzip(self.open(b).await?).await.map_err(|e| anyhow!("the backup is damaged: {e}"))?;
+        let dump = gunzip(stored).await.map_err(|e| anyhow!("the backup is damaged: {e}"))?;
         let mut stderr = Head::default();
         let mut sink = tokio::io::sink();
         let code = docker
@@ -488,6 +534,16 @@ impl Manager {
     /// Takes the scheduled backups: every minute it checks which databases are due. Runs until
     /// its task is dropped.
     pub async fn run(self: Arc<Self>) {
+        // Dumps left by a crash are secrets nobody will delete.
+        let dir = self.tmp_dir.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                if e.file_name().to_string_lossy().starts_with("dbbackup-") {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        })
+        .await;
         if let Err(e) = self.store.fail_running_db_backups().await {
             tracing::error!(error = %e, "checking interrupted backups");
         }

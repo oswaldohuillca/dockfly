@@ -55,6 +55,86 @@ impl Local {
     }
 }
 
+/// Deletes the partial file unless the copy got to the end (the put can be dropped midway).
+struct Partial(PathBuf, bool);
+
+impl Drop for Partial {
+    fn drop(&mut self) {
+        if !self.1 {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+}
+
+#[async_trait]
+impl Store for Local {
+    async fn put(&self, key: &str, mut file: tokio::fs::File, _size: u64) -> anyhow::Result<()> {
+        let path = self.path(key)?;
+        if let Some(parent) = path.parent() {
+            Self::make_dir(parent).await?;
+        }
+        let mut tmp = path.clone().into_os_string();
+        tmp.push(".tmp");
+        let tmp = PathBuf::from(tmp);
+        // No following a link planted at the temporary name.
+        let mut out = tokio::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tmp)
+            .await?;
+        let mut partial = Partial(tmp.clone(), false);
+        tokio::io::copy(&mut file, &mut out).await?;
+        tokio::io::AsyncWriteExt::flush(&mut out).await?;
+        out.sync_all().await?;
+        drop(out);
+        tokio::fs::rename(&tmp, &path).await?;
+        partial.1 = true;
+        Ok(())
+    }
+
+    async fn get(&self, key: &str) -> anyhow::Result<Box<dyn AsyncRead + Send + Unpin>>;
+    /// Deleting what does not exist is not an error.
+    async fn delete(&self, key: &str) -> anyhow::Result<()>;
+    /// Checks that writing works.
+    async fn check(&self) -> anyhow::Result<()>;
+    /// Where the backups are stored.
+    fn describe(&self) -> String;
+}
+
+/// Objects in a directory (mode 0700, files 0600).
+pub struct Local {
+    pub dir: PathBuf,
+}
+
+impl Local {
+    /// The file of a key. A key is a relative path that never leaves the directory (Go refuses any
+    /// `..`; an absolute key is refused here too instead of being cleaned into the directory).
+    fn path(&self, key: &str) -> anyhow::Result<PathBuf> {
+        if key.is_empty() || key.starts_with('/') || key.contains("..") || key.contains('\0') {
+            bail!("invalid key");
+        }
+        Ok(self.dir.join(key))
+    }
+
+    async fn make_dir(path: &std::path::Path) -> io::Result<()> {
+        tokio::fs::DirBuilder::new().recursive(true).mode(0o700).create(path).await
+    }
+}
+
+/// Deletes the partial file unless the copy got to the end (the put can be dropped midway).
+struct Partial(PathBuf, bool);
+
+impl Drop for Partial {
+    fn drop(&mut self) {
+        if !self.1 {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+}
+
 #[async_trait]
 impl Store for Local {
     async fn put(&self, key: &str, mut file: tokio::fs::File, _size: u64) -> anyhow::Result<()> {
@@ -154,5 +234,18 @@ mod tests {
         assert_eq!(mode(&l.dir.join("app/b.sql.gz")), 0o600);
         let names: Vec<_> = std::fs::read_dir(l.dir.join("app")).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert_eq!(names, ["b.sql.gz"]);
+    }
+
+    #[tokio::test]
+    async fn put_does_not_follow_a_link_and_leaves_no_partial_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = Local { dir: dir.path().join("objects") };
+        std::fs::create_dir_all(l.dir.join("app")).unwrap();
+        let target = dir.path().join("target");
+        std::fs::write(&target, "keep").unwrap();
+        std::os::unix::fs::symlink(&target, l.dir.join("app/b.sql.gz.tmp")).unwrap();
+        assert!(l.put("app/b.sql.gz", file_with(dir.path(), b"x").await, 1).await.is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+        assert!(!l.dir.join("app/b.sql.gz").exists());
     }
 }

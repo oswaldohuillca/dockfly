@@ -380,6 +380,16 @@ async fn api_checks() {
     let (_, res) = env.send(Method::GET, &format!("/apps/{}/backups", db.id), Value::Null).await;
     assert_eq!((res["policy"]["enabled"].as_bool(), res["policy"]["interval_hours"].as_i64()), (Some(true), Some(720)));
 
+    // Go's decoder refuses unknown fields; the app is checked before the body.
+    let (status, res) = env.send(Method::PUT, &format!("/apps/{}/backups/policy", db.id), json!({"enabled": true, "interval_hours": 24, "keep": 7, "extra": 1})).await;
+    assert_eq!((status, res["code"].as_str()), (400, Some("invalid_json")), "{res}");
+    let (status, res) = env.send(Method::PUT, &format!("/apps/{}/backups/policy", db.id), json!({"enabled": true, "interval_hours": 24, "keep": 7, "app_id": 1, "updated_at": "x"})).await;
+    assert_eq!(status, 200, "{res}");
+    let (status, res) = env.send(Method::PUT, "/apps/999/backups/policy", json!({"extra": 1})).await;
+    assert_eq!((status, res["code"].as_str()), (404, Some("app_not_found")));
+    let (status, res) = env.send(Method::PUT, &format!("/apps/{}/backups/policy", web.id), json!({"extra": 1})).await;
+    assert_eq!((status, res["code"].as_str()), (400, Some("db_backup_unsupported")));
+
     // A stopped database cannot be backed up.
     env.store().set_app_stopped(db.id, true).await.unwrap();
     let (status, res) = env.send(Method::POST, &format!("/apps/{}/backups", db.id), Value::Null).await;
@@ -633,6 +643,15 @@ async fn restore_failures() {
     let (status, res) = env.send(Method::POST, &url(done.id), Value::Null).await;
     assert_eq!((status, res["error"].as_str()), (400, Some("Couldn't restore: the backup does not exist")));
 
+    // A backup of another engine is refused before anything is touched (no safety backup).
+    let mut other = DBBackup { app_id: app.id, status: DB_BACKUP_SUCCESS.into(), engine: "mysql".into(), ..Default::default() };
+    env.store().create_db_backup(&mut other).await.unwrap();
+    let (execs, rows) = (env.fake.requests_to("/exec").len(), env.store().list_db_backups(app.id).await.unwrap().len());
+    let (status, res) = env.send(Method::POST, &url(other.id), Value::Null).await;
+    assert_eq!(status, 400, "{res}");
+    assert_eq!(res["error"], "Couldn't restore: this backup is from a mysql database, but the app runs postgres");
+    assert_eq!((env.fake.requests_to("/exec").len(), env.store().list_db_backups(app.id).await.unwrap().len()), (execs, rows));
+
     // Redis is restored by hand.
     let redis = env.db_app("cache", "redis:7").await;
     let b = env.backup(redis.id).await;
@@ -762,11 +781,18 @@ async fn run_fails_interrupted_backups() {
     let env = Env::new().await;
     let app = env.db_app("db", "postgres:17").await;
     let stuck = seed(&env, &app, DB_BACKUP_RUNNING, "").await;
+    // A dump left by a crash is deleted too.
+    let tmp = env.app.dir.path().join("tmp");
+    std::fs::create_dir_all(&tmp).unwrap();
+    std::fs::write(tmp.join("dbbackup-left.gz"), b"x").unwrap();
+    std::fs::write(tmp.join("other.txt"), b"x").unwrap();
     let task = tokio::spawn(env.manager().clone().run());
     wait_for("the interrupted backup to fail", async || {
         env.store().get_db_backup(app.id, stuck.id).await.unwrap().unwrap().status == DB_BACKUP_FAILED
     })
     .await;
+    wait_for("the old dump to go", async || !tmp.join("dbbackup-left.gz").exists()).await;
+    assert!(tmp.join("other.txt").exists());
     task.abort();
     let b = env.store().get_db_backup(app.id, stuck.id).await.unwrap().unwrap();
     assert_eq!(b.error, "interrupted: Dockfly restarted");
@@ -791,4 +817,24 @@ async fn reads_the_stored_backup_through_the_manager() {
     // Deleting a backup whose file is already gone still removes the row.
     env.manager().delete(&b).await.unwrap();
     assert!(env.store().get_db_backup(app.id, b.id).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn panicking_backup_marks_the_row_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(&dir.path().join("t.db")).await.unwrap());
+    let app = deploy(&store, "db", "postgres:17", "dockfly-app-db-1").await;
+    let manager = Arc::new(Manager::new(
+        store.clone(),
+        Arc::new(|_: &App| None),
+        Arc::new(|| -> futures_util::future::BoxFuture<'static, anyhow::Result<Arc<dyn objstore::Store>>> { panic!("storage lookup blew up") }),
+        dir.path().join("tmp"),
+    ));
+    let b = manager.start(&app, "manual").await.unwrap();
+    wait_for("the row to fail", async || store.get_db_backup(app.id, b.id).await.unwrap().unwrap().status == DB_BACKUP_FAILED).await;
+    let b = store.get_db_backup(app.id, b.id).await.unwrap().unwrap();
+    assert_eq!(b.error, "the backup stopped unexpectedly");
+    assert!(b.finished_at.is_some());
+    // The slot is free again.
+    wait_for("the slot", async || manager.start(&app, "manual").await.is_ok()).await;
 }

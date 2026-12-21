@@ -7,7 +7,7 @@ use std::sync::Arc;
 use anyhow::{anyhow, bail};
 use axum::Json;
 use axum::Router;
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::{Path, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -18,9 +18,9 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio_util::io::ReaderStream;
 
-use super::errors::{ApiError, UNEXPECTED, internal};
+use super::errors::{ApiError, INVALID_JSON, UNEXPECTED, internal};
 use super::users::path_id;
-use super::{AppState, JsonBody};
+use super::AppState;
 use crate::dbbackup::{self, StartError};
 use crate::objstore;
 use crate::secrets::SecretBox;
@@ -138,9 +138,30 @@ async fn list(State(st): State<AppState>, Path(id): Path<String>) -> Result<Json
 async fn put_policy(
     State(st): State<AppState>,
     Path(id): Path<String>,
-    JsonBody(mut policy): JsonBody<store::DBBackupPolicy>,
+    body: Bytes,
 ) -> Result<Json<store::DBBackupPolicy>, ApiError> {
+    // Parsed after the app is checked, as Go (503, 404 and unsupported come first), and with
+    // Go's strictness: an unknown field is refused.
     let app = load_db_app(&st, &id).await?;
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields, default)]
+    struct Input {
+        #[allow(dead_code)]
+        app_id: serde_json::Value,
+        enabled: bool,
+        interval_hours: i64,
+        keep: i64,
+        #[allow(dead_code)]
+        updated_at: serde_json::Value,
+    }
+    impl Default for Input {
+        fn default() -> Self {
+            Input { app_id: Default::default(), enabled: false, interval_hours: 0, keep: 0, updated_at: Default::default() }
+        }
+    }
+    let input: Input = serde_json::from_slice(&body).map_err(|e| INVALID_JSON.with("detail", e))?;
+    let mut policy =
+        store::DBBackupPolicy { enabled: input.enabled, interval_hours: input.interval_hours, keep: input.keep, ..Default::default() };
     if !(1..=24 * 30).contains(&policy.interval_hours) || !(1..=365).contains(&policy.keep) {
         return Err(POLICY_INVALID);
     }
