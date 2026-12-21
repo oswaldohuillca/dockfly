@@ -184,26 +184,26 @@ struct SettingsInput {
     preview_access_list_id: Option<i64>,
 }
 
-/// Saves only the settings present in the request.
+/// Saves only the settings present in the request. Everything is validated before the first write;
+/// Go saves the fields that come before a wrong one.
 async fn put_settings(State(st): State<AppState>, JsonBody(input): JsonBody<SettingsInput>) -> Result<Json<Value>, ApiError> {
-    let previews = input.preview_domain.is_some() || input.preview_access_list_id.is_some();
-    if let Some(domain) = input.preview_domain {
-        st.store.set_setting(SETTING_PREVIEW_DOMAIN, &clean_preview_domain(domain)?).await.map_err(internal)?;
+    let domain = input.preview_domain.map(clean_preview_domain).transpose()?;
+    let list = input.preview_access_list_id;
+    check_access_list(&st, list.filter(|id| *id != 0)).await?;
+    let public_url = input.public_url.map(clean_public_url).transpose()?;
+
+    if let Some(domain) = &domain {
+        st.store.set_setting(SETTING_PREVIEW_DOMAIN, domain).await.map_err(internal)?;
     }
-    if let Some(id) = input.preview_access_list_id {
+    if let Some(id) = list {
         let value = if id == 0 { String::new() } else { id.to_string() };
-        check_access_list(&st, Some(id).filter(|id| *id != 0)).await?;
         st.store.set_setting(SETTING_PREVIEW_ACCESS_LIST, &value).await.map_err(internal)?;
     }
-    if previews {
+    if domain.is_some() || list.is_some() {
         apply(&st).await?;
     }
     let mut warnings = Vec::new();
-    if let Some(raw) = input.public_url {
-        let url = raw.trim().trim_end_matches('/');
-        if !url.is_empty() && !is_public_url(url) {
-            return Err(PUBLIC_URL_INVALID);
-        }
+    if let Some(url) = &public_url {
         st.store.set_setting(SETTING_PUBLIC_URL, url).await.map_err(internal)?;
         warnings = sync_github_webhooks(&st, url).await;
     }
@@ -222,16 +222,22 @@ fn clean_preview_domain(raw: String) -> Result<String, ApiError> {
     if domain.starts_with("*.") || !domain.contains('.') { Err(PREVIEW_DOMAIN_INVALID) } else { Ok(domain) }
 }
 
+fn clean_public_url(raw: String) -> Result<String, ApiError> {
+    let url = raw.trim().trim_end_matches('/');
+    if url.is_empty() || is_public_url(url) { Ok(url.into()) } else { Err(PUBLIC_URL_INVALID) }
+}
+
 /// An http(s) URL with a host and no path. The path is looked up in the text, because the `url`
-/// crate normalizes `/..` away and takes `https:///host`.
+/// crate normalizes `/..` away and takes `https:///host`, and the scheme because it takes `https:x://y`.
 fn is_public_url(raw: &str) -> bool {
-    let Some((_, rest)) = raw.split_once("://") else { return false };
+    let Some((scheme, rest)) = raw.split_once("://") else { return false };
     let rest = rest.split(['?', '#']).next().unwrap_or_default();
     let host = rest.strip_suffix('/').unwrap_or(rest);
-    !host.is_empty()
+    (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+        && !host.is_empty()
         && !host.contains(['/', '\\'])
         && !raw.contains(char::is_control)
-        && Url::parse(raw).is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
+        && Url::parse(raw).is_ok()
 }
 
 // --- A site's repository ---
