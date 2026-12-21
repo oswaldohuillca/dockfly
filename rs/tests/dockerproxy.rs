@@ -1,0 +1,283 @@
+//! The Compose helper's Docker proxy against `FakeDocker` (Go's `TestProxy` and more): allowed calls
+//! reach Docker, refused ones answer 403 `{"message":"Dockfly: …"}` and never reach it.
+
+mod common;
+mod docker_shim;
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use common::fake_docker::{self, FakeDocker, frame};
+use dockfly::docker::{ContainerSpec, Docker};
+use dockfly::dockerproxy::{PROJECT_LABEL, Proxy};
+use http_body_util::{BodyExt, Full};
+use hyper::Request;
+use hyper::body::Bytes;
+use hyper_util::rt::TokioIo;
+use serde_json::Value;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_util::sync::CancellationToken;
+
+const PROJECT: &str = "dockfly-web";
+
+struct Env {
+    fake: FakeDocker,
+    addr: SocketAddr,
+    _shim: Option<docker_shim::Shim>,
+    _stop: tokio_util::sync::DropGuard,
+}
+
+fn labels(project: &str) -> HashMap<String, String> {
+    match project {
+        "" => HashMap::new(),
+        p => HashMap::from([(PROJECT_LABEL.to_string(), p.to_string())]),
+    }
+}
+
+/// The scene of Go's test: containers `mine` (this project), `dockfly-web-db-postgres-1` (app
+/// "web-db") and `dockfly` (Dockfly's); networks `dockfly`, `dockfly-web_default` and
+/// `dockfly-web-db_default`; volumes `dockfly-web_db` and `dockfly_data`. With `shim`, the proxy
+/// reaches the fake through `docker_shim` (network inspections); without it, straight (upgrades).
+async fn setup(shim: bool) -> Env {
+    let fake = fake_docker::start().await;
+    let dc = Docker::connect(&fake.socket()).unwrap();
+    fake.add_image("x");
+    for (name, project) in [("mine", PROJECT), ("dockfly-web-db-postgres-1", "dockfly-web-db"), ("dockfly", "")] {
+        let spec = ContainerSpec { name: name.into(), image: "x".into(), labels: labels(project), ..Default::default() };
+        dc.create_container(&spec).await.unwrap();
+    }
+    dc.create_network("dockfly").await.unwrap();
+    dc.create_internal_network("dockfly-web_default", labels(PROJECT)).await.unwrap();
+    dc.create_internal_network("dockfly-web-db_default", labels("dockfly-web-db")).await.unwrap();
+    dc.create_volume("dockfly-web_db", HashMap::new()).await.unwrap();
+    dc.create_volume("dockfly_data", HashMap::new()).await.unwrap();
+
+    let shim = match shim {
+        true => Some(docker_shim::start(fake.socket_path(), None).await),
+        false => None,
+    };
+    let socket = shim.as_ref().map_or(fake.socket(), |s| s.socket.clone());
+    let proxy = Arc::new(Proxy::new(Docker::connect(&socket).unwrap(), vec!["/srv/dockfly/data".into()], "dockfly".into()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = CancellationToken::new();
+    tokio::spawn(proxy.serve(listener, PROJECT.into(), stop.clone()));
+    Env { fake, addr, _shim: shim, _stop: stop.drop_guard() }
+}
+
+/// One request on a connection of its own, written as is (no client normalises the path).
+async fn call(addr: SocketAddr, method: &str, path: &str, body: &str) -> (u16, String) {
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    let head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: docker\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    s.write_all(head.as_bytes()).await.unwrap();
+    s.write_all(body.as_bytes()).await.unwrap();
+    let mut out = Vec::new();
+    s.read_to_end(&mut out).await.unwrap();
+    let text = String::from_utf8_lossy(&out).into_owned();
+    let status = text.split(' ').nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+    (status, text.split_once("\r\n\r\n").map(|(_, b)| b.to_string()).unwrap_or_default())
+}
+
+/// How many requests the fake got with this method and (unversioned, decoded) path.
+fn seen(fake: &FakeDocker, method: &str, path: &str) -> usize {
+    fake.requests().iter().filter(|r| r.method == method && r.path == path).count()
+}
+
+fn unversioned(path: &str) -> &str {
+    let p = path.split('?').next().unwrap_or(path);
+    p.strip_prefix("/v1.47").or_else(|| p.strip_prefix("/v1.44")).unwrap_or(p)
+}
+
+impl Env {
+    /// Not refused by the proxy, and Docker got it.
+    async fn allowed(&self, method: &str, path: &str, body: &str) -> (u16, String) {
+        let before = seen(&self.fake, method, unversioned(path));
+        let (code, answer) = call(self.addr, method, path, body).await;
+        assert!(!answer.contains("Dockfly: "), "{method} {path} {body}: refused: {code} {answer}");
+        assert_eq!(seen(&self.fake, method, unversioned(path)), before + 1, "{method} {path} {body} must reach Docker");
+        (code, answer)
+    }
+
+    /// 403 from the proxy, and Docker never got it. Returns the message.
+    async fn refused(&self, method: &str, path: &str, body: &str) -> String {
+        let before = seen(&self.fake, method, unversioned(path));
+        let (code, answer) = call(self.addr, method, path, body).await;
+        assert_eq!(code, 403, "{method} {path} {body}: {answer}");
+        let message = serde_json::from_str::<Value>(&answer).ok().and_then(|v| v["message"].as_str().map(String::from)).unwrap_or_default();
+        assert!(message.starts_with("Dockfly: "), "{method} {path} {body}: {answer}");
+        assert_eq!(seen(&self.fake, method, unversioned(path)), before, "{method} {path} {body} must not reach Docker");
+        message
+    }
+}
+
+/// Go's `TestProxy`.
+#[tokio::test]
+async fn proxy_round_trip() {
+    let e = setup(true).await;
+    e.allowed("GET", "/v1.47/containers/json", "").await;
+
+    let create = r#"{"Labels":{"com.docker.compose.project":"dockfly-web"},"HostConfig":{"Binds":["dockfly-web_db:/d"]}}"#;
+    e.allowed("POST", "/v1.47/containers/create?name=x", create).await;
+    let got = e.fake.requests_to("/containers/create").pop().unwrap();
+    assert_eq!(got.body, create.as_bytes(), "the body must arrive untouched");
+    assert_eq!(got.query, "name=x");
+
+    let msg = e.refused("POST", "/v1.47/containers/create", r#"{"Labels":{"com.docker.compose.project":"dockfly-web"},"HostConfig":{"Privileged":true}}"#).await;
+    assert!(msg.contains("privileged"), "{msg}");
+    e.allowed("POST", "/v1.47/containers/mine/start", "").await;
+    e.refused("GET", "/v1.47/containers/dockfly/archive?path=/data", "").await;
+    let (code, _) = e.allowed("POST", "/v1.47/containers/ghost/stop", "").await;
+    assert_eq!(code, 404, "a non-existent container is Docker's to answer");
+    for raw in ["/v1.47/containers/mine/../dockfly/archive", "/v1.47/containers/mine%2F..%2Fdockfly/json", "/v1.47//swarm"] {
+        let (code, answer) = call(e.addr, "GET", raw, "").await;
+        assert!(code == 403 && answer.contains("non-canonical path"), "non-canonical path {raw}: {code} {answer}");
+    }
+
+    // Volumes and networks: only the project's own.
+    let c = |host: &str| format!(r#"{{"Labels":{{"com.docker.compose.project":"dockfly-web"}},"HostConfig":{host}}}"#);
+    let cases: Vec<(&str, &str, String, bool)> = vec![
+        ("POST", "/v1.47/volumes/create", r#"{"Name":"dockfly-web_db"}"#.into(), true),
+        ("POST", "/v1.47/volumes/create", r#"{"Name":"dockfly-other_db"}"#.into(), false),
+        ("POST", "/v1.47/volumes/create", r#"{"Name":"dockfly-web_x","Driver":"local","DriverOpts":{"type":"none","o":"bind","device":"/"}}"#.into(), false),
+        ("POST", "/v1.47/volumes/create", r#"{"Name":"dockfly-web_x","DriverOpts":{"o":"bind","device":"/srv/dockfly/data"}}"#.into(), false),
+        ("POST", "/v1.47/volumes/create", r#"{"Name":"dockfly-web_x","DriverOpts":{"Device":"/etc"}}"#.into(), false),
+        ("POST", "/v1.47/volumes/create", r#"{"Name":"dockfly-web_x","DriverOpts":{"device":"/srv/apps/web"}}"#.into(), true),
+        ("DELETE", "/v1.47/volumes/dockfly-web_db", String::new(), true),
+        ("DELETE", "/v1.47/volumes/dockfly_data", String::new(), false),
+        ("GET", "/v1.47/volumes/dockfly_data", String::new(), true),
+        ("POST", "/v1.47/volumes/prune", String::new(), false),
+        ("POST", "/v1.47/containers/prune", String::new(), false),
+        ("POST", "/v1.47/networks/create", r#"{"Name":"dockfly-web_default2"}"#.into(), true),
+        ("POST", "/v1.47/networks/create", r#"{"Name":"other-net"}"#.into(), false),
+        ("POST", "/v1.47/networks/dockfly/connect", r#"{"Container":"mine"}"#.into(), true),
+        ("POST", "/v1.47/networks/dockfly-web_default/connect", r#"{"Container":"dockfly"}"#.into(), false),
+        // Another app whose name starts the same ("web-db"): neither its network nor its containers.
+        ("POST", "/v1.47/networks/dockfly-web-db_default/connect", r#"{"Container":"mine"}"#.into(), false),
+        ("POST", "/v1.47/containers/create", c(r#"{"NetworkMode":"container:dockfly-web-db-postgres-1"}"#), false),
+        ("POST", "/v1.47/containers/create", c(r#"{"PidMode":"container:mine"}"#), true),
+        ("POST", "/v1.47/containers/create", c(r#"{"PidMode":"container:dockfly"}"#), false),
+        ("POST", "/v1.47/containers/create", c(r#"{"IpcMode":"container:dockfly"}"#), false),
+        ("POST", "/v1.47/containers/create", c(r#"{"UTSMode":"container:mine"}"#), true),
+        ("POST", "/v1.47/containers/create", c(r#"{"UTSMode":"container:dockfly"}"#), false),
+        ("POST", "/v1.47/containers/create", c(r#"{"CgroupnsMode":"container:dockfly"}"#), false),
+        // exec: privileged is not allowed (it would grant every capability).
+        ("POST", "/v1.47/containers/mine/exec", r#"{"Privileged":true}"#.into(), false),
+        ("POST", "/v1.47/containers/mine/exec", r#"{"privileged":true}"#.into(), false),
+        ("POST", "/v1.47/containers/mine/exec", r#"{"Cmd":["ls"]}"#.into(), true),
+        ("POST", "/v1.47/containers/dockfly/exec", r#"{"Cmd":["ls"]}"#.into(), false),
+        // Keys read as Docker reads them.
+        ("POST", "/v1.47/volumes/create", r#"{"name":"dockfly-other_db"}"#.into(), false),
+        ("POST", "/v1.47/volumes/create", r#"{"Name":"dockfly-web_y","DriverOptſ":{"device":"/etc"}}"#.into(), false),
+        ("POST", "/v1.47/networks/create", r#"{"NAME":"other-net"}"#.into(), false),
+        ("POST", "/v1.47/networks/dockfly/connect", r#"{"container":"dockfly-web-db-postgres-1"}"#.into(), false),
+        // Compose deletes networks by ID (the fake's IDs are the names).
+        ("DELETE", "/v1.47/networks/dockfly-web_default", String::new(), true),
+        ("DELETE", "/v1.47/networks/dockfly", String::new(), false),
+        ("POST", "/v1.47/swarm/init", "{}".into(), false),
+        ("POST", "/v1.47/system/df", String::new(), false),
+        ("POST", "/v1.47/build?networkmode=host", String::new(), false),
+    ];
+    for (method, path, body, ok) in cases {
+        match ok {
+            true => drop(e.allowed(method, path, &body).await),
+            false => drop(e.refused(method, path, &body).await),
+        }
+    }
+}
+
+#[tokio::test]
+async fn non_canonical_paths_are_refused() {
+    let e = setup(true).await;
+    for raw in ["/v1.44/containers/../exec", "/containers/x/%2e%2e/y", "//containers/json", "/v1.44/containers/mine/../../system/df"] {
+        let before = e.fake.requests().len();
+        let (code, answer) = call(e.addr, "GET", raw, "").await;
+        assert_eq!(code, 403, "{raw}: {answer}");
+        assert!(answer.contains("Dockfly: non-canonical path"), "{raw}: {answer}");
+        assert_eq!(e.fake.requests().len(), before, "{raw}: nothing reaches Docker, not even an inspection");
+    }
+}
+
+#[tokio::test]
+async fn body_over_4_mib_is_refused() {
+    let e = setup(true).await;
+    let over = " ".repeat((4 << 20) + 1);
+    for path in ["/v1.44/containers/create", "/v1.44/volumes/create", "/v1.44/networks/create"] {
+        let msg = e.refused("POST", path, &over).await;
+        assert_eq!(msg, "Dockfly: the request body is larger than 4 MiB", "{path}");
+    }
+    // Exactly 4 MiB is read.
+    let name = r#"{"Name":"dockfly-web_big"}"#;
+    let at = format!("{name}{}", " ".repeat((4 << 20) - name.len()));
+    e.allowed("POST", "/v1.44/volumes/create", &at).await;
+    assert!(e.fake.volume_exists("dockfly-web_big"));
+}
+
+/// Reads an answer's head, byte by byte, so that nothing after it is consumed.
+async fn read_head(s: &mut TcpStream) -> String {
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        let mut b = [0u8; 1];
+        if s.read(&mut b).await.unwrap() == 0 {
+            break;
+        }
+        head.push(b[0]);
+    }
+    String::from_utf8_lossy(&head).into_owned()
+}
+
+async fn upgrade(addr: SocketAddr, path: &str) -> (TcpStream, String) {
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    let head = format!(
+        "POST {path} HTTP/1.1\r\nHost: docker\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
+    );
+    s.write_all(head.as_bytes()).await.unwrap();
+    let head = read_head(&mut s).await;
+    (s, head)
+}
+
+/// A POST straight to the fake, around the proxy (another app's exec).
+async fn fake_post(fake: &FakeDocker, path: &str, body: &str) -> Value {
+    let io = tokio::net::UnixStream::connect(fake.socket_path()).await.unwrap();
+    let (mut send, conn) = hyper::client::conn::http1::handshake(TokioIo::new(io)).await.unwrap();
+    tokio::spawn(conn);
+    let req = Request::post(path)
+        .header("host", "docker")
+        .header("content-type", "application/json")
+        .body(Full::new(Bytes::from(body.to_string())))
+        .unwrap();
+    let resp = send.send_request(req).await.unwrap();
+    serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap()
+}
+
+#[tokio::test]
+async fn upgrades_are_checked_first() {
+    let e = setup(false).await;
+    // Another project's container: refused before anything but the proxy's own inspections.
+    let (_s, head) = upgrade(e.addr, "/v1.44/containers/dockfly/attach?stream=1&stdin=1&stdout=1").await;
+    assert!(head.starts_with("HTTP/1.1 403"), "attach: {head}");
+    assert_eq!(seen(&e.fake, "POST", "/containers/dockfly/attach"), 0);
+    let foreign = fake_post(&e.fake, "/containers/dockfly/exec", r#"{"Cmd":["sh"]}"#).await;
+    let foreign = foreign["Id"].as_str().unwrap().to_string();
+    let (_s, head) = upgrade(e.addr, &format!("/v1.44/exec/{foreign}/start")).await;
+    assert!(head.starts_with("HTTP/1.1 403"), "exec start: {head}");
+    assert_eq!(seen(&e.fake, "POST", &format!("/exec/{foreign}/start")), 0);
+
+    // Its own: the 101 and the raw stream pass both ways.
+    e.fake.set_exec_output(frame(1, b"out"));
+    let (code, answer) = call(e.addr, "POST", "/v1.44/containers/mine/exec", r#"{"AttachStdin":true,"AttachStdout":true,"Cmd":["cat"]}"#).await;
+    assert_eq!(code, 201, "{answer}");
+    let id = serde_json::from_str::<Value>(&answer).unwrap()["Id"].as_str().unwrap().to_string();
+    let (mut s, head) = upgrade(e.addr, &format!("/v1.44/exec/{id}/start")).await;
+    assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+    s.write_all(b"hello").await.unwrap();
+    s.shutdown().await.unwrap();
+    let mut out = Vec::new();
+    tokio::time::timeout(std::time::Duration::from_secs(10), s.read_to_end(&mut out)).await.expect("the stream ends").unwrap();
+    assert_eq!(out, frame(1, b"out"));
+    assert_eq!(e.fake.exec_stdin(), vec![b"hello".to_vec()]);
+}
