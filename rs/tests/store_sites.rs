@@ -252,3 +252,50 @@ async fn git_accounts() {
     // The app's installations go with it (ON DELETE CASCADE).
     assert!(s.get_git_connection(2).await.unwrap().is_none());
 }
+
+#[tokio::test]
+async fn supersede_ignores_other_sites_and_needs_the_kept_build() {
+    let (s, _d) = fresh().await;
+    let (mut a, mut b) = (site("a"), site("b"));
+    s.create_site(&mut a).await.unwrap();
+    s.create_site(&mut b).await.unwrap();
+    let mk = |site_id| Build { site_id, status: BUILD_QUEUED.into(), trigger: TRIGGER_PUSH.into(), ..Default::default() };
+    let (mut a1, mut a2, mut b1) = (mk(a.id), mk(a.id), mk(b.id));
+    for x in [&mut a1, &mut a2, &mut b1] {
+        s.create_build(x).await.unwrap();
+    }
+    assert_eq!(s.supersede_queued(a.id, a2.id).await.unwrap(), [a1.id]);
+    assert_eq!(s.get_build(b1.id).await.unwrap().unwrap().status, BUILD_QUEUED);
+    assert!(matches!(s.supersede_queued(a.id, 999).await, Err(sea_orm::DbErr::RecordNotFound(_))));
+}
+
+#[tokio::test]
+async fn deploy_hook_finds_the_right_site() {
+    let (s, _d) = fresh().await;
+    let (mut a, mut b) = (site("a"), site("b"));
+    s.create_site(&mut a).await.unwrap();
+    s.create_site(&mut b).await.unwrap();
+    s.set_site_deploy_hook(a.id, "tok-a").await.unwrap();
+    s.set_site_deploy_hook(b.id, "tok-b").await.unwrap();
+    assert_eq!(s.get_site_by_deploy_hook("tok-b").await.unwrap().unwrap().id, b.id);
+    assert_eq!(s.get_site_by_deploy_hook("tok-a").await.unwrap().unwrap().id, a.id);
+    assert!(s.get_site_by_deploy_hook("tok-c").await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn delete_site_removes_builds_and_deployments() {
+    let (s, _d) = fresh().await;
+    let (mut a, mut b) = (site("a"), site("b"));
+    s.create_site(&mut a).await.unwrap();
+    s.create_site(&mut b).await.unwrap();
+    for id in [a.id, b.id] {
+        let mut d = Deployment { site_id: id, source: SOURCE_UPLOAD.into(), ..Default::default() };
+        s.create_deployment(&mut d).await.unwrap();
+        let mut bu = Build { site_id: id, status: BUILD_QUEUED.into(), trigger: TRIGGER_PUSH.into(), ..Default::default() };
+        s.create_build(&mut bu).await.unwrap();
+    }
+    s.delete_site(a.id).await.unwrap();
+    assert!(s.list_deployments(a.id).await.unwrap().is_empty() && s.list_builds(a.id, 10).await.unwrap().is_empty());
+    assert_eq!((s.list_deployments(b.id).await.unwrap().len(), s.list_builds(b.id, 10).await.unwrap().len()), (1, 1));
+    assert!(s.delete_site(a.id).await.is_err());
+}
