@@ -587,6 +587,21 @@ async fn prune_keeps_the_latest_deployments() {
 }
 
 #[tokio::test]
+async fn a_failed_read_never_publishes_a_preview_as_production() {
+    let app = started(|_| {}).await;
+    create(&app, "s").await;
+    assert_eq!(upload_index(&app, 1, "v1").await, 1);
+    let mut d = Deployment { site_id: 1, preview: "p".into(), ..Default::default() };
+    app.state.store.create_deployment(&mut d).await.unwrap();
+    let db = app.state.store.db();
+    db.execute_unprepared("ALTER TABLE deployments RENAME TO gone").await.unwrap();
+    let failed = app.state.publish(1, d.id).await;
+    db.execute_unprepared("ALTER TABLE gone RENAME TO deployments").await.unwrap();
+    assert!(failed.is_err());
+    assert_eq!(app.state.store.get_site(1).await.unwrap().unwrap().active_deployment_id, Some(1));
+}
+
+#[tokio::test]
 async fn deployer_cannot_change_site_routing() {
     let app = started(|_| {}).await;
     assert_eq!(send(&app, Method::POST, "/api/access-lists", json!({"name": "office", "allow_ips": ["10.0.0.0/8"]})).await.0, 201);

@@ -148,8 +148,16 @@ Phase 3 (sites, git, builds; each one checked against the code):
   - The headers of a multipart part (with the boundary before them) may take 1 MiB; Go allows 10 MB.
     A long text before the first boundary is refused.
 - **Sites and builds:**
-  - The active deployment is never deleted, even when it is activated at the same moment (Go has
-    that race).
+  - The active deployment is never deleted, even when it is activated at the same moment, and a
+    deployment that a cleanup just deleted is never activated (Go has both races): the pointer moves
+    only if the deployment still exists, in the same statement.
+  - A database error while publishing a build fails the publication; it never falls through to
+    activating a preview deployment as production (Go does).
+  - Deleting a preview with a deployment that was activated as production keeps that one and
+    deletes the rest with their files (Go fails halfway). Deleting a preview's newest deployment
+    applies the configuration, so the preview is served from the one before it (Go leaves it on 503).
+  - A request whose client leaves is dropped at its next await point, where Go cancels its context;
+    work already spawned, such as a webhook sync, runs on.
   - A new build supersedes only the older queued builds of the same site and preview (Go also
     cancels newer ones), and with a full queue the build that was already waiting is kept.
   - Starting a build and saving its result are retried 5 times, 1 s apart. A build that still can't
@@ -172,7 +180,7 @@ Phase 3 (sites, git, builds; each one checked against the code):
     a valid header value becomes `/`; patterns can match non-ASCII literals; patterns the regex crate
     refuses are skipped; file names that are not UTF-8 can't be requested.
 
-Kept as in Go: every API request runs to its end even if the client leaves; a deploy hook token is
+Kept as in Go: a deploy hook token is
 looked up by equality in SQLite; `json_only` covers the webhooks, so a form posted to a deploy hook
 gets 415; a cancel or timeout during publishing leaves the site live while the build shows as
 canceled or failed; the OAuth result page's inline script is blocked by the panel's CSP (the popup

@@ -394,6 +394,12 @@ pub async fn sync_github_webhooks(st: &AppState, public_url: &str) -> Vec<String
     // In a task of its own: a secret that GitHub has and we did not save would void every push.
     let sync = tokio::spawn(async move {
         let _sync = WEBHOOK_SYNC.lock().await;
+        // A `PUT /settings` that ran meanwhile may have saved a newer URL: sync to the latest.
+        let public_url = match st.store.get_setting(SETTING_PUBLIC_URL).await {
+            Ok(url) if url.is_empty() => return Vec::new(),
+            Ok(url) => url,
+            Err(e) => return vec![e.to_string()],
+        };
         let apps = match st.store.list_github_apps().await {
             Ok(apps) => apps,
             Err(e) => return vec![e.to_string()],

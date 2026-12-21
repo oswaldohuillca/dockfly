@@ -23,17 +23,19 @@ impl Hooks for AppState {
     /// Activates a new deployment and cleans up the old ones.
     async fn publish(&self, site_id: i64, deployment_id: i64) -> anyhow::Result<()> {
         // A preview is never activated: its latest deployment is always served.
-        if let Ok(Some(dep)) = self.store.get_deployment(site_id, deployment_id).await
-            && !dep.preview.is_empty()
-        {
-            self.apply().await?;
-            let deps = self.store.preview_deployments(site_id, &dep.preview).await.unwrap_or_default();
-            self.prune(deps.into_iter().skip(KEEP_PREVIEW_DEPLOYMENTS)).await;
-            return Ok(());
+        // A read that fails must not turn a preview into the production site.
+        match self.store.get_deployment(site_id, deployment_id).await? {
+            Some(dep) if !dep.preview.is_empty() => {
+                self.apply().await?;
+                let deps = self.store.preview_deployments(site_id, &dep.preview).await.unwrap_or_default();
+                self.prune(deps.into_iter().skip(KEEP_PREVIEW_DEPLOYMENTS)).await;
+            }
+            _ => {
+                sites::activate(self, site_id, deployment_id).await?;
+                let deps = self.store.list_deployments(site_id).await.unwrap_or_default();
+                self.prune(deps.into_iter().skip(KEEP_DEPLOYMENTS)).await;
+            }
         }
-        sites::activate(self, site_id, deployment_id).await?;
-        let deps = self.store.list_deployments(site_id).await.unwrap_or_default();
-        self.prune(deps.into_iter().skip(KEEP_DEPLOYMENTS)).await;
         Ok(())
     }
 
