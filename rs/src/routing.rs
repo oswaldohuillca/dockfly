@@ -848,6 +848,23 @@ mod tests {
         );
     }
 
+    // The storage writes the deployments where the static server looks for them.
+    #[test]
+    fn static_routes_use_the_storage_layout() {
+        let mut s = base();
+        s.sites = vec![Site {
+            id: 12,
+            domains: strs(&["web.test"]),
+            active_deployment_id: Some(34),
+            ..Default::default()
+        }];
+        let storage = crate::pages::Storage::new(s.sites_dir.clone(), crate::pages::DEFAULT_LIMITS);
+        assert_eq!(
+            build(&s).static_routes["web.test"].dir,
+            Some(storage.deployment_dir(12, 34))
+        );
+    }
+
     // Previews are served from their own deployment with their site's SPA setting, only for
     // sites that have them on, and never instead of a site's own domain.
     #[test]

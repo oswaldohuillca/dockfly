@@ -6,6 +6,7 @@ use dockfly::api::{self, AppState};
 use dockfly::config::Config;
 use dockfly::serve::{HEADER_TIMEOUT, SHUTDOWN_GRACE, raise_nofile_limit, serve};
 use tokio::signal::unix::{SignalKind, signal};
+use tokio_util::sync::CancellationToken;
 
 #[tokio::main]
 async fn main() {
@@ -58,7 +59,7 @@ async fn run() -> Result<()> {
     let app = api::router(state.clone());
     tracing::info!(%listen, "dockfly listening");
     tracing::info!(listen = %state.config.static_addr, "static site server listening");
-    // The panel, the static server and the proxy drain at the same time.
+    // The panel and the proxy drain at the same time.
     let (stop, stopped) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
         shutdown().await;
@@ -67,13 +68,27 @@ async fn run() -> Result<()> {
     let wait = |mut rx: tokio::sync::watch::Receiver<bool>| async move {
         let _ = rx.wait_for(|s| *s).await;
     };
+    let drained = CancellationToken::new();
     let proxy = async {
         wait(stopped.clone()).await;
         state.stop_proxy().await;
+        drained.cancel();
+    };
+    // The proxy keeps accepting requests while it drains, and the sites' go through the static
+    // server: it stops after the proxy, in what is left of the same grace period.
+    let sites = async {
+        let deadline = async {
+            wait(stopped.clone()).await;
+            tokio::time::sleep(SHUTDOWN_GRACE).await;
+        };
+        tokio::select! {
+            _ = state.serve_static(static_listener, drained.cancelled()) => {}
+            _ = deadline => {}
+        }
     };
     tokio::join!(
         serve(listener, app, wait(stopped.clone()), HEADER_TIMEOUT, SHUTDOWN_GRACE),
-        state.serve_static(static_listener, wait(stopped.clone())),
+        sites,
         proxy,
     );
     // Checkpoints the WAL, like Go's deferred Close.

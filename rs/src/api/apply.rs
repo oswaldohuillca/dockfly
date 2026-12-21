@@ -82,6 +82,8 @@ impl AppState {
         // Snapshot under the lock: the last apply to finish has seen every change before it.
         let _lock = self.apply_lock.lock().await;
         let snap = self.snapshot().await?;
+        // The last read that can fail: from the first swap on, everything is published.
+        let dns_providers = self.store.list_dns_providers().await?;
         let plan = routing::build(&snap);
         let table = RouteTable::build(&plan.dynamic);
         let wanted = table.cert_requests.clone();
@@ -96,7 +98,7 @@ impl AppState {
         }
 
         let mut envs = BTreeMap::new();
-        for p in self.store.list_dns_providers().await? {
+        for p in dns_providers {
             let env = self.secrets.open(&p.env_enc).ok().and_then(|raw| serde_json::from_slice(&raw).ok());
             if env.is_none() {
                 tracing::warn!(provider = %p.provider, "the DNS provider's stored credentials can't be decrypted: save them again");
@@ -197,7 +199,7 @@ impl AppState {
     /// must stop the startup.
     pub async fn bind_static(&self) -> Result<TcpListener> {
         let addr = &self.config.static_addr;
-        TcpListener::bind(server::listen_addr(addr))
+        server::bind(&server::listen_addr(addr))
             .await
             .with_context(|| format!("listening on {addr} (DOCKFLY_STATIC_ADDR)"))
     }

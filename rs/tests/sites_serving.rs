@@ -5,11 +5,13 @@ mod common;
 use std::net::TcpListener;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use dockfly::api::AppState;
 use dockfly::api::proxy_hosts::{OWNER_PROXY_HOST, OWNER_REDIRECT, OWNER_SITE, check_domains};
+use dockfly::config::Config;
 use dockfly::store::{
-    Deployment, LOCATION_ACCESS_LIST, LOCATION_ACCESS_PUBLIC, ProxyHost, ProxyLocation, RedirectHost, SETTING_PREVIEW_DOMAIN, Site,
+    AccessList, Deployment, DnsProvider, LOCATION_ACCESS_LIST, LOCATION_ACCESS_PUBLIC, ProxyHost, ProxyLocation, RedirectHost, SETTING_PREVIEW_DOMAIN, Site,
 };
 use reqwest::header::{HOST, LOCATION};
 use reqwest::{Method, Response};
@@ -54,13 +56,13 @@ fn site(name: &str) -> Site {
 }
 
 /// Writes a deployment whose index.html is `text`, without activating it.
-async fn deploy(app: &common::TestApp, site: i64, preview: &str, text: &str) -> i64 {
+async fn deploy(st: &AppState, site: i64, preview: &str, text: &str) -> i64 {
     let mut d = Deployment { site_id: site, preview: preview.into(), ..Default::default() };
-    app.state.store.create_deployment(&mut d).await.unwrap();
-    let mut staging = app.state.pages.new_staging(site).unwrap();
+    st.store.create_deployment(&mut d).await.unwrap();
+    let mut staging = st.pages.new_staging(site).unwrap();
     staging.add("index.html", &mut text.as_bytes()).unwrap();
     staging.finish().unwrap();
-    app.state.pages.commit(staging, site, d.id).unwrap();
+    st.pages.commit(staging, site, d.id).unwrap();
     d.id
 }
 
@@ -112,13 +114,13 @@ async fn only_the_active_deployment_and_the_newest_preview_are_served() {
     let (mut a, mut b) = (Site { previews: true, ..site("a") }, site("b"));
     st.store.create_site(&mut a).await.unwrap();
     st.store.create_site(&mut b).await.unwrap();
-    let v1 = deploy(&app, a.id, "", "a v1").await;
-    let v2 = deploy(&app, a.id, "", "a v2").await;
-    let other = deploy(&app, b.id, "", "b v1").await;
-    deploy(&app, a.id, "x", "a preview old").await;
-    deploy(&app, a.id, "x", "a preview new").await;
+    let v1 = deploy(st, a.id, "", "a v1").await;
+    let v2 = deploy(st, a.id, "", "a v2").await;
+    let other = deploy(st, b.id, "", "b v1").await;
+    deploy(st, a.id, "x", "a preview old").await;
+    deploy(st, a.id, "x", "a preview new").await;
     // Site b has previews off: its preview exists on disk but is not published.
-    deploy(&app, b.id, "x", "b preview").await;
+    deploy(st, b.id, "x", "b preview").await;
     // An upload in progress.
     let mut staging = st.pages.new_staging(a.id).unwrap();
     staging.add("index.html", &mut "unfinished".as_bytes()).unwrap();
@@ -181,7 +183,7 @@ async fn site_locations_reach_their_backend() {
         ..site("web")
     };
     app.state.store.create_site(&mut s).await.unwrap();
-    let id = deploy(&app, s.id, "", "front").await;
+    let id = deploy(&app.state, s.id, "", "front").await;
     app.state.store.set_active_deployment(s.id, Some(id)).await.unwrap();
     app.state.apply().await.unwrap();
     assert_eq!(page(app.http_port, "web.test", "/").await, (200, "front".into()));
@@ -255,22 +257,26 @@ async fn access_list_used_by_a_site_cannot_be_deleted() {
     assert_eq!(send(&app, Method::DELETE, "/api/access-lists/1", Value::Null).await.0, 204);
 }
 
-/// The real binary with the proxy off, killed on drop.
+/// The real binary, killed on drop.
 struct Binary(Child);
 
 impl Binary {
-    fn start(data: &Path, static_addr: &str) -> Binary {
+    fn start(data: &Path, env: &[(&str, &str)]) -> Binary {
         let child = Command::new(env!("CARGO_BIN_EXE_dockfly"))
             .env_clear()
             .env("DOCKFLY_DATA_DIR", data)
-            .env("DOCKFLY_PROXY", "off")
             .env("DOCKFLY_LISTEN", "127.0.0.1:0")
-            .env("DOCKFLY_STATIC_ADDR", static_addr)
+            .envs(env.iter().copied())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
         Binary(child)
+    }
+
+    fn terminate(&self) {
+        // SAFETY: a plain signal to a child that has not been waited for.
+        assert_eq!(unsafe { libc::kill(self.0.id() as i32, libc::SIGTERM) }, 0);
     }
 
     /// The exit code and the log, waiting up to 15 seconds.
@@ -293,25 +299,30 @@ impl Drop for Binary {
     }
 }
 
+/// Waits until a local port accepts connections (or stops accepting them).
+async fn wait_listening(port: u16, listening: bool) {
+    for _ in 0..600 {
+        if tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok() == listening {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("port {port}: listening is not {listening}");
+}
+
 #[tokio::test]
 async fn static_server_runs_without_the_proxy() {
     let dir = tempfile::tempdir().unwrap();
     common::copy_dir(Path::new(SITES_FIXTURE), dir.path());
     let port = common::free_port();
-    let dockfly = Binary::start(dir.path(), &format!("127.0.0.1:{port}"));
-    for _ in 0..200 {
-        if tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    let dockfly = Binary::start(dir.path(), &[("DOCKFLY_PROXY", "off"), ("DOCKFLY_STATIC_ADDR", &format!("127.0.0.1:{port}"))]);
+    wait_listening(port, true).await;
     let (code, body) = page(port, "docs.example.com", "/").await;
     assert_eq!((code, body.contains("docs v1")), (200, true), "{body}");
     assert!(!dir.path().join("sites/1/.staging-leftover").exists());
 
     // SIGTERM stops it like the panel, closing the database.
-    // SAFETY: a plain signal to a child that has not been waited for.
-    assert_eq!(unsafe { libc::kill(dockfly.0.id() as i32, libc::SIGTERM) }, 0);
+    dockfly.terminate();
     let (code, log) = dockfly.finish().await;
     assert_eq!(code, Some(0), "{log}");
     assert!(log.contains("dockfly stopped"), "{log}");
@@ -322,7 +333,85 @@ async fn static_bind_failure_stops_startup() {
     let taken = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = taken.local_addr().unwrap().to_string();
     let dir = tempfile::tempdir().unwrap();
-    let (code, log) = Binary::start(dir.path(), &addr).finish().await;
+    let (code, log) = Binary::start(dir.path(), &[("DOCKFLY_PROXY", "off"), ("DOCKFLY_STATIC_ADDR", &addr)]).finish().await;
     assert_eq!(code, Some(1), "{log}");
     assert!(log.contains("exited with an error") && log.contains(&addr), "{log}");
+}
+
+#[tokio::test]
+async fn sites_answer_while_the_proxy_drains() {
+    dockfly::install_crypto_provider();
+    // An upstream that takes the request and never answers.
+    let slow = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config { data_dir: dir.path().into(), database_path: dir.path().join("dockfly.db"), ..Default::default() };
+    let st = AppState::open(config).await.unwrap();
+    let mut web = site("web");
+    st.store.create_site(&mut web).await.unwrap();
+    let id = deploy(&st, web.id, "", "front").await;
+    st.store.set_active_deployment(web.id, Some(id)).await.unwrap();
+    let mut host = ProxyHost {
+        domains: vec!["slow.test".into()],
+        forward_scheme: "http".into(),
+        forward_host: "127.0.0.1".into(),
+        forward_port: slow.local_addr().unwrap().port().into(),
+        enabled: true,
+        ..Default::default()
+    };
+    st.store.create_proxy_host(&mut host).await.unwrap();
+    st.store.db().clone().close().await.unwrap();
+
+    let [panel, http, https, sites] = std::array::from_fn(|_| common::free_port());
+    let addr = |port: u16| format!("127.0.0.1:{port}");
+    let dockfly = Binary::start(
+        dir.path(),
+        &[
+            ("DOCKFLY_LISTEN", &addr(panel)),
+            ("DOCKFLY_HTTP_ADDR", &addr(http)),
+            ("DOCKFLY_HTTPS_ADDR", &addr(https)),
+            ("DOCKFLY_STATIC_ADDR", &addr(sites)),
+        ],
+    );
+    wait_listening(http, true).await;
+    assert_eq!(page(http, "web.test", "/").await, (200, "front".into()));
+    let pending = tokio::spawn(async move { client().get(format!("http://127.0.0.1:{http}/")).header(HOST, "slow.test").send().await });
+    let _in_flight = slow.accept().await.unwrap();
+
+    let stopped = Instant::now();
+    dockfly.terminate();
+    // The panel closing its port shows that the signal was handled.
+    wait_listening(panel, false).await;
+    for _ in 0..3 {
+        assert_eq!(page(http, "web.test", "/").await, (200, "front".into()));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let (code, log) = dockfly.finish().await;
+    assert_eq!(code, Some(0), "{log}");
+    assert!(stopped.elapsed() < Duration::from_secs(10), "{:?}", stopped.elapsed());
+    pending.abort();
+}
+
+#[tokio::test]
+async fn preview_of_a_protected_site_needs_its_list() {
+    let app = common::start_from_dir(Path::new(SITES_FIXTURE), |c| c.proxy = true).await;
+    let (st, host) = (&app.state, "feature-login--blog.previews.example.com");
+    // The fixture's password, without its address restriction.
+    let users = st.store.get_access_list(1).await.unwrap().unwrap().users;
+    let mut list = AccessList { name: "blog".into(), users, ..Default::default() };
+    st.store.create_access_list(&mut list).await.unwrap();
+    let blog = st.store.get_site(4).await.unwrap().unwrap();
+    st.store.update_site(&Site { access_list_id: Some(list.id), ..blog }).await.unwrap();
+    st.apply().await.unwrap();
+    assert_eq!(visit(app.http_port, host, "/", false).await.status(), 401);
+    let r = visit(app.http_port, host, "/", true).await;
+    assert_eq!(r.status(), 200);
+    assert!(r.text().await.unwrap().contains("fixture feature/login"));
+
+    // With a certificate for the preview wildcard, plain HTTP only redirects.
+    let mut dns = DnsProvider { provider: "duckdns".into(), zones: vec!["previews.example.com".into()], ..Default::default() };
+    st.store.create_dns_provider(&mut dns).await.unwrap();
+    st.apply().await.unwrap();
+    let r = visit(app.http_port, host, "/", false).await;
+    assert_eq!(r.status(), 301);
+    assert!(r.headers()[LOCATION].to_str().unwrap().starts_with(&format!("https://{host}")), "{r:?}");
 }
