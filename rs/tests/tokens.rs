@@ -1,6 +1,5 @@
 mod common;
 
-use axum::routing::post;
 use reqwest::{Client, Method, StatusCode};
 use sea_orm::{ConnectionTrait, Database};
 use serde_json::{Value, json};
@@ -27,8 +26,7 @@ async fn send(c: &Client, app: &common::TestApp, m: Method, path: &str, body: &s
 
 #[tokio::test]
 async fn api_tokens() {
-    let authed = axum::Router::new().route("/sites/{id}/builds", post(|| async { "{}" }));
-    let app = common::start_with_authed_routes(axum::Router::new(), authed).await;
+    let app = common::start().await;
     let admin = anon();
     send(&admin, &app, Method::POST, "/api/setup", ADMIN, None).await;
     let site = r#"{"name":"web","domains":["web.test"]}"#;
@@ -62,7 +60,9 @@ async fn api_tokens() {
         async move { send(&cli, app, m, p, b, Some(&bearer)).await }
     };
     assert_eq!(go(Method::GET, "/api/sites/1", "").await.0, StatusCode::OK);
-    assert_eq!(go(Method::POST, "/api/sites/1/builds", "").await.0, StatusCode::OK);
+    // Allowed, although the site has no repository to build.
+    let (code, b) = go(Method::POST, "/api/sites/1/builds", "").await;
+    assert_eq!((code, &b["code"]), (StatusCode::BAD_REQUEST, &json!("site_not_linked")));
     // A deploy token touches neither the admin side, nor the account, nor other tokens.
     assert_eq!(go(Method::POST, "/api/proxy-hosts", "{}").await.0, StatusCode::FORBIDDEN);
     let (code, b) = go(Method::POST, "/api/tokens", r#"{"name":"x","role":"admin"}"#).await;
@@ -84,7 +84,7 @@ async fn api_tokens() {
     assert_eq!((code, &b["code"]), (StatusCode::FORBIDDEN, &json!("token_role_too_high")));
     let (_, vt) = send(&viewer, &app, Method::POST, "/api/tokens", r#"{"name":"ci","role":"deployer"}"#, None).await;
     let vb = format!("Bearer {}", vt["token"].as_str().unwrap());
-    assert_eq!(send(&cli, &app, Method::POST, "/api/sites/1/builds", "", Some(&vb)).await.0, StatusCode::OK);
+    assert_eq!(send(&cli, &app, Method::POST, "/api/sites/1/builds", "", Some(&vb)).await.0, StatusCode::BAD_REQUEST);
     send(&admin, &app, Method::PUT, "/api/users/2", r#"{"name":"Mira","role":"viewer"}"#, None).await;
     assert_eq!(send(&cli, &app, Method::POST, "/api/sites/1/builds", "", Some(&vb)).await.0, StatusCode::FORBIDDEN);
 
