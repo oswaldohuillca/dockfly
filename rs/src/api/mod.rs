@@ -2,10 +2,14 @@
 
 pub mod access_lists;
 pub mod account;
+pub mod app_jobs;
 pub mod apply;
+pub mod apps;
 pub mod auth_layer;
 pub mod builds;
 pub mod certificates;
+pub mod db_backups;
+pub mod docker;
 pub mod domains;
 pub mod errors;
 pub mod git;
@@ -31,18 +35,22 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use axum::Router;
 use axum::middleware::{from_fn, from_fn_with_state};
 use axum::handler::Handler;
 use axum::routing::{MethodRouter, any, delete, get, post, put};
+use futures_util::FutureExt;
 use tokio::sync::watch;
 use tower_http::catch_panic::CatchPanicLayer;
 
 use rate_limit::{Failures, RateLimit};
 
 use crate::auth::Signer;
+use crate::build_container::{BuildLimits, DockerBuild};
 use crate::builder;
+use crate::dbbackup;
+use crate::egress;
 use crate::gitauth;
 use crate::pages;
 use crate::config::Config;
@@ -94,6 +102,13 @@ pub struct AppState {
     pub git: Arc<gitauth::Resolver>,
     pub builds: Arc<builder::Manager>,
     pub oauth_states: Arc<oauth::StateStore>,
+    /// The local Docker: set when the socket exists or is `tcp://`, as Go.
+    pub docker: Option<crate::docker::Docker>,
+    pub apps: Arc<crate::apps::Manager>,
+    /// Database backups; only with Docker.
+    pub db_backups: Option<Arc<dbbackup::Manager>>,
+    /// The image Dockfly's container runs; `None` outside Docker.
+    pub self_image: Option<String>,
 }
 
 impl AppState {
@@ -105,6 +120,57 @@ impl AppState {
         let secrets = Arc::new(secrets::SecretBox::load_or_create(&config.data_dir.join("encryption.key"))?);
         let pages = Arc::new(pages::Storage::new(config.data_dir.join("sites"), pages::DEFAULT_LIMITS));
         let git = Arc::new(gitauth::Resolver::new(store.clone(), secrets.clone()));
+        // Docker: the mounted socket or, behind a socket proxy, DOCKFLY_DOCKER_SOCKET=tcp://socket-proxy:2375.
+        let docker = crate::docker::Docker::connect(&config.docker_socket)
+            .inspect_err(|_| {
+                tracing::warn!(socket = %config.docker_socket, "Docker socket not available: containers cannot be listed")
+            })
+            .ok();
+        let me = match &docker {
+            Some(d) => d.self_info().await,
+            None => None,
+        };
+        // Builds reach the internet only through a proxy that blocks internal addresses (cloud
+        // metadata, the host, the local network). Before the builder, as Go.
+        let mut limits = BuildLimits { memory_mb: config.build_memory_mb, cpus: config.build_cpus, network: None, egress_proxy: None };
+        if let Some(d) = &docker
+            && !config.build_egress_open
+        {
+            let proxy = match &me {
+                Some(me) => egress::start(d, &me.image).await,
+                None => Err(anyhow!("Dockfly is not running in a container")),
+            };
+            match proxy {
+                Ok(url) => (limits.network, limits.egress_proxy) = (Some(egress::NETWORK.into()), Some(url)),
+                Err(e) => tracing::warn!(reason = %format!("{e:#}"), "builds will have unrestricted network access"),
+            }
+        }
+        let container = docker.clone().map(|d| Arc::new(DockerBuild::new(d, limits)) as Arc<dyn builder::ContainerBuild>);
+        let apps = Arc::new(crate::apps::Manager::new(crate::apps::Config {
+            store: store.clone(),
+            docker: docker.clone(),
+            secrets: secrets.clone(),
+            providers: git.clone(),
+            log_dir: config.data_dir.join("builds"),
+            network: config.docker_network.clone(),
+            // Set at startup, when Dockfly runs in Docker and the proxy is on.
+            compose_proxy: None,
+            self_container: String::new(),
+            host_docker_socket: config.host_docker_socket.clone(),
+        }));
+        let db_backups = docker.as_ref().map(|_| {
+            let for_app = apps.clone();
+            let (st, sec, dir) = (store.clone(), secrets.clone(), config.data_dir.clone());
+            Arc::new(dbbackup::Manager::new(
+                store.clone(),
+                Arc::new(move |app: &crate::store::App| for_app.docker_for(app)),
+                Arc::new(move || {
+                    let (st, sec, dir) = (st.clone(), sec.clone(), dir.clone());
+                    async move { db_backups::backup_storage(&st, &sec, &dir).await }.boxed()
+                }),
+                config.data_dir.join("tmp"),
+            ))
+        });
         let builds = Arc::new(builder::Manager::new(builder::BuilderConfig {
             store: store.clone(),
             secrets: secrets.clone(),
@@ -113,7 +179,7 @@ impl AppState {
             log_dir: config.data_dir.join("builds"),
             timeout: config.build_timeout,
             concurrency: config.build_concurrency,
-            container: None,
+            container,
         }));
         Ok(AppState {
             store,
@@ -124,6 +190,10 @@ impl AppState {
             git,
             builds,
             oauth_states: Arc::default(),
+            docker,
+            apps,
+            db_backups,
+            self_image: me.map(|me| me.image),
             shared: ProxyShared {
                 table: Arc::default(),
                 certs: Arc::new(CertStore::new()),
@@ -194,8 +264,7 @@ pub fn router_with_authed(state: AppState, extra: Router<AppState>, authed_extra
     let authed = authed
         .route("/proxy-hosts/{id}", put(proxy_hosts::update).delete(proxy_hosts::remove))
         .route("/redirects/{id}", put(redirects::update).delete(redirects::remove))
-        .route("/access-lists/{id}", put(access_lists::update).delete(access_lists::remove))
-        .route("/docker/containers", get(proxy_hosts::containers));
+        .route("/access-lists/{id}", put(access_lists::update).delete(access_lists::remove));
     // Certificates, DNS providers and streams.
     let authed = collection(authed, "/dns-providers", get(certificates::list_dns_providers).put(certificates::save_dns_provider));
     let authed = collection(authed, "/custom-certificates", get(certificates::list_custom).post(certificates::upload_custom));
@@ -212,6 +281,10 @@ pub fn router_with_authed(state: AppState, extra: Router<AppState>, authed_extra
         .merge(git::routes())
         .merge(oauth::routes())
         .merge(builds::routes())
+        .merge(apps::routes())
+        .merge(app_jobs::routes())
+        .merge(db_backups::routes())
+        .merge(docker::routes())
         .route("/status", get(apply::status))
         .route("/auth/me", get(session::me))
         .route("/auth/password", put(account::change_password.layer(account_limit.clone())))

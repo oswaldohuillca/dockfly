@@ -1,6 +1,7 @@
 // Shared by the integration tests; each test binary uses a different subset.
 #![allow(dead_code)]
 
+pub mod fake_docker;
 pub mod fake_git;
 
 use std::net::SocketAddr;
@@ -76,6 +77,12 @@ pub async fn start() -> TestApp {
     start_with(|_| {}, axum::Router::new(), axum::Router::new(), false, |_| {}).await
 }
 
+/// Same, with Docker played by `docker`.
+pub async fn start_with_docker(docker: &fake_docker::FakeDocker) -> TestApp {
+    let socket = docker.socket();
+    start_configured(|c| c.docker_socket = socket).await
+}
+
 /// Same, with the config changed by `f`. With `proxy = true` the proxy listens on free ports.
 pub async fn start_configured(f: impl FnOnce(&mut Config)) -> TestApp {
     start_with(|_| {}, axum::Router::new(), axum::Router::new(), false, f).await
@@ -146,6 +153,8 @@ async fn start_with(
         database_path: dir.path().join("dockfly.db"),
         listen: "127.0.0.1:0".parse().unwrap(),
         proxy: false,
+        // No Docker unless a test brings the fake one: never the machine's.
+        docker_socket: dir.path().join("no-docker.sock").display().to_string(),
         ..Default::default()
     };
     let (mut http_port, mut https_port) = (free_port(), free_port());
