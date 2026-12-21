@@ -233,7 +233,8 @@ pub fn router_with_authed(state: AppState, extra: Router<AppState>, authed_extra
         .method_not_allowed_fallback(middleware::method_not_allowed)
         .layer(from_fn(middleware::json_only))
         .layer(from_fn(middleware::cross_origin))
-        .layer(from_fn(middleware::no_cache));
+        .layer(from_fn(middleware::no_cache))
+        .layer(from_fn(middleware::run_to_the_end));
 
     let trusted = Arc::new(state.config.trusted_proxies.clone());
     Router::new()

@@ -28,8 +28,6 @@ async fn send(c: &Client, app: &common::TestApp, m: Method, path: &str, body: &s
 /// Stand-ins for routes later tasks add.
 fn authed_routes() -> axum::Router<dockfly::api::AppState> {
     axum::Router::new()
-        .route("/sites", get(|| async { "[]" }).post(|| async { "{}" }))
-        .route("/sites/{id}", get(|| async { "{}" }).put(|| async { "{}" }))
         .route("/backup", get(|| async { "{}" }))
         .route("/sites/{id}/builds", put(|| async { "{}" }).post(|| async { "{}" }))
 }
@@ -99,7 +97,7 @@ async fn users_and_roles() {
             assert_eq!(code, want, "{name} {m} {p}: {resp}");
         }
     };
-    check("deployer", &dev, Method::POST, "/api/sites", r#"{"name":"web"}"#, StatusCode::OK).await;
+    check("deployer", &dev, Method::POST, "/api/sites", r#"{"name":"web","domains":["web.test"]}"#, StatusCode::CREATED).await;
     check("deployer", &dev, Method::GET, "/api/proxy-hosts", "", StatusCode::OK).await;
     check("deployer", &dev, Method::POST, "/api/proxy-hosts", "{}", StatusCode::FORBIDDEN).await;
     check("deployer", &dev, Method::GET, "/api/users", "", StatusCode::FORBIDDEN).await;

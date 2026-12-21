@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use sea_orm::sea_query::{Expr, ExprTrait};
-use sea_orm::{ActiveModelTrait, ColumnTrait, DbErr, EntityTrait, QueryFilter, QueryOrder, Set};
+use sea_orm::{ActiveModelTrait, ColumnTrait, DbErr, EntityTrait, QueryFilter, QueryOrder, QuerySelect, QueryTrait, Set};
 use serde::{Deserialize, Serialize};
 
 use super::go_time::GoTime;
@@ -233,10 +233,11 @@ impl Store {
         Ok(())
     }
 
-    /// Saves the editable configuration and stamps `updated_at` (the argument is not changed). The active deployment is only
+    /// Saves the editable configuration and stamps `updated_at`. The active deployment is only
     /// changed by `set_active_deployment` and the git columns by `update_site_git`, so an
     /// edit cannot clobber either.
-    pub async fn update_site(&self, s: &Site) -> Result<(), DbErr> {
+    pub async fn update_site(&self, s: &mut Site) -> Result<(), DbErr> {
+        s.updated_at = GoTime::now();
         let a = site::ActiveModel {
             name: Set(s.name.clone()),
             domains: Set(enc(&s.domains)),
@@ -247,7 +248,7 @@ impl Store {
             previews: Set(s.previews),
             access_list_id: Set(s.access_list_id),
             locations: Set(enc(&s.locations)),
-            updated_at: Set(GoTime::now()),
+            updated_at: Set(s.updated_at),
             ..Default::default()
         };
         let res = site::Entity::update_many().set(a).filter(site::Column::Id.eq(s.id)).exec(&self.db).await?;
@@ -347,8 +348,12 @@ impl Store {
         Ok(())
     }
 
+    /// Never deletes the active one, which counts as not found. The condition goes in the statement
+    /// itself, so that a simultaneous activation can't slip in between.
     pub async fn delete_deployment(&self, site_id: i64, id: i64) -> Result<(), DbErr> {
+        let active = site::Entity::find().filter(site::Column::ActiveDeploymentId.eq(id)).select_only().column(site::Column::Id);
         let res = deployment::Entity::delete_many()
+            .filter(Expr::exists(active.into_query()).not())
             .filter(deployment::Column::Id.eq(id))
             .filter(deployment::Column::SiteId.eq(site_id))
             .exec(&self.db)

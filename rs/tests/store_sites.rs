@@ -47,9 +47,10 @@ async fn update_site_keeps_git_config() {
 
     let created = text(&s, "SELECT created_at FROM sites").await;
     // Editing the site from the form (no git fields) must not wipe them.
-    let edit = Site { id: st.id, name: "web-2".into(), domains: vec!["web.com".into()], ..Default::default() };
-    s.update_site(&edit).await.unwrap();
+    let mut edit = Site { id: st.id, name: "web-2".into(), domains: vec!["web.com".into()], ..Default::default() };
+    s.update_site(&mut edit).await.unwrap();
     let got = s.get_site(st.id).await.unwrap().unwrap();
+    assert_eq!(got.updated_at, edit.updated_at);
     assert_eq!(got.name, "web-2");
     assert_eq!(text(&s, "SELECT created_at FROM sites").await, created);
     assert_eq!(got.git.repo, "oswa/web");
@@ -208,6 +209,11 @@ async fn deployments_and_previews() {
     assert_eq!(s.preview_deployments(4, "feature-login").await.unwrap().len(), 1);
     assert!(s.get_deployment(1, 4).await.unwrap().is_none());
     assert_eq!(s.get_deployment(4, 4).await.unwrap().unwrap().commit_sha.len(), 40);
+    // Never the active one, even if it was activated a moment ago.
+    s.set_active_deployment(4, Some(5)).await.unwrap();
+    assert!(matches!(s.delete_deployment(4, 5).await, Err(sea_orm::DbErr::RecordNotFound(_))));
+    assert!(s.get_deployment(4, 5).await.unwrap().is_some());
+    s.set_active_deployment(4, Some(4)).await.unwrap();
     s.delete_deployment(4, 5).await.unwrap();
     assert!(s.delete_deployment(4, 5).await.is_err());
 }
