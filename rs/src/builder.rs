@@ -1,7 +1,7 @@
 //! The build queue and publishing (Go's `internal/builder`).
 //!
-//! Docker-free in this phase: a site with no install and no build command is published
-//! straight from the repository. Phase 4 passes a `ContainerBuild` for the rest.
+//! A site with no install and no build command is published straight from the repository; the
+//! others are built by the `ContainerBuild` (Docker).
 
 use std::collections::BTreeMap;
 use std::collections::hash_map::{Entry, HashMap};
@@ -18,7 +18,7 @@ use flate2::bufread::MultiGzDecoder;
 use futures_util::future::join_all;
 use futures_util::{FutureExt, StreamExt, TryStreamExt};
 use sea_orm::DbErr;
-use tokio::sync::{Mutex as AsyncMutex, mpsc};
+use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
 use tokio_util::io::{StreamReader, SyncIoBridge};
 use tokio_util::sync::CancellationToken;
 
@@ -54,7 +54,9 @@ pub trait Hooks: Send + Sync {
 pub trait ContainerBuild: Send + Sync {
     /// Cleans up what a previous run left behind.
     async fn recover(&self);
-    async fn build(&self, job: ContainerJob<'_>) -> anyhow::Result<()>;
+    /// Returns the staging folder with the output. On an error it drops the folder itself, off the
+    /// async threads (deleting it blocks).
+    async fn build(&self, job: ContainerJob<'_>) -> anyhow::Result<Staging>;
     async fn clear_cache(&self, site_id: i64) -> anyhow::Result<()>;
 }
 
@@ -65,7 +67,7 @@ pub struct ContainerJob<'a> {
     pub commit: &'a Commit,
     pub provider: &'a dyn Provider,
     pub env: BTreeMap<String, String>,
-    pub staging: &'a mut Staging,
+    pub staging: Staging,
     pub log: &'a mut CappedWriter,
     /// The user canceled the build or its time ran out. The builder waits for `build` to return,
     /// so that it can clean up: it must stop soon after this fires.
@@ -113,7 +115,7 @@ pub struct BuilderConfig {
     pub log_dir: PathBuf,
     pub timeout: Duration,
     pub concurrency: usize,
-    /// `None` until phase 4.
+    /// The builds with commands; `None` without Docker.
     pub container: Option<Arc<dyn ContainerBuild>>,
 }
 
@@ -124,6 +126,10 @@ pub struct Manager {
     waiting: AsyncMutex<mpsc::Receiver<i64>>,
     /// What stops each running build.
     running: Mutex<HashMap<i64, CancellationToken>>,
+    /// Stops the queue and interrupts the running builds, at shutdown.
+    shutdown: CancellationToken,
+    /// How many builds the workers are running.
+    active: watch::Sender<usize>,
 }
 
 /// Logs are informational: like Go, a full disk does not fail the build.
@@ -134,7 +140,24 @@ macro_rules! say {
 impl Manager {
     pub fn new(config: BuilderConfig) -> Manager {
         let (queue, waiting) = mpsc::channel(QUEUE_SIZE);
-        Manager { config, queue, waiting: AsyncMutex::new(waiting), running: Mutex::default() }
+        Manager {
+            config,
+            queue,
+            waiting: AsyncMutex::new(waiting),
+            running: Mutex::default(),
+            shutdown: CancellationToken::new(),
+            active: watch::Sender::new(0),
+        }
+    }
+
+    /// Stops the queue and waits for the running builds, which end as interrupted (failed, as in
+    /// Go). Those left in the queue are picked up again at the next start.
+    pub async fn shutdown(&self) {
+        self.shutdown.cancel();
+        for canceled in self.running.lock().unwrap().values() {
+            canceled.cancel();
+        }
+        let _ = self.active.subscribe().wait_for(|n| *n == 0).await;
     }
 
     /// Runs the queue until the process ends. First it recovers the state left by a restart:
@@ -170,19 +193,32 @@ impl Manager {
 
     async fn work(self: &Arc<Self>, hooks: &Arc<dyn Hooks>) {
         loop {
-            let Some(id) = self.waiting.lock().await.recv().await else { return };
+            let next = tokio::select! {
+                biased;
+                () = self.shutdown.cancelled() => None,
+                id = async { self.waiting.lock().await.recv().await } => id,
+            };
+            let Some(id) = next else { return };
             let canceled = CancellationToken::new();
             match self.running.lock().unwrap().entry(id) {
                 // Enqueued during the recovery, which also found it in the database.
                 Entry::Occupied(_) => continue,
                 Entry::Vacant(e) => e.insert(canceled.clone()),
             };
+            // Counted before the check, so that `shutdown` either waits for it or it does not start.
+            self.active.send_modify(|n| *n += 1);
+            if self.shutdown.is_cancelled() {
+                self.running.lock().unwrap().remove(&id);
+                self.active.send_modify(|n| *n -= 1);
+                return;
+            }
             // In a task of its own, so that a panic in a hook does not take the worker with it.
             if let Err(e) = tokio::spawn(self.clone().run_build(id, hooks.clone(), canceled)).await {
                 tracing::error!(build = id, "the build crashed: {e}");
                 finish(&self.config.store, id, store::BUILD_FAILED, "internal error", None).await;
             }
             self.running.lock().unwrap().remove(&id);
+            self.active.send_modify(|n| *n -= 1);
         }
     }
 
@@ -255,8 +291,9 @@ impl Manager {
             Err(e) => return fail(format!("could not start the build: {e}")).await,
         }
         // A build can write GiBs, so it does not start if the disk is nearly full.
-        // shortcut: only looks at the filesystem of the logs (/data); phase 4's containers may
-        // write to another disk, which needs its own check.
+        // shortcut: only looks at the filesystem holding the logs (/data); it does not cover
+        // /var/lib/docker on another disk. Move to a per-layer quota (StorageOpt) once Docker's
+        // storage driver supports it (overlay2+xfs/pquota, btrfs…).
         if let Ok(fs) = rustix::fs::statvfs(&self.config.log_dir) {
             let free = fs.f_bavail.saturating_mul(fs.f_frsize);
             if free < MIN_BUILD_FREE_BYTES {
@@ -276,9 +313,16 @@ impl Manager {
         };
 
         let start = Instant::now();
-        // Fires on a cancel and on the timeout.
+        // Fires on a cancel (also the one `shutdown` sends) and on the time limit, at once: the
+        // build sees it wherever it is.
         let stop = canceled.child_token();
-        let mut timed_out = false;
+        let limit = {
+            let (stop, timeout) = (stop.clone(), self.config.timeout);
+            tokio::spawn(async move {
+                tokio::time::sleep(timeout).await;
+                stop.cancel();
+            })
+        };
         let mut deployment_id = None;
         let result = {
             let work = async {
@@ -287,23 +331,17 @@ impl Manager {
             };
             // A panic ends the build like any other failure; its details go to the server's output.
             let work = AssertUnwindSafe(work).catch_unwind();
-            let work = work.map(|done| done.unwrap_or_else(|_| Err(anyhow!("internal error"))));
-            tokio::pin!(work);
-            tokio::select! {
-                biased;
-                done = &mut work => done,
-                () = tokio::time::sleep(self.config.timeout) => {
-                    timed_out = !canceled.is_cancelled();
-                    stop.cancel();
-                    // It cleans up after itself, so it is awaited and never dropped.
-                    work.await
-                }
-            }
+            // It ends soon after `stop` fires and cleans up after itself, so it is never dropped.
+            work.await.unwrap_or_else(|_| Err(anyhow!("internal error")))
         };
+        limit.abort();
+        let timed_out = stop.is_cancelled() && !canceled.is_cancelled();
+        // A shutdown interrupts the build: it ends failed with its error, as in Go.
+        let user_canceled = canceled.is_cancelled() && !self.shutdown.is_cancelled();
 
         let (status, message) = if timed_out {
             (store::BUILD_FAILED, format!("exceeded the {} time limit", go_duration(self.config.timeout)))
-        } else if canceled.is_cancelled() {
+        } else if user_canceled {
             (store::BUILD_CANCELED, "canceled".into())
         } else if let Err(e) = result {
             (store::BUILD_FAILED, format!("{e:#}"))
@@ -319,8 +357,10 @@ impl Manager {
         }
         // Before telling anyone about the result.
         finish(st, id, status, &message, deployment_id).await;
+        // In a task of its own: a notifier that hangs must not stop the queue.
         if status != store::BUILD_CANCELED {
-            hooks.on_finish(id).await;
+            let hooks = hooks.clone();
+            tokio::spawn(async move { hooks.on_finish(id).await });
         }
         let (state, description, deployment_id) = match success {
             true if b.preview.is_empty() => (State::Success, "Published", deployment_id),
@@ -455,15 +495,9 @@ impl Manager {
         };
         let env = site_env(&self.config.secrets, site).context("reading the environment variables")?;
         let (pages, site_id) = (self.config.pages.clone(), site.id);
-        let mut staging = blocking(move || pages.new_staging(site_id)).await??;
-        let job = ContainerJob { site, build, commit, provider, env, staging: &mut staging, log, cancel: stop.clone() };
-        match container.build(job).await {
-            Ok(()) => Ok(staging),
-            Err(e) => {
-                blocking(move || drop(staging)).await?;
-                Err(e)
-            }
-        }
+        let staging = blocking(move || pages.new_staging(site_id)).await??;
+        let job = ContainerJob { site, build, commit, provider, env, staging, log, cancel: stop.clone() };
+        container.build(job).await
     }
 
     /// Creates the deployment, moves its files into place and activates it. These steps must not be
@@ -518,7 +552,7 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
 }
 
 /// Waits for `call` until `stop` fires.
-async fn until<T, E: Into<anyhow::Error>>(stop: &CancellationToken, call: impl Future<Output = Result<T, E>>) -> Result<T> {
+pub(crate) async fn until<T, E: Into<anyhow::Error>>(stop: &CancellationToken, call: impl Future<Output = Result<T, E>>) -> Result<T> {
     match stop.run_until_cancelled(call).await {
         Some(result) => result.map_err(Into::into),
         None => bail!("canceled"),

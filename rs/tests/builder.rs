@@ -13,7 +13,7 @@ use common::fake_git::{self, FakeGit, make_tarball};
 use dockfly::builder::{self, BuilderConfig, ContainerBuild, ContainerJob, Hooks, Manager};
 use dockfly::gitauth::Resolver;
 use dockfly::gitprovider::Commit;
-use dockfly::pages::{DEFAULT_LIMITS, Limits, Storage};
+use dockfly::pages::{DEFAULT_LIMITS, Limits, Staging, Storage};
 use dockfly::secrets::SecretBox;
 use dockfly::store::{self, Build, Deployment, GitConnection, Site, SiteGit, Store};
 use sea_orm::ConnectionTrait;
@@ -27,6 +27,8 @@ struct FakeHooks {
     finished: Mutex<Vec<i64>>,
     fail: AtomicBool,
     panic: AtomicBool,
+    /// `on_finish` never returns.
+    hang: AtomicBool,
     entered: Semaphore,
     /// `publish` takes a permit, so a test without any holds it there.
     gate: Semaphore,
@@ -52,6 +54,9 @@ impl Hooks for FakeHooks {
 
     async fn on_finish(&self, build_id: i64) {
         self.finished.lock().unwrap().push(build_id);
+        if self.hang.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
     }
 }
 
@@ -103,6 +108,7 @@ async fn setup(site_git: SiteGit, limits: Limits, configure: impl FnOnce(&mut Bu
         finished: Mutex::default(),
         fail: AtomicBool::new(false),
         panic: AtomicBool::new(false),
+        hang: AtomicBool::new(false),
         entered: Semaphore::new(0),
         gate: Semaphore::new(1000),
     });
@@ -366,7 +372,7 @@ impl ContainerBuild for FakeContainer {
         self.recovered.store(true, Ordering::SeqCst);
     }
 
-    async fn build(&self, job: ContainerJob<'_>) -> anyhow::Result<()> {
+    async fn build(&self, mut job: ContainerJob<'_>) -> anyhow::Result<Staging> {
         let run = self.runs.fetch_add(1, Ordering::SeqCst);
         *self.seen.lock().unwrap() = Some((serde_json::to_value(&job.env)?, job.commit.clone(), job.build.commit_sha.clone()));
         writeln!(job.log, "$ make")?;
@@ -388,7 +394,7 @@ impl ContainerBuild for FakeContainer {
                 anyhow::bail!("stopped");
             }
         }
-        Ok(())
+        Ok(job.staging)
     }
 
     async fn clear_cache(&self, _: i64) -> anyhow::Result<()> {
@@ -439,7 +445,7 @@ async fn queue_survives_a_panic() {
     assert!(log.ends_with("\n✘ internal error\n"), "{log}");
     let st = e.statuses(2).await;
     assert_eq!((&st[1]["state"], &st[1]["description"]), (&"failure".into(), &"internal error".into()));
-    assert_eq!(*e.hooks.finished.lock().unwrap(), [first]);
+    eventually("on_finish", || async { (*e.hooks.finished.lock().unwrap() == [first]).then_some(()) }).await;
     let second = e.enqueue().await;
     assert_eq!(e.wait(second).await.0.status, "success");
 }
@@ -820,4 +826,17 @@ fn shutdown_does_not_wait_for_a_stalled_download() {
     });
     ended.recv_timeout(Duration::from_secs(20)).expect("the runtime must stop");
     drop(held);
+}
+
+/// A notifier that never answers does not hold the queue: `on_finish` runs on its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn hung_on_finish_does_not_stop_the_queue() {
+    let e = start(SiteGit::default()).await;
+    e.hooks.hang.store(true, Ordering::SeqCst);
+    let first = e.enqueue().await;
+    assert_eq!(e.wait(first).await.0.status, "success");
+    // One worker: the second build runs only if the first one's hook did not keep it.
+    let second = e.enqueue().await;
+    assert_eq!(e.wait(second).await.0.status, "success");
+    eventually("both hooks", || async { (*e.hooks.finished.lock().unwrap() == [first, second]).then_some(()) }).await;
 }
