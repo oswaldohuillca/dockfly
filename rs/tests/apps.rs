@@ -501,14 +501,16 @@ async fn exec_limits() {
     assert_eq!(execs.len(), 2);
     assert_eq!(execs[1].json()["Cmd"], json!(["ls", "-la", "/tmp"]));
 
-    // A command that never ends: the time limit, with what it printed so far.
+    // A command that never ends: the time limit (the API passes Go's 2 min), with what it printed
+    // so far. A real clock: paused, auto-advance would fire bollard's 15 s request timeout.
     e.fake.set_exit_code(0);
     e.fake.set_exec_output(frame(1, b"partial"));
     e.fake.hold_streams();
-    tokio::time::pause();
-    let r = e.m.exec(&app, "sleep 1000", Duration::from_secs(120), 256 << 10).await;
-    tokio::time::resume();
+    let started = Instant::now();
+    let r = e.m.exec(&app, "sleep 1000", Duration::from_millis(300), 256 << 10).await;
+    let waited = started.elapsed();
     e.fake.release_streams();
+    assert!(waited >= Duration::from_millis(300) && waited < Duration::from_secs(5), "{waited:?}");
     match r {
         Err(ExecError::Timeout(res)) => assert_eq!(res.output, "partial"),
         other => panic!("{other:?}"),

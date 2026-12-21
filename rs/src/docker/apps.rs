@@ -18,7 +18,8 @@ use super::{Docker, Error, memory_bytes};
 
 /// An app container. Unlike builds, these are long-running services the user trusts (a database
 /// needs its capabilities just to start up).
-#[derive(Clone, Debug, Default)]
+/// Never prints `env`: it holds the app's secrets.
+#[derive(Clone, Default)]
 pub struct AppSpec {
     pub name: String,
     pub image: String,
@@ -33,6 +34,23 @@ pub struct AppSpec {
     pub volumes: BTreeMap<String, String>,
     pub memory_mb: i64,
     pub cpus: f64,
+}
+
+impl std::fmt::Debug for AppSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppSpec")
+            .field("name", &self.name)
+            .field("image", &self.image)
+            .field("cmd", &self.cmd)
+            .field("env", &format_args!("[{} hidden]", self.env.len()))
+            .field("labels", &self.labels)
+            .field("network", &self.network)
+            .field("aliases", &self.aliases)
+            .field("volumes", &self.volumes)
+            .field("memory_mb", &self.memory_mb)
+            .field("cpus", &self.cpus)
+            .finish()
+    }
 }
 
 /// The state of a container.

@@ -10,6 +10,8 @@ fn client() -> Option<&'static reqwest::Client> {
     static CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
     CLIENT
         .get_or_init(|| {
+            // reqwest's rustls needs it; without it the client would stay unbuilt for good.
+            crate::install_crypto_provider();
             reqwest::Client::builder()
                 .timeout(HTTP_TIMEOUT)
                 // A redirect (to /login, for example) already proves the app responds.

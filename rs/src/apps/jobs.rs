@@ -108,19 +108,17 @@ async fn exec_once(dc: &Docker, container: &str, cmd: &[String], out: &Capped, d
     tokio::time::timeout_at(deadline, run).await.ok()
 }
 
-/// The exit code and output a job's run leaves, with Go's notes appended.
-fn job_outcome(result: Result<ExecResult, ExecError>) -> (i64, String) {
-    let truncated = |res: &ExecResult| {
-        let mut output = res.output.clone();
-        if res.truncated {
-            output += "\n… output truncated: it was too long\n";
-        }
-        output
-    };
-    match result {
-        Ok(res) => (res.exit_code, truncated(&res)),
-        Err(ExecError::Timeout(res)) => (-1, truncated(&res) + "\nThe job went over its time limit and was stopped.\n"),
-        Err(e) => (-1, format!("\nIt could not be run: {e}\n")),
+/// The exit code and output a job's run leaves, with Go's notes appended: what it printed is
+/// kept also when it failed.
+fn job_outcome(res: ExecResult, err: Option<ExecError>) -> (i64, String) {
+    let mut output = res.output;
+    if res.truncated {
+        output += "\n… output truncated: it was too long\n";
+    }
+    match err {
+        None => (res.exit_code, output),
+        Some(ExecError::Timeout(_)) => (-1, output + "\nThe job went over its time limit and was stopped.\n"),
+        Some(e) => (-1, format!("{output}\nIt could not be run: {e}\n")),
     }
 }
 
@@ -128,9 +126,17 @@ impl Manager {
     /// Runs `command` with sh (or directly, if the image has no sh) in the app's current
     /// container, with a maximum time and a maximum output.
     pub async fn exec(&self, app: &store::App, command: &str, timeout: Duration, max_output: usize) -> Result<ExecResult, ExecError> {
+        match self.exec_output(app, command, timeout, max_output).await {
+            (res, None) => Ok(res),
+            (_, Some(e)) => Err(e),
+        }
+    }
+
+    /// Same, also giving what the command printed when it failed (Go returns both).
+    async fn exec_output(&self, app: &store::App, command: &str, timeout: Duration, max_output: usize) -> (ExecResult, Option<ExecError>) {
         let container = app.current.as_ref().map(|c| c.container.as_str()).filter(|c| !c.is_empty());
         let (Some(dc), Some(container)) = (self.docker_for(app), container) else {
-            return Err(ExecError::NotDeployed);
+            return (ExecResult::default(), Some(ExecError::NotDeployed));
         };
         let deadline = Instant::now() + timeout;
         let out = Capped::new(max_output);
@@ -146,9 +152,9 @@ impl Manager {
         }
         let res = |exit_code| ExecResult { exit_code, output: out.text(), truncated: out.truncated(), no_shell: direct };
         match ran {
-            None => Err(ExecError::Timeout(res(0))),
-            Some(Err(e)) => Err(ExecError::Docker(e.to_string())),
-            Some(Ok(code)) => Ok(res(code)),
+            None => (res(0), Some(ExecError::Timeout(res(0)))),
+            Some(Err(e)) => (res(0), Some(ExecError::Docker(e.to_string()))),
+            Some(Ok(code)) => (res(code), None),
         }
     }
 
@@ -163,12 +169,16 @@ impl Manager {
             let _running = Running(&me, job.id);
             let st = &me.cfg.store;
             let _ = st.start_app_job(job.id, GoTime::now()).await;
-            let app = st.get_app(job.app_id).await.ok().flatten();
-            let result = match &app {
-                Some(app) => me.exec(app, &job.command, JOB_TIMEOUT, JOB_MAX_OUTPUT).await,
-                None => Err(ExecError::Docker("not found".into())),
+            let (app, (res, err)) = match st.get_app(job.app_id).await {
+                Ok(Some(app)) => {
+                    let ran = me.exec_output(&app, &job.command, JOB_TIMEOUT, JOB_MAX_OUTPUT).await;
+                    (Some(app), ran)
+                }
+                // Go's `store.ErrNotFound` text.
+                Ok(None) => (None, (ExecResult::default(), Some(ExecError::Docker("not found".into())))),
+                Err(e) => (None, (ExecResult::default(), Some(ExecError::Docker(e.to_string())))),
             };
-            let (code, output) = job_outcome(result);
+            let (code, output) = job_outcome(res, err);
             let _ = tokio::time::timeout(SAVE_TIMEOUT, st.finish_app_job(job.id, code, &output)).await;
             if code != 0
                 && let (Some(app), Some(hooks)) = (app, me.hooks.get().cloned())
@@ -183,14 +193,19 @@ impl Manager {
     /// Fires the scheduled jobs every minute: the enabled ones whose cron expression (in UTC)
     /// matches. Runs until the process ends.
     pub async fn run_jobs(self: Arc<Self>) {
+        // A sleep that wakes a little early must not run a minute's jobs twice.
+        let mut last = None;
         loop {
             let now = Utc::now();
             let into_minute = Duration::from_secs(now.timestamp().rem_euclid(60) as u64) + Duration::from_nanos(now.timestamp_subsec_nanos().into());
             tokio::time::sleep(Duration::from_secs(60).saturating_sub(into_minute)).await;
             let ts = Utc::now().timestamp();
-            if let Some(minute) = DateTime::<Utc>::from_timestamp(ts - ts.rem_euclid(60), 0) {
-                self.run_due_jobs(minute).await;
+            let Some(minute) = DateTime::<Utc>::from_timestamp(ts - ts.rem_euclid(60), 0) else { continue };
+            if last.is_some_and(|last| minute <= last) {
+                continue;
             }
+            last = Some(minute);
+            self.run_due_jobs(minute).await;
         }
     }
 
@@ -239,14 +254,18 @@ mod tests {
     #[test]
     fn job_output_notes_like_go() {
         let res = |output: &str, truncated| ExecResult { exit_code: 3, output: output.into(), truncated, no_shell: false };
-        assert_eq!(job_outcome(Ok(res("hi\n", false))), (3, "hi\n".into()));
-        assert_eq!(job_outcome(Ok(res("hi", true))), (3, "hi\n… output truncated: it was too long\n".into()));
+        assert_eq!(job_outcome(res("hi\n", false), None), (3, "hi\n".into()));
+        assert_eq!(job_outcome(res("hi", true), None), (3, "hi\n… output truncated: it was too long\n".into()));
         assert_eq!(
-            job_outcome(Err(ExecError::Timeout(res("partial", true)))),
+            job_outcome(res("partial", true), Some(ExecError::Timeout(res("partial", true)))),
             (-1, "partial\n… output truncated: it was too long\n\nThe job went over its time limit and was stopped.\n".into())
         );
-        assert_eq!(job_outcome(Err(ExecError::NotDeployed)), (-1, "\nIt could not be run: the app is not deployed\n".into()));
-        assert_eq!(job_outcome(Err(ExecError::Docker("docker: 404 No such container: x".into()))).1, "\nIt could not be run: docker: 404 No such container: x\n");
+        assert_eq!(job_outcome(ExecResult::default(), Some(ExecError::NotDeployed)), (-1, "\nIt could not be run: the app is not deployed\n".into()));
+        // What it printed before Docker failed is kept, with the truncation note in front.
+        assert_eq!(
+            job_outcome(res("half", true), Some(ExecError::Docker("unexpected EOF".into()))),
+            (-1, "half\n… output truncated: it was too long\n\nIt could not be run: unexpected EOF\n".into())
+        );
     }
 
     #[tokio::test]

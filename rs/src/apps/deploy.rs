@@ -96,16 +96,21 @@ impl Manager {
         // instances of a database writing to the same volume would corrupt it.
         let recreate = !app.volumes.is_empty();
         let old = app.current.as_ref().map(|c| c.container.clone()).filter(|c| !c.is_empty());
+        // If anything fails after stopping the old one, it is started back up.
+        let restore = old.clone().filter(|_| recreate && !app.stopped);
         if recreate && let Some(old) = &old {
             say!(log, "▶ The app has volumes: the current version is stopped before starting the new one (brief downtime)");
             match until(stop, dc.stop_container(old, STOP_TIMEOUT)).await {
                 Err(Stopped::Docker(e)) if e.is_not_found() => {}
+                // The stop may have gone through before the cancel.
+                Err(Stopped::Canceled) => {
+                    restore_old(&dc, restore.as_deref(), log).await;
+                    bail!("stopping the current version: canceled");
+                }
                 Err(e) => bail!("stopping the current version: {e}"),
                 Ok(()) => {}
             }
         }
-        // If anything fails after stopping the old one, it is started back up.
-        let restore = old.clone().filter(|_| recreate && !app.stopped);
 
         // 3. New container. The environment goes to Docker only here.
         let name = container_name(&app, d.id);
@@ -129,6 +134,11 @@ impl Manager {
         let cid = match created {
             Ok(cid) => cid,
             Err(e) => {
+                if let Stopped::Canceled = e {
+                    // Docker may have created it before the cancel.
+                    let (dc2, name) = (dc.clone(), name.clone());
+                    let _ = background(Duration::from_secs(30), async move { dc2.remove_container(&name).await }).await;
+                }
                 restore_old(&dc, restore.as_deref(), log).await;
                 bail!("creating the container: {e}");
             }
@@ -221,9 +231,7 @@ impl Manager {
         let built = until(stop, dc.build_image(&tag, dockerfile, 0, context, log)).await;
         if let Err(e) = built {
             // The context's own error explains more than the request it broke.
-            if making.is_finished()
-                && let Ok(Err(made)) = making.await
-            {
+            if let Ok(Ok(Err(made))) = tokio::time::timeout(Duration::from_secs(1), making).await {
                 bail!("the image build failed: {made}");
             }
             bail!("the image build failed: {e}");
