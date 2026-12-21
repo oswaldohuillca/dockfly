@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use dockfly::acme::{AcmeIssuer, DnsFactory, directory_url};
 use dockfly::api::{self, AppState};
 use dockfly::config::Config;
-use dockfly::serve::{HEADER_TIMEOUT, SHUTDOWN_GRACE, serve};
+use dockfly::serve::{HEADER_TIMEOUT, SHUTDOWN_GRACE, raise_nofile_limit, serve};
 use tokio::signal::unix::{SignalKind, signal};
 
 #[tokio::main]
@@ -18,11 +18,16 @@ async fn main() {
 
 async fn run() -> Result<()> {
     dockfly::install_crypto_provider();
+    raise_nofile_limit();
     let config = Config::from_env()?;
     let listen = config.listen;
     let setup_file = config.data_dir.join("setup-token");
     let state = AppState::open(config).await?;
     state.prepare().await.context("applying the configuration")?;
+    // Before the proxy and ACME: a taken port must end the process with no order started.
+    let listener = tokio::net::TcpListener::bind(listen)
+        .await
+        .with_context(|| format!("listening on {listen}"))?;
     if state.config.proxy {
         let http = reqwest::Client::new();
         let dns: DnsFactory = {
@@ -49,9 +54,6 @@ async fn run() -> Result<()> {
     }
     let store = state.store.clone();
     let app = api::router(state.clone());
-    let listener = tokio::net::TcpListener::bind(listen)
-        .await
-        .with_context(|| format!("listening on {listen}"))?;
     tracing::info!(%listen, "dockfly listening");
     // The panel and the proxy drain at the same time.
     let (stop, stopped) = tokio::sync::watch::channel(false);

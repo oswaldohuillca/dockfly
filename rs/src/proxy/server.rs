@@ -12,20 +12,23 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use pingora::listeners::tls::TlsSettings;
-use pingora::listeners::{TcpSocketOptions, TlsAccept};
+use pingora::listeners::TcpSocketOptions;
 use pingora::server::configuration::ServerConf;
 use pingora::server::{
     ListenFds, RunArgs, Server, ShutdownSignal, ShutdownSignalWatch, ShutdownWatch,
 };
+use pingora::protocols::TcpKeepalive;
 use pingora::services::Service;
+use pingora::services::listening::Service as ListeningService;
 use serde::Serialize;
 use tokio::sync::{oneshot, watch};
 
+use super::idle::{IdleGuard, TagConnection};
 use super::service::{DockflyProxy, ProxyShared};
 use crate::store::go_time::GoTime;
 
-/// How long a shutdown waits for the requests in flight.
-const DRAIN: Duration = Duration::from_secs(10);
+/// The part of a shutdown kept for Pingora to stop once the requests are drained.
+const STOP_MARGIN: Duration = Duration::from_millis(500);
 /// How long `start` waits for Pingora to report a listener it could not bind.
 const BIND_WAIT: Duration = Duration::from_millis(200);
 
@@ -43,6 +46,7 @@ pub struct ProxyHandle {
     status: Arc<Mutex<ProxyStatus>>,
     stop: Option<watch::Sender<bool>>,
     stopped: Option<oneshot::Receiver<()>>,
+    drain: Duration,
 }
 
 impl ProxyHandle {
@@ -50,14 +54,14 @@ impl ProxyHandle {
         self.status.lock().expect("proxy status lock").clone()
     }
 
-    /// Stops accepting once the requests in flight are done (at most 10 s); returns
-    /// within 11 s even if Pingora takes longer.
+    /// Stops accepting once the requests in flight are done; returns within
+    /// `Timeouts::drain` even if they or Pingora take longer.
     pub async fn shutdown(mut self) {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(true);
         }
         if let Some(stopped) = self.stopped.take() {
-            let _ = tokio::time::timeout(DRAIN + Duration::from_secs(1), stopped).await;
+            let _ = tokio::time::timeout(self.drain, stopped).await;
         }
     }
 }
@@ -69,6 +73,7 @@ pub fn start(
     https_addr: &str,
     shared: ProxyShared,
 ) -> anyhow::Result<ProxyHandle> {
+    let timeouts = shared.timeouts;
     let status = Arc::new(Mutex::new(ProxyStatus::default()));
     let (http_addr, https_addr) = (listen_addr(http_addr), listen_addr(https_addr));
     // Pingora panics inside a task it never joins when it cannot bind, so check first,
@@ -82,6 +87,7 @@ pub fn start(
             status,
             stop: None,
             stopped: None,
+            drain: timeouts.drain,
         });
     }
     drop(bound);
@@ -96,12 +102,13 @@ pub fn start(
             .min(4),
         // The drain happens in `ShutdownBridge` (it can stop early), not in a fixed sleep.
         grace_period_seconds: Some(0),
-        graceful_shutdown_timeout_seconds: Some(10),
+        graceful_shutdown_timeout_seconds: Some(1),
         ..ServerConf::default()
     };
     let bridge = ShutdownBridge {
         stop: stop_rx,
         in_flight: in_flight.clone(),
+        drain: timeouts.drain.saturating_sub(STOP_MARGIN),
     };
     let thread_status = status.clone();
     let (failed_tx, failed) = std::sync::mpsc::channel();
@@ -120,11 +127,10 @@ pub fn start(
         .spawn(move || {
             let mut server = Server::new_with_opt_and_conf(None, conf);
             server.bootstrap();
-            let mut svc = pingora::proxy::http_proxy_service_with_name(
-                &server.configuration,
-                DockflyProxy::new(shared, in_flight),
-                "Dockfly proxy",
-            );
+            let proxy = DockflyProxy::new(shared, in_flight);
+            let proxy = pingora::proxy::http_proxy(&server.configuration, proxy);
+            let app = IdleGuard::new(proxy, timeouts.idle);
+            let mut svc = ListeningService::new("Dockfly proxy".into(), app);
             svc.add_tcp_with_settings(&http_addr, sock_opts(&http_addr));
             svc.add_tls_with_settings(&https_addr, Some(sock_opts(&https_addr)), tls);
             server.add_service(ReportPanic {
@@ -144,6 +150,7 @@ pub fn start(
         status,
         stop: Some(stop),
         stopped: Some(stopped),
+        drain: timeouts.drain,
     })
 }
 
@@ -202,9 +209,17 @@ fn listen_addr(addr: &str) -> String {
     }
 }
 
-/// A `[::]` listener also takes IPv4, as Go's `:80` does (the option fails on IPv4 sockets).
+/// Keepalive, so clients that vanish are noticed (Traefik's 3 minute period, giving up after
+/// 5 more probes). A `[::]` listener also takes IPv4, as Go's `:80` does (the option fails on IPv4
+/// sockets).
 fn sock_opts(addr: &str) -> TcpSocketOptions {
     let mut sock = TcpSocketOptions::default();
+    sock.tcp_keepalive = Some(TcpKeepalive {
+        idle: Duration::from_secs(180),
+        interval: Duration::from_secs(15),
+        count: 5,
+        user_timeout: Duration::ZERO, // the system's default
+    });
     if addr.starts_with('[') {
         sock.ipv6_only = Some(false);
     }
@@ -227,15 +242,9 @@ fn bind_or_report(address: &str, env_var: &str) -> anyhow::Result<std::net::TcpL
     })
 }
 
-/// No handshake hooks: the certificate comes from the resolver.
-struct NoCallbacks;
-
-#[async_trait]
-impl TlsAccept for NoCallbacks {}
-
 /// The HTTPS listener: the certificate is picked per handshake by SNI, HTTP/2 via ALPN.
 fn public_tls_settings(shared: &ProxyShared) -> anyhow::Result<TlsSettings> {
-    let mut tls = TlsSettings::with_callbacks(Box::new(NoCallbacks))
+    let mut tls = TlsSettings::with_callbacks(Box::new(TagConnection))
         .map_err(|e| anyhow::anyhow!("TLS settings: {e}"))?;
     tls.set_cert_resolver(shared.certs.clone());
     tls.enable_h2();
@@ -246,6 +255,7 @@ fn public_tls_settings(shared: &ProxyShared) -> anyhow::Result<TlsSettings> {
 struct ShutdownBridge {
     stop: watch::Receiver<bool>,
     in_flight: Arc<AtomicUsize>,
+    drain: Duration,
 }
 
 #[async_trait]
@@ -254,7 +264,7 @@ impl ShutdownSignalWatch for ShutdownBridge {
         // A dropped handle stops the proxy too.
         let _ = self.stop.clone().wait_for(|stop| *stop).await;
         // Pingora drops every task once the runtimes shut down, so drain before that.
-        let deadline = Instant::now() + DRAIN;
+        let deadline = Instant::now() + self.drain;
         while self.in_flight.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }

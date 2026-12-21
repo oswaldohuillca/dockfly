@@ -5,7 +5,6 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::{Context, Result};
 use axum::Json;
@@ -17,12 +16,10 @@ use crate::acme::{Issuer, Manager};
 use crate::proxy::certs::AcmeJson;
 use crate::proxy::route::{CustomCert, NO_RESOLVER, dns_resolver};
 use crate::proxy::server;
+use crate::proxy::streams::BIND_RETRY;
 use crate::proxy::table::RouteTable;
 use crate::routing::{self, Previews, Snapshot};
 use crate::store::{Certificate, DnsProvider, SETTING_PREVIEW_ACCESS_LIST, SETTING_PREVIEW_DOMAIN};
-
-/// How long a shutdown lets the proxy's requests and the streams' connections finish.
-const DRAIN: Duration = Duration::from_secs(10);
 
 /// Where each SSL route's certificate comes from: one of ours that covers it, Let's Encrypt
 /// over DNS if it sits in a configured zone, or Let's Encrypt over HTTP.
@@ -92,6 +89,9 @@ impl AppState {
         let mut envs = BTreeMap::new();
         for p in self.store.list_dns_providers().await? {
             let env = self.secrets.open(&p.env_enc).ok().and_then(|raw| serde_json::from_slice(&raw).ok());
+            if env.is_none() {
+                tracing::warn!(provider = %p.provider, "the DNS provider's stored credentials can't be decrypted: save them again");
+            }
             envs.insert(p.provider, env.unwrap_or_default());
         }
         *self.dns_envs.lock().expect("dns env lock") = envs;
@@ -178,13 +178,16 @@ impl AppState {
     pub fn start_proxy(&self, issuer: Arc<dyn Issuer>) -> Result<()> {
         let handle = server::start(&self.config.http_addr, &self.config.https_addr, self.shared.clone())?;
         *self.proxy.lock().expect("proxy lock") = Some(handle);
-        let manager = Manager::new(issuer, self.acme_json_path(), self.shared.certs.clone(), self.tracker.clone());
+        let proxy = self.proxy.clone();
+        let http_ready = Box::new(move || proxy.lock().expect("proxy lock").as_ref().is_some_and(|h| h.status().running));
+        let manager = Manager::new(issuer, self.acme_json_path(), self.shared.certs.clone(), self.tracker.clone(), http_ready);
         // `prepare` already sent the real wanted list, so the first pass doesn't prune the backoff.
         tokio::spawn(Arc::new(manager).run(self.acme_wanted.subscribe(), self.acme_stop.subscribe()));
+        tokio::spawn(self.streams.clone().retry_failed(BIND_RETRY, self.acme_stop.subscribe()));
         Ok(())
     }
 
-    /// Stops the proxy and the streams (letting their traffic finish for up to 10 s) and ACME.
+    /// Stops the proxy and the streams (letting their traffic finish for up to `Timeouts::drain`) and ACME.
     pub async fn stop_proxy(&self) {
         self.acme_stop.send_replace(true);
         let handle = self.proxy.lock().expect("proxy lock").take();
@@ -193,7 +196,7 @@ impl AppState {
                 h.shutdown().await;
             }
         };
-        tokio::join!(proxy, self.streams.shutdown(DRAIN));
+        tokio::join!(proxy, self.streams.shutdown(self.shared.timeouts.drain));
     }
 }
 

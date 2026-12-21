@@ -97,6 +97,7 @@ async fn read(st: &AppState, req: Request, self_id: i64) -> Result<RedirectHost,
 pub async fn create(State(st): State<AppState>, req: Request) -> Result<(StatusCode, Json<RedirectHost>), ApiError> {
     let mut rd = read(&st, req, 0).await?;
     st.store.create_redirect(&mut rd).await.map_err(internal)?;
+    st.tracker.request_retry(&rd.domains);
     apply(&st).await?;
     Ok((StatusCode::CREATED, Json(rd)))
 }
@@ -111,6 +112,7 @@ pub async fn update(
     let mut rd = read(&st, req, id).await?;
     (rd.id, rd.created_at) = (id, existing.created_at);
     st.store.update_redirect(&mut rd).await.map_err(internal)?;
+    st.tracker.request_retry(&rd.domains);
     apply(&st).await?;
     Ok(Json(rd))
 }

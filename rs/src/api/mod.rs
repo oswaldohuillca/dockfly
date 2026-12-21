@@ -129,6 +129,8 @@ impl AppState {
                 certs: Arc::new(CertStore::new()),
                 challenges: Arc::default(),
                 trusted: Arc::new(config.trusted_proxies.clone()),
+                timeouts: Default::default(),
+                resolves_to: None,
             },
             config: Arc::new(config),
             streams: Arc::default(),

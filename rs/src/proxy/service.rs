@@ -6,9 +6,10 @@
 //! Traefik did with Go's configuration. The ACME challenge answer comes from Temps'
 //! `proxy/acme.rs`, the IPv4-mapped peer handling from its `client_ip.rs`.
 
-use std::net::IpAddr;
-use std::sync::Arc;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, LazyLock};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
@@ -21,10 +22,13 @@ use pingora::modules::http::compression::{ResponseCompression, ResponseCompressi
 use pingora::proxy::{ProxyHttp, Session};
 use pingora::upstreams::peer::HttpPeer;
 use pingora::{Error, ErrorType, Result};
+use tokio::sync::Semaphore;
+use tokio::time::{Instant, timeout};
 
 use super::certs::CertStore;
 use super::table::{RouteTable, Router, Step, Upstream};
 use crate::acme::Challenges;
+use crate::serve::SHUTDOWN_GRACE;
 
 /// Where Let's Encrypt looks for the HTTP-01 answer.
 pub const ACME_HTTP01_PREFIX: &str = "/.well-known/acme-challenge/";
@@ -56,6 +60,35 @@ pub struct ProxyShared {
     pub challenges: Arc<Challenges>,
     /// Proxies whose `X-Forwarded-*` headers are honoured (Traefik's `trustedIPs`).
     pub trusted: Arc<Vec<IpNet>>,
+    pub timeouts: Timeouts,
+    /// Test seam only: the addresses every upstream host resolves to.
+    #[doc(hidden)]
+    pub resolves_to: Option<Vec<SocketAddr>>,
+}
+
+/// The proxy's time limits; only tests change them.
+#[derive(Clone, Copy, Debug)]
+pub struct Timeouts {
+    /// Reaching an upstream: DNS, TCP and TLS over all its addresses (Traefik's `dialTimeout`).
+    pub connect: Duration,
+    /// How long a client connection may have no request on it (Traefik's `idleTimeout`),
+    /// headers still arriving included.
+    pub idle: Duration,
+    /// Between two reads of a request body (Pingora's default).
+    pub read: Duration,
+    /// How long a shutdown waits for the requests in flight.
+    pub drain: Duration,
+}
+
+impl Default for Timeouts {
+    fn default() -> Self {
+        Timeouts {
+            connect: Duration::from_secs(30),
+            idle: Duration::from_secs(180),
+            read: Duration::from_secs(60),
+            drain: SHUTDOWN_GRACE,
+        }
+    }
 }
 
 pub struct DockflyProxy {
@@ -88,7 +121,16 @@ pub struct RequestCtx {
     path: String,
     /// The query as sent (raw bytes, without `?`).
     query: Option<Vec<u8>>,
+    /// The connection attempts to the upstream, once started.
+    dial: Option<Dial>,
     _in_flight: InFlight,
+}
+
+/// An upstream's addresses, tried in turn until one connects.
+struct Dial {
+    addrs: Vec<SocketAddr>,
+    next: usize,
+    deadline: Instant,
 }
 
 #[async_trait]
@@ -96,6 +138,7 @@ impl ProxyHttp for DockflyProxy {
     type CTX = RequestCtx;
 
     fn new_ctx(&self) -> RequestCtx {
+        super::idle::headers_read();
         self.in_flight.fetch_add(1, Ordering::SeqCst);
         RequestCtx {
             router: None,
@@ -103,6 +146,7 @@ impl ProxyHttp for DockflyProxy {
             peer: None,
             path: String::new(),
             query: None,
+            dial: None,
             _in_flight: InFlight(self.in_flight.clone()),
         }
     }
@@ -114,6 +158,9 @@ impl ProxyHttp for DockflyProxy {
     }
 
     async fn request_filter(&self, session: &mut Session, ctx: &mut RequestCtx) -> Result<bool> {
+        session
+            .downstream_session
+            .set_read_timeout(Some(self.shared.timeouts.read));
         ctx.secure = session.digest().is_some_and(|d| d.ssl_digest.is_some());
         ctx.peer = session
             .client_addr()
@@ -228,17 +275,96 @@ impl ProxyHttp for DockflyProxy {
             .trim_start_matches('[')
             .trim_end_matches(']')
             .to_string();
-        let addr = tokio::net::lookup_host((host.as_str(), up.port))
-            .await
-            .ok()
-            .and_then(|mut a| a.next())
-            .ok_or_else(|| {
-                Error::explain(ErrorType::HTTPStatus(502), format!("cannot resolve {host}"))
-            })?;
-        let mut peer = HttpPeer::new(addr, up.scheme == "https", host);
+        let dial = match &mut ctx.dial {
+            Some(dial) => dial,
+            None => {
+                let limit = self.shared.timeouts.connect;
+                let deadline = Instant::now() + limit;
+                let failed = |status| {
+                    let context = format!("cannot resolve {host}");
+                    Error::explain(ErrorType::HTTPStatus(status), context)
+                };
+                let addrs: Vec<_> = match &self.shared.resolves_to {
+                    Some(addrs) => addrs.clone(),
+                    None => timeout(limit, tokio::net::lookup_host((host.as_str(), up.port)))
+                        .await
+                        .map_err(|_| failed(504))?
+                        .map_err(|_| failed(502))?
+                        .collect(),
+                };
+                if addrs.is_empty() {
+                    return Err(failed(502));
+                }
+                ctx.dial.insert(Dial {
+                    addrs,
+                    next: 0,
+                    deadline,
+                })
+            }
+        };
+        // Like Go's dialer, each address gets its share of the time left.
+        // shortcut: the addresses are not raced (Go's Happy Eyeballs), so a black-holed first one
+        // delays every new connection by its share; race them if dual-stack upstreams suffer.
+        let left = dial.deadline.saturating_duration_since(Instant::now());
+        let share = left / (dial.addrs.len() - dial.next) as u32;
+        let mut peer = HttpPeer::new(dial.addrs[dial.next], up.scheme == "https", host);
+        peer.options.total_connection_timeout = Some(share);
         peer.options.verify_cert = up.verify;
         peer.options.verify_hostname = up.verify;
         Ok(Box::new(peer))
+    }
+
+    /// Nothing was sent yet, so the next address can be tried.
+    fn fail_to_connect(
+        &self,
+        _session: &mut Session,
+        _peer: &HttpPeer,
+        ctx: &mut RequestCtx,
+        mut e: Box<Error>,
+    ) -> Box<Error> {
+        let more = ctx.dial.as_mut().is_some_and(|d| {
+            d.next += 1;
+            d.next < d.addrs.len()
+        });
+        // Only what Go's dialer retries: a TLS failure is the answer of that upstream.
+        let unreachable = matches!(
+            e.etype(),
+            ErrorType::ConnectTimedout
+                | ErrorType::ConnectRefused
+                | ErrorType::ConnectNoRoute
+                | ErrorType::ConnectError
+        );
+        if more && unreachable {
+            e.set_retry(true);
+            return e;
+        }
+        if e.etype() == &ErrorType::ConnectTimedout {
+            // Traefik answers a timeout with 504 and any other failure with 502.
+            e = Error::because(ErrorType::HTTPStatus(504), "upstream connection", e);
+        }
+        e.set_retry(false);
+        e
+    }
+
+    /// The request may have reached the upstream. Go's transport resends it only when a reused
+    /// connection turns out closed and the request is safe to repeat.
+    fn error_while_proxy(
+        &self,
+        peer: &HttpPeer,
+        session: &mut Session,
+        e: Box<Error>,
+        ctx: &mut RequestCtx,
+        client_reused: bool,
+    ) -> Box<Error> {
+        let mut e = e.more_context(format!("Peer: {peer}"));
+        let method = session.req_header().method.as_str();
+        if matches!(method, "GET" | "HEAD" | "OPTIONS" | "TRACE") && session.as_mut().is_body_empty() {
+            e.retry.decide_reuse(client_reused);
+        } else {
+            e.set_retry(false);
+        }
+        ctx.dial = None; // a retry gets the whole connect timeout again
+        e
     }
 
     async fn upstream_request_filter(
@@ -345,12 +471,21 @@ impl ProxyHttp for DockflyProxy {
         if steps.contains(&Step::Hsts) {
             resp.insert_header("Strict-Transport-Security", HSTS)?;
         }
+        if resp.status == 101 {
+            // An upgraded connection may stay quiet for as long as both sides want.
+            session.downstream_session.set_read_timeout(None);
+        }
+        // Compressing an event stream would hold its events back.
+        let events = resp
+            .headers
+            .get("content-type")
+            .is_some_and(|v| v.as_bytes().to_ascii_lowercase().starts_with(b"text/event-stream"));
         let small = resp
             .headers
             .get("content-length")
             .and_then(|v| v.to_str().ok()?.parse::<usize>().ok())
             .is_some_and(|n| n < COMPRESS_MIN_BYTES);
-        if !steps.contains(&Step::Compress) || small {
+        if !steps.contains(&Step::Compress) || small || events {
             no_compression(session);
         }
         Ok(())
@@ -566,14 +701,26 @@ async fn basic_auth_ok(header: Option<&str>, users: &[(String, String)]) -> bool
     let Some((user, pass)) = creds.split_once(':') else {
         return false;
     };
-    let Some((_, hash)) = users.iter().find(|(u, _)| u == user) else {
+    // An unknown user costs a check too, so the answer's timing doesn't tell which users exist.
+    let known = users.iter().find(|(u, _)| u == user);
+    let Some((_, hash)) = known.or(users.first()) else {
         return false;
     };
     let (pass, hash) = (pass.to_string(), hash.clone());
-    tokio::task::spawn_blocking(move || bcrypt::verify(pass, &hash).unwrap_or(false))
-        .await
-        .unwrap_or(false)
+    let permit = BCRYPT_SLOTS.acquire().await.expect("never closed");
+    let matches = tokio::task::spawn_blocking(move || {
+        // Held by the check itself: a client that leaves doesn't free the CPU.
+        let _permit = permit;
+        bcrypt::verify(pass, &hash).unwrap_or(false)
+    })
+    .await
+    .unwrap_or(false);
+    known.is_some() && matches
 }
+
+/// One password check per CPU at a time, so a flood of them can't starve the panel.
+static BCRYPT_SLOTS: LazyLock<Semaphore> =
+    LazyLock::new(|| Semaphore::new(std::thread::available_parallelism().map_or(1, |n| n.get())));
 
 /// Traefik's redirect status: a non-GET request keeps its method (307/308).
 fn redirect_status(permanent: bool, is_get: bool) -> u16 {
@@ -727,7 +874,6 @@ mod tests {
         let header = |u: &str, p: &str| format!("Basic {}", STANDARD.encode(format!("{u}:{p}")));
         assert!(basic_auth_ok(Some(&header("ana", "secret")), &users).await);
         assert!(!basic_auth_ok(Some(&header("ana", "nope")), &users).await);
-        assert!(!basic_auth_ok(Some(&header("bob", "secret")), &users).await);
         assert!(
             basic_auth_ok(
                 Some(&header("ana", "secret").replace("Basic", "bAsIc")),
@@ -737,5 +883,24 @@ mod tests {
         );
         assert!(!basic_auth_ok(Some("Bearer x"), &users).await);
         assert!(!basic_auth_ok(None, &users).await);
+        // Checked against ana's hash, but still not a user.
+        assert!(!basic_auth_ok(Some(&header("bob", "secret")), &users).await);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_user_costs_a_check_and_checks_are_bounded() {
+        let hash = bcrypt::hash("secret", 10).unwrap();
+        let users = vec![("ana".to_string(), hash)];
+        let header = format!("Basic {}", STANDARD.encode("bob:secret"));
+        let slots = std::thread::available_parallelism().unwrap().get() as u32;
+        let all = BCRYPT_SLOTS.acquire_many(slots).await.unwrap();
+        let check = basic_auth_ok(Some(&header), &users);
+        tokio::pin!(check);
+        assert!(
+            timeout(Duration::from_millis(300), &mut check).await.is_err(),
+            "the check must wait for a free slot"
+        );
+        drop(all);
+        assert!(!timeout(Duration::from_secs(20), check).await.unwrap());
     }
 }
