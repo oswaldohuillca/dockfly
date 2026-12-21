@@ -1,9 +1,181 @@
-//! Builds, deploy hooks and the build cache. Task 13 fills this in.
+//! Builds and their log, the site's deploy hook and the build cache (Go's `git.go`).
 
-use axum::Router;
+use std::convert::Infallible;
+use std::time::Duration;
 
-use super::AppState;
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
+use axum::response::sse::{Event, Sse};
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use futures_util::stream;
+use serde::Serialize;
+use serde_json::{Value, json};
+use tokio::io::AsyncReadExt;
+use tokio::sync::mpsc;
+
+use super::errors::{ApiError, internal};
+use super::git::unexpected;
+use super::repo_hooks::random_hex;
+use super::sites::load_site;
+use super::users::path_id;
+use super::{AppState, collection};
+use crate::gitprovider::Commit;
+use crate::store::{Build, TRIGGER_MANUAL};
+
+pub(super) const SITE_NOT_LINKED: ApiError =
+    ApiError::new(StatusCode::BAD_REQUEST, "site_not_linked", "The site isn't linked to any repository");
+const INVALID_ID: ApiError = ApiError::new(StatusCode::BAD_REQUEST, "build_invalid_id", "Invalid build ID");
+const NOT_FOUND: ApiError = ApiError::new(StatusCode::NOT_FOUND, "build_not_found", "Build not found");
+const CACHE_CLEAR_FAILED: ApiError = ApiError::new(
+    StatusCode::CONFLICT,
+    "build_cache_clear_failed",
+    "Couldn't clear the cache (is a build running?): {detail}",
+);
+
+/// How often a followed log looks for news.
+const LOG_POLL: Duration = Duration::from_millis(300);
+const LOG_CHUNK: usize = 32 << 10;
 
 pub fn routes() -> Router<AppState> {
-    Router::new()
+    collection(Router::new(), "/builds/{buildID}", get(detail))
+        .route("/builds/{buildID}/logs", get(logs))
+        .route("/builds/{buildID}/cancel", post(cancel))
+        .route("/sites/{id}/builds", get(list).post(trigger))
+        .route("/sites/{id}/deploy-hook", get(get_deploy_hook).post(create_deploy_hook).delete(delete_deploy_hook))
+        .route("/sites/{id}/cache", delete(clear_cache))
+}
+
+async fn list(State(st): State<AppState>, Path(id): Path<String>) -> Result<Json<Vec<Build>>, ApiError> {
+    let site = load_site(&st, &id).await?;
+    Ok(Json(st.store.list_builds(site.id, 20).await.map_err(internal)?))
+}
+
+/// Builds the latest commit of the site's branch.
+async fn trigger(State(st): State<AppState>, Path(id): Path<String>) -> Result<(StatusCode, Json<Build>), ApiError> {
+    let site = load_site(&st, &id).await?;
+    if site.git.repo.is_empty() {
+        return Err(SITE_NOT_LINKED);
+    }
+    let build = st.builds.enqueue(site.id, TRIGGER_MANUAL, &site.git.branch, "", Commit::default()).await;
+    let build = build.map_err(|e| unexpected(StatusCode::SERVICE_UNAVAILABLE, format!("{e:#}")))?;
+    Ok((StatusCode::ACCEPTED, Json(build)))
+}
+
+async fn load_build(st: &AppState, id: &str) -> Result<Build, ApiError> {
+    let id = path_id(id).map_err(|_| INVALID_ID)?;
+    st.store.get_build(id).await.map_err(internal)?.ok_or(NOT_FOUND)
+}
+
+async fn detail(State(st): State<AppState>, Path(id): Path<String>) -> Result<Json<Build>, ApiError> {
+    Ok(Json(load_build(&st, &id).await?))
+}
+
+async fn cancel(State(st): State<AppState>, Path(id): Path<String>) -> Result<StatusCode, ApiError> {
+    let build = load_build(&st, &id).await?;
+    st.builds.cancel(build.id).await.map_err(|e| unexpected(StatusCode::CONFLICT, format!("{e:#}")))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Streams the log over Server-Sent Events: first whatever is already there, then whatever gets
+/// written, until the build finishes. Events: `log` (text), `status` (the build changed) and `end`
+/// (it finished).
+async fn logs(State(st): State<AppState>, Path(id): Path<String>) -> Result<impl IntoResponse, ApiError> {
+    let build = load_build(&st, &id).await?;
+    let (tx, mut rx) = mpsc::channel(1);
+    tokio::spawn(async move {
+        tokio::select! {
+            () = tx.closed() => {} // the client left
+            _ = follow(&st, build, &tx) => {}
+        }
+    });
+    let events = stream::poll_fn(move |cx| rx.poll_recv(cx).map(|e| e.map(Ok::<_, Infallible>)));
+    Ok(([("x-accel-buffering", "no")], Sse::new(events)))
+}
+
+/// `None` when it stops early.
+async fn follow(st: &AppState, mut build: Build, tx: &mpsc::Sender<Event>) -> Option<()> {
+    // The client may hold an old state (the one of a list, say).
+    send(tx, "status", &build).await?;
+    let mut file = None;
+    let mut buf = vec![0; LOG_CHUNK];
+    let mut held = 0; // the bytes at the start of `buf` that wait for the rest of their character
+    loop {
+        // A queued build has no log yet.
+        if file.is_none() {
+            file = tokio::fs::File::open(st.builds.log_path(build.id)).await.ok();
+        }
+        if let Some(f) = &mut file {
+            loop {
+                let n = f.read(&mut buf[held..]).await.ok()?;
+                if n == 0 {
+                    break;
+                }
+                let end = held + n;
+                let text = end - incomplete_tail(&buf[..end]);
+                if text > 0 {
+                    send(tx, "log", &String::from_utf8_lossy(&buf[..text])).await?;
+                }
+                buf.copy_within(text..end, 0);
+                held = end - text;
+            }
+        }
+        // The state is older than what was just read: if it had finished, that was everything.
+        if build.finished() {
+            if held > 0 {
+                send(tx, "log", &String::from_utf8_lossy(&buf[..held])).await?;
+            }
+            return send(tx, "end", &build).await;
+        }
+        tokio::time::sleep(LOG_POLL).await;
+        let now = st.store.get_build(build.id).await.ok()??;
+        // A manual build only knows its commit once it starts.
+        if now.status != build.status || now.commit_sha != build.commit_sha {
+            send(tx, "status", &now).await?;
+        }
+        build = now;
+    }
+}
+
+async fn send(tx: &mpsc::Sender<Event>, name: &str, data: &(impl Serialize + ?Sized)) -> Option<()> {
+    tx.send(Event::default().event(name).json_data(data).ok()?).await.ok()
+}
+
+/// How many bytes at the end of `b` are the beginning of a character whose rest is missing.
+fn incomplete_tail(b: &[u8]) -> usize {
+    let cut = |n: &usize| std::str::from_utf8(&b[b.len() - n..]).is_err_and(|e| e.valid_up_to() == 0 && e.error_len().is_none());
+    (1..=b.len().min(3)).find(cut).unwrap_or(0)
+}
+
+// --- Deploy hook ---
+//
+// A secret URL per site that builds its branch: to rebuild when a CMS's content changes, from a
+// cron job... That is all it can do, and only for that site; if it leaks, regenerate it.
+
+async fn get_deploy_hook(State(st): State<AppState>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
+    let site = load_site(&st, &id).await?;
+    Ok(Json(json!({"token": site.git.deploy_hook})))
+}
+
+/// Creates the hook or, if there is one, replaces it (the old URL stops working).
+async fn create_deploy_hook(State(st): State<AppState>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
+    set_deploy_hook(&st, &id, &random_hex(24)).await
+}
+
+async fn delete_deploy_hook(State(st): State<AppState>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
+    set_deploy_hook(&st, &id, "").await
+}
+
+async fn set_deploy_hook(st: &AppState, id: &str, token: &str) -> Result<Json<Value>, ApiError> {
+    let site = load_site(st, id).await?;
+    st.store.set_site_deploy_hook(site.id, token).await.map_err(internal)?;
+    Ok(Json(json!({"token": token})))
+}
+
+/// Empties the site's dependency cache (a corrupt one causes odd build errors).
+async fn clear_cache(State(st): State<AppState>, Path(id): Path<String>) -> Result<StatusCode, ApiError> {
+    let site = load_site(&st, &id).await?;
+    st.builds.clear_cache(site.id).await.map_err(|e| CACHE_CLEAR_FAILED.with("detail", format!("{e:#}")))?;
+    Ok(StatusCode::NO_CONTENT)
 }

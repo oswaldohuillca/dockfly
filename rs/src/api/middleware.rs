@@ -72,13 +72,19 @@ fn resolve_client_ip(peer: Option<IpAddr>, xff: &[&str], trusted: &[IpNet]) -> O
     None
 }
 
+/// Paths whose rest is a secret: a deploy hook's and an invitation's (Go logs them).
+const SECRET_PATHS: [&str; 2] = ["/api/hooks/deploy/", "/api/invite/"];
+
 /// Logs API requests; the panel's static files are skipped.
 pub async fn request_log(req: Request, next: Next) -> Response {
     if !req.uri().path().starts_with("/api/") {
         return next.run(req).await;
     }
     let method = req.method().clone();
-    let path = req.uri().path().to_string();
+    let mut path = req.uri().path().to_string();
+    if let Some(prefix) = SECRET_PATHS.iter().find(|p| path.starts_with(**p)) {
+        path.replace_range(prefix.len().., "***");
+    }
     let ip = req.extensions().get::<ClientIp>().map(|c| c.0.to_string()).unwrap_or_default();
     let id = req.extensions().get::<RequestId>().map(|r| r.0.clone()).unwrap_or_default();
     let start = Instant::now();
