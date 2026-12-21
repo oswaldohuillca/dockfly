@@ -96,16 +96,16 @@ pub struct Deployment {
     pub preview: String,
 }
 
-fn dec<T: serde::de::DeserializeOwned>(s: &str) -> Result<Vec<T>, DbErr> {
+pub(super) fn dec<T: serde::de::DeserializeOwned>(s: &str) -> Result<Vec<T>, DbErr> {
     serde_json::from_str::<Option<Vec<T>>>(s).map(Option::unwrap_or_default).map_err(|e| DbErr::Json(e.to_string()))
 }
 
-fn enc<T: Serialize>(v: &T) -> String {
+pub(super) fn enc<T: Serialize>(v: &T) -> String {
     serde_json::to_string(v).expect("plain structs serialize")
 }
 
 /// Empty bytes are stored as NULL, like Go's nil slice.
-fn blob(b: &[u8]) -> Option<Vec<u8>> {
+pub(super) fn blob(b: &[u8]) -> Option<Vec<u8>> {
     (!b.is_empty()).then(|| b.to_vec())
 }
 

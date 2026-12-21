@@ -3,6 +3,9 @@
 pub mod entities;
 pub mod go_time;
 pub mod migrate;
+mod app_jobs;
+mod apps;
+mod db_backups;
 mod git;
 mod proxy;
 mod sites;
@@ -17,9 +20,12 @@ use sea_orm::sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolO
 
 pub use users::recovery_codes;
 pub use entities::{
-    access_list, api_token, build, certificate, deployment, dns_provider, git_connection, github_app, gitlab_app, proxy_host,
+    access_list, api_token, app, app_deployment, app_job, build, certificate, db_backup, db_backup_policy, deployment, dns_provider, git_connection, github_app, gitlab_app, proxy_host,
     redirect_host, setting, site, stream, user,
 };
+pub use app_jobs::*;
+pub use apps::*;
+pub use db_backups::*;
 pub use git::*;
 pub use proxy::*;
 pub use sites::*;

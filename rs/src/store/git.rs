@@ -2,7 +2,7 @@
 //! The sealed columns (`*_enc`) never serialize and never print.
 
 use sea_orm::sea_query::{Expr, OnConflict};
-use sea_orm::{ActiveModelTrait, ColumnTrait, ConnectionTrait, DbBackend, DbErr, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set, Statement};
+use sea_orm::{ActiveModelTrait, ColumnTrait, DbErr, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set};
 use serde::{Deserialize, Serialize};
 
 use super::go_time::GoTime;
@@ -363,16 +363,10 @@ impl Store {
         rows.into_iter().map(TryInto::try_into).collect()
     }
 
-    /// The names of the apps linked to any of the connections (the apps table belongs to phase 4,
-    /// so this reads two columns only).
+    /// The names of the apps linked to any of the connections.
     pub async fn app_names_using_connections(&self, ids: &[i64]) -> Result<Vec<String>, DbErr> {
-        if ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let marks = vec!["?"; ids.len()].join(",");
-        let sql = format!("SELECT name FROM apps WHERE git_connection_id IN ({marks}) ORDER BY id");
-        let rows = self.db.query_all_raw(Statement::from_sql_and_values(DbBackend::Sqlite, sql, ids.iter().map(|i| (*i).into()))).await?;
-        rows.iter().map(|r| r.try_get_by_index(0)).collect()
+        let apps = self.list_apps().await?;
+        Ok(apps.into_iter().filter(|a| a.git_connection_id.is_some_and(|c| ids.contains(&c))).map(|a| a.name).collect())
     }
 
     // --- Builds ---
