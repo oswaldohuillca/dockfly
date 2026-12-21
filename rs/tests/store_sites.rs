@@ -266,6 +266,11 @@ async fn supersede_ignores_other_sites_and_needs_the_kept_build() {
     }
     assert_eq!(s.supersede_queued(a.id, a2.id).await.unwrap(), [a1.id]);
     assert_eq!(s.get_build(b1.id).await.unwrap().unwrap().status, BUILD_QUEUED);
+    // Two enqueues at once: the older one must not cancel the newer one.
+    let mut newer = mk(b.id);
+    s.create_build(&mut newer).await.unwrap();
+    assert!(s.supersede_queued(b.id, b1.id).await.unwrap().is_empty());
+    assert_eq!(s.get_build(newer.id).await.unwrap().unwrap().status, BUILD_QUEUED);
     assert!(matches!(s.supersede_queued(a.id, 999).await, Err(sea_orm::DbErr::RecordNotFound(_))));
 }
 
