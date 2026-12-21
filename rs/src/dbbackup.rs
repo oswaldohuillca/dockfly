@@ -23,8 +23,9 @@ use flate2::write::GzEncoder;
 use futures_util::future::BoxFuture;
 use futures_util::{StreamExt, stream};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio_util::io::{StreamReader, SyncIoBridge};
+use tokio_util::sync::CancellationToken;
 
 use crate::docker::Docker;
 use crate::objstore;
@@ -277,11 +278,40 @@ pub struct Manager {
     /// Apps with a backup or a restore under way.
     running: Mutex<HashSet<i64>>,
     on_finish: OnceLock<OnFinish>,
+    /// Set by `shutdown`: running backups stop and no new one starts.
+    stopping: CancellationToken,
+    /// How many backups run right now, for `shutdown` to wait on.
+    active: watch::Sender<usize>,
+}
+
+/// Counts a running backup until it is dropped.
+struct Active(Arc<Manager>);
+
+impl Drop for Active {
+    fn drop(&mut self) {
+        self.0.active.send_modify(|n| *n -= 1);
+    }
 }
 
 impl Manager {
     pub fn new(store: Arc<Store>, docker_for: DockerFor, storage: StorageFor, tmp_dir: PathBuf) -> Manager {
-        Manager { store, docker_for, storage, tmp_dir, running: Mutex::default(), on_finish: OnceLock::new() }
+        Manager {
+            store,
+            docker_for,
+            storage,
+            tmp_dir,
+            running: Mutex::default(),
+            on_finish: OnceLock::new(),
+            stopping: CancellationToken::new(),
+            active: watch::Sender::new(0),
+        }
+    }
+
+    /// Stops the running backups and waits until each is recorded as failed and its temporary
+    /// file deleted. Restores are left to finish: one cut halfway leaves the database half written.
+    pub async fn shutdown(&self) {
+        self.stopping.cancel();
+        let _ = self.active.subscribe().wait_for(|n| *n == 0).await;
     }
 
     /// Sets what is called when a backup finishes (once; the notifications of phase 5).
@@ -319,6 +349,13 @@ impl Manager {
         }
         self.container(app).await.map_err(|e| StartError::Other(e.to_string()))?;
         let lease = self.lock(app.id).ok_or(StartError::Busy)?;
+        // Counted before `stopping` is read: `shutdown` cancels and then waits, so it either waits
+        // for this backup or this backup sees it stopping.
+        self.active.send_modify(|n| *n += 1);
+        let active = Active(self.clone());
+        if self.stopping.is_cancelled() {
+            return Err(StartError::Other("Dockfly is stopping".into()));
+        }
         let mut b = store::DBBackup {
             app_id: app.id,
             status: store::DB_BACKUP_RUNNING.into(),
@@ -331,7 +368,7 @@ impl Manager {
         // the caller at the same time.
         let (manager, app, mut work) = (self.clone(), app.clone(), b.clone());
         tokio::spawn(async move {
-            let _lease = lease;
+            let (_lease, _active) = (lease, active);
             manager.run_backup(&app, &mut work).await;
         });
         Ok(b)
@@ -339,9 +376,13 @@ impl Manager {
 
     async fn run_backup(self: &Arc<Self>, app: &store::App, b: &mut store::DBBackup) {
         let mut guard = FailOnDrop::new(self.store.clone(), b);
-        let result = match tokio::time::timeout(TIME_LIMIT, self.backup(app, b)).await {
-            Ok(r) => r,
-            Err(_) => Err(anyhow!("it took more than 2 hours")),
+        // Dropping the dump on a shutdown deletes its temporary file before the row is recorded.
+        let result = tokio::select! {
+            r = tokio::time::timeout(TIME_LIMIT, self.backup(app, b)) => match r {
+                Ok(r) => r,
+                Err(_) => Err(anyhow!("it took more than 2 hours")),
+            },
+            () = self.stopping.cancelled() => Err(anyhow!("interrupted: Dockfly restarted")),
         };
         match result {
             Ok(()) => b.status = store::DB_BACKUP_SUCCESS.into(),
@@ -531,10 +572,9 @@ impl Manager {
         Ok(())
     }
 
-    /// Takes the scheduled backups: every minute it checks which databases are due. Runs until
-    /// its task is dropped.
-    pub async fn run(self: Arc<Self>) {
-        // Dumps left by a crash are secrets nobody will delete.
+    /// Cleans up what a crash left: the dumps in the temporary folder (secrets nobody would
+    /// delete) and the backups recorded as running. Awaited at startup, before the API serves.
+    pub async fn recover(&self) {
         let dir = self.tmp_dir.clone();
         let _ = tokio::task::spawn_blocking(move || {
             for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -547,6 +587,11 @@ impl Manager {
         if let Err(e) = self.store.fail_running_db_backups().await {
             tracing::error!(error = %e, "checking interrupted backups");
         }
+    }
+
+    /// Takes the scheduled backups: every minute it checks which databases are due. Runs until
+    /// its task is dropped.
+    pub async fn run(self: Arc<Self>) {
         let mut every_minute = tokio::time::interval(Duration::from_secs(60));
         every_minute.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -571,6 +616,9 @@ impl Manager {
             let Ok(Some(app)) = self.store.get_app(p.app_id).await else { continue };
             if app.stopped || app.current_deployment_id.is_none() {
                 continue; // stopped: it will be backed up once it runs again
+            }
+            if self.stopping.is_cancelled() {
+                return;
             }
             match self.start(&app, "schedule").await {
                 Ok(_) | Err(StartError::Busy) => {}

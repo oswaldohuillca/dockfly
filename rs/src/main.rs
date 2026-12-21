@@ -9,6 +9,7 @@ use dockfly::docker::{Docker, SelfInfo};
 use dockfly::dockerproxy::Proxy;
 use dockfly::serve::{HEADER_TIMEOUT, SHUTDOWN_GRACE, raise_nofile_limit, serve};
 use tokio::signal::unix::{SignalKind, signal};
+use tokio::task::AbortHandle;
 use tokio_util::sync::CancellationToken;
 
 #[tokio::main]
@@ -97,15 +98,13 @@ async fn run() -> Result<()> {
     let hooks: Arc<dyn dockfly::apps::Hooks> = Arc::new(state.clone());
     state.apps.set_hooks(hooks.clone());
     let mut loops = vec![
-        tokio::spawn(state.apps.clone().run(hooks)),
-        tokio::spawn(state.apps.clone().run_jobs()),
+        spawn_loop("the deploy queue", state.apps.clone().run(hooks)),
+        spawn_loop("the scheduled jobs", state.apps.clone().run_jobs()),
     ];
     if let Some(backups) = &state.db_backups {
         // Before the API serves: a backup it starts must not be taken for an interrupted one.
-        if let Err(e) = state.store.fail_running_db_backups().await {
-            tracing::error!(error = %e, "checking interrupted backups");
-        }
-        loops.push(tokio::spawn(backups.clone().run()));
+        backups.recover().await;
+        loops.push(spawn_loop("the scheduled backups", backups.clone().run()));
     }
     let store = state.store.clone();
     let app = api::router(state.clone());
@@ -145,10 +144,19 @@ async fn run() -> Result<()> {
             tracing::warn!("some builds were still running after {SHUTDOWN_GRACE:?}");
         }
     };
-    // The deploy queue, the scheduled jobs and the backups stop with the rest, as Go's context.
+    // Running deployments and backups are cancelled and waited for in the same grace, then the
+    // loops stop, as Go's context and `wg.Wait()`.
     let background = async {
         wait(stopped.clone()).await;
-        loops.iter().for_each(|l| l.abort());
+        let backups = async {
+            if let Some(b) = &state.db_backups {
+                b.shutdown().await;
+            }
+        };
+        if tokio::time::timeout(SHUTDOWN_GRACE, async { tokio::join!(state.apps.shutdown(), backups) }).await.is_err() {
+            tracing::warn!("some deployments or backups were still running after {SHUTDOWN_GRACE:?}");
+        }
+        loops.iter().for_each(AbortHandle::abort);
     };
     tokio::join!(
         serve(listener, app, wait(stopped.clone()), HEADER_TIMEOUT, SHUTDOWN_GRACE),
@@ -161,6 +169,20 @@ async fn run() -> Result<()> {
     store.db().clone().close().await.context("closing the database")?;
     tracing::info!("dockfly stopped");
     Ok(())
+}
+
+/// Spawns a background loop; a panic in it is logged. The handle stops it at shutdown.
+fn spawn_loop(name: &'static str, run: impl Future<Output = ()> + Send + 'static) -> AbortHandle {
+    let task = tokio::spawn(run);
+    let abort = task.abort_handle();
+    tokio::spawn(async move {
+        if let Err(e) = task.await
+            && !e.is_cancelled()
+        {
+            tracing::error!("{name} stopped: {e}");
+        }
+    });
+    abort
 }
 
 /// Creates Dockfly's network if it does not exist and connects Dockfly's own container to it: the

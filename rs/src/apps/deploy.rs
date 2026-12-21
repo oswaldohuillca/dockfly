@@ -59,7 +59,8 @@ impl Manager {
                 let rounded = (start.elapsed() + Duration::from_millis(500)).as_secs();
                 say!(log, "\n✔ Deployed in {}", go_secs(rounded));
             }
-            Err(_) if canceled.is_cancelled() => {
+            // Cut by a shutdown, it fails like Go's deploy whose context is cancelled.
+            Err(_) if canceled.is_cancelled() && !self.stopping.is_cancelled() => {
                 let _ = st.finish_app_deployment(id, store::DEPLOY_CANCELED, "canceled").await;
                 say!(log, "\n✘ canceled");
             }

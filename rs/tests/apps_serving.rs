@@ -119,12 +119,14 @@ async fn upgrade_routes_go_apps() {
 struct Binary {
     child: Child,
     base: String,
+    /// Reads the log while it runs, so a full pipe never blocks the child.
+    log: Option<std::thread::JoinHandle<String>>,
 }
 
 impl Binary {
     async fn start(data: &Path, env: &[(&str, &str)]) -> Binary {
         let (panel, sites) = (common::free_port(), common::free_port());
-        let child = Command::new(env!("CARGO_BIN_EXE_dockfly"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_dockfly"))
             .env_clear()
             .env("DOCKFLY_DATA_DIR", data)
             .env("DOCKFLY_LISTEN", format!("127.0.0.1:{panel}"))
@@ -137,7 +139,9 @@ impl Binary {
             .spawn()
             .unwrap();
         let base = format!("http://127.0.0.1:{panel}");
-        let b = Binary { child, base };
+        let stdout = child.stdout.take().unwrap();
+        let log = Some(std::thread::spawn(move || std::io::read_to_string(stdout).unwrap_or_default()));
+        let b = Binary { child, base, log };
         eventually("the panel", || async { tokio::net::TcpStream::connect(("127.0.0.1", panel)).await.ok() }).await;
         b
     }
@@ -148,7 +152,7 @@ impl Binary {
         assert_eq!(unsafe { libc::kill(self.child.id() as i32, libc::SIGTERM) }, 0);
         for _ in 0..300 {
             if let Some(status) = self.child.try_wait().unwrap() {
-                let log = std::io::read_to_string(self.child.stdout.take().unwrap()).unwrap();
+                let log = self.log.take().unwrap().join().unwrap();
                 return (status.code(), log);
             }
             tokio::time::sleep(Duration::from_millis(50)).await;

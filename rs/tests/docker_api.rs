@@ -32,6 +32,11 @@ async fn started(fake: &FakeDocker, network: &str) -> common::TestApp {
     app
 }
 
+/// The app without Docker: a missing socket, even with `DOCKFLY_DOCKER_TESTS=1`.
+async fn no_docker() -> common::TestApp {
+    common::start_configured(|c| c.docker_socket = c.data_dir.join("no-docker.sock").display().to_string()).await
+}
+
 /// Plays Dockfly's container, on `networks`.
 fn set_self(fake: &FakeDocker, networks: &[&str]) {
     let ips = networks.iter().enumerate().map(|(i, n)| (n.to_string(), format!("172.30.0.{}", i + 2))).collect();
@@ -59,7 +64,7 @@ fn connects(fake: &FakeDocker, container: &str) -> Vec<String> {
 #[tokio::test]
 async fn containers_endpoint() {
     // No Docker.
-    let app = common::start().await;
+    let app = no_docker().await;
     let setup: Value = serde_json::from_str(ADMIN).unwrap();
     assert_eq!(send(&app, Method::POST, "/setup", setup).await.0, 201);
     assert_eq!(send(&app, Method::GET, "/docker/containers", Value::Null).await, (200, json!({"available": false, "containers": []})));
@@ -90,7 +95,7 @@ async fn containers_endpoint() {
 #[tokio::test]
 async fn reachability() {
     // Without Docker: Go's warning.
-    let app = common::start().await;
+    let app = no_docker().await;
     assert_eq!(ensure_reachable(&app.state, "web").await, Err(NO_DOCKER.to_string()));
 
     let fake = fake_docker::start().await;
@@ -154,7 +159,7 @@ async fn stream_published() {
     let published = |list: &Value| list.as_array().unwrap().iter().map(|s| s["published"].clone()).collect::<Vec<_>>();
 
     // Without Docker: unknown.
-    let app = common::start().await;
+    let app = no_docker().await;
     let setup: Value = serde_json::from_str(ADMIN).unwrap();
     assert_eq!(send(&app, Method::POST, "/setup", setup).await.0, 201);
     assert_eq!(send(&app, Method::POST, "/streams", stream("tcp", 25432)).await.0, 201);
