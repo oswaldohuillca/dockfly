@@ -9,16 +9,19 @@
 pub mod dns;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
+use axum::body::Bytes;
 use chrono::{DateTime, TimeDelta, Utc};
 use instant_acme::{
-    Account, AccountCredentials, AuthorizationState, AuthorizationStatus, ChallengeType, Identifier, LetsEncrypt, NewAccount, NewOrder, Order,
-    OrderStatus, RetryPolicy,
+    Account, AccountCredentials, AuthorizationState, AuthorizationStatus, BodyWrapper, BytesResponse, ChallengeType, HttpClient,
+    Identifier, LetsEncrypt, NewAccount, NewOrder, Order, OrderStatus, RetryPolicy,
 };
 use tokio::sync::watch;
 
@@ -68,6 +71,38 @@ const PROPAGATION_POLL: Duration = Duration::from_secs(5);
 /// How long the CA gets to validate the challenges and to issue the certificate.
 const VALIDATION_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// The longest a single request to the CA may take, answer included.
+const CA_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// instant-acme's HTTP client. Its own has no timeout, so a CA that stops answering would block
+/// every later order.
+struct CaClient {
+    http: reqwest::Client,
+    timeout: Duration,
+}
+
+impl HttpClient for CaClient {
+    fn request(&self, req: axum::http::Request<BodyWrapper<Bytes>>) -> Pin<Box<dyn Future<Output = Result<BytesResponse, instant_acme::Error>> + Send>> {
+        use instant_acme::Error;
+        let (http, timeout) = (self.http.clone(), self.timeout);
+        Box::pin(async move {
+            let (parts, body) = req.into_parts();
+            let body = axum::body::to_bytes(axum::body::Body::new(body), usize::MAX).await.map_err(|e| Error::Other(e.into()))?;
+            let mut req = reqwest::Request::try_from(axum::http::Request::from_parts(parts, body)).map_err(|e| Error::Other(e.into()))?;
+            *req.timeout_mut() = Some(timeout);
+            let failed = |e: reqwest::Error| match e.is_timeout() {
+                true => Error::Other(format!("the certificate authority did not answer within {timeout:?}").into()),
+                false => Error::Other(e.into()),
+            };
+            let resp = http.execute(req).await.map_err(failed)?;
+            let mut head = axum::http::Response::new(());
+            (*head.status_mut(), *head.headers_mut()) = (resp.status(), resp.headers().clone());
+            let body = resp.bytes().await.map_err(failed)?;
+            Ok(BytesResponse { parts: head.into_parts().0, body: Box::new(body) })
+        })
+    }
+}
+
 pub struct AcmeIssuer {
     directory_url: String,
     email: String,
@@ -82,6 +117,9 @@ pub struct AcmeIssuer {
     /// Test seam only: a PEM root to trust for the directory instead of the platform's (Pebble's test CA).
     #[doc(hidden)]
     pub ca_root: Option<PathBuf>,
+    /// Test seam only: the limit of each request to the CA.
+    #[doc(hidden)]
+    pub ca_timeout: Duration,
 }
 
 impl AcmeIssuer {
@@ -96,14 +134,19 @@ impl AcmeIssuer {
             account: tokio::sync::Mutex::new(None),
             doh: DOH_RESOLVERS.iter().map(|s| s.to_string()).collect(),
             ca_root: None,
+            ca_timeout: CA_TIMEOUT,
         }
     }
 
     fn builder(&self) -> Result<instant_acme::AccountBuilder> {
-        Ok(match &self.ca_root {
-            Some(root) => Account::builder_with_root(root)?,
-            None => Account::builder()?,
-        })
+        let mut http = reqwest::Client::builder()
+            // Only a test's directory is plain HTTP.
+            .https_only(!self.directory_url.starts_with("http:"))
+            .redirect(reqwest::redirect::Policy::none());
+        if let Some(root) = &self.ca_root {
+            http = http.tls_certs_only([reqwest::Certificate::from_pem(&std::fs::read(root)?)?]);
+        }
+        Ok(Account::builder_with_http(Box::new(CaClient { http: http.build()?, timeout: self.ca_timeout })))
     }
 
     /// Loads the account for this directory from `acme-account.json`, or creates and saves one.
@@ -371,6 +414,9 @@ async fn doh_txt(http: &reqwest::Client, resolver: &str, name: &str) -> Vec<Stri
 const RENEW_BEFORE: TimeDelta = TimeDelta::days(30);
 const FIRST_BACKOFF: TimeDelta = TimeDelta::hours(1);
 const MAX_BACKOFF: TimeDelta = TimeDelta::hours(24);
+/// The least time between two retries the user triggers for one set. With the first failure, that is
+/// at most the 5 failed validations per hostname and hour Let's Encrypt allows.
+const USER_RETRY_EVERY: TimeDelta = TimeDelta::minutes(15);
 const CHECK_EVERY: Duration = Duration::from_secs(12 * 3600);
 /// The shortest sleep between passes, so nothing can retry in a tight loop.
 const MIN_WAKE: Duration = Duration::from_secs(60);
@@ -402,12 +448,25 @@ pub struct Manager {
     certs: Arc<CertStore>,
     tracker: Arc<CertTracker>,
     in_flight: Mutex<HashSet<CertRequest>>,
-    /// After a failure: when to try again and the wait that led there. Persisted, so a restart keeps it.
-    backoff: Mutex<HashMap<CertRequest, (DateTime<Utc>, TimeDelta)>>,
+    /// Persisted, so a restart keeps it.
+    backoff: Mutex<HashMap<CertRequest, Backoff>>,
     /// Issued certificates `acme.json` could not take: still served, and saved again with the next write.
     unsaved: Mutex<Vec<StoredCert>>,
     /// Serializes the load-upsert-save of `acme.json`.
     file: tokio::sync::Mutex<()>,
+    /// Whether the proxy is up to answer HTTP-01 challenges.
+    http_ready: Box<dyn Fn() -> bool + Send + Sync>,
+}
+
+/// A failed set's wait.
+#[derive(Clone, Copy)]
+struct Backoff {
+    /// When to try again.
+    at: DateTime<Utc>,
+    /// The wait that led there; the next one doubles it.
+    wait: TimeDelta,
+    /// The last retry the user triggered; in the future while it is still to come.
+    user_at: Option<DateTime<Utc>>,
 }
 
 /// Holds a request's in-flight slot; freed on drop, also when the pass is cancelled.
@@ -427,21 +486,25 @@ struct BackoffEntry {
     /// RFC 3339.
     retry_at: String,
     wait_secs: i64,
+    /// RFC 3339.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    user_retry_at: Option<String>,
 }
 
 impl Manager {
-    pub fn new(issuer: Arc<dyn Issuer>, acme_json: PathBuf, certs: Arc<CertStore>, tracker: Arc<CertTracker>) -> Manager {
+    pub fn new(issuer: Arc<dyn Issuer>, acme_json: PathBuf, certs: Arc<CertStore>, tracker: Arc<CertTracker>, http_ready: Box<dyn Fn() -> bool + Send + Sync>) -> Manager {
         // acme.json is `<data>/traefik/acme.json`.
         let data = acme_json.parent().and_then(|p| p.parent()).unwrap_or(std::path::Path::new("."));
         let backoff_path = data.join("acme-backoff.json");
+        let time = |t: &str| DateTime::parse_from_rfc3339(t).ok().map(|t| t.with_timezone(&Utc));
         let backoff = std::fs::read(&backoff_path)
             .ok()
             .and_then(|d| serde_json::from_slice::<Vec<BackoffEntry>>(&d).ok())
             .unwrap_or_default()
             .into_iter()
             .filter_map(|e| {
-                let at = DateTime::parse_from_rfc3339(&e.retry_at).ok()?.with_timezone(&Utc);
-                Some((CertRequest { resolver: e.resolver, domains: e.domains }, (at, TimeDelta::seconds(e.wait_secs))))
+                let b = Backoff { at: time(&e.retry_at)?, wait: TimeDelta::seconds(e.wait_secs), user_at: e.user_retry_at.as_deref().and_then(time) };
+                Some((CertRequest { resolver: e.resolver, domains: e.domains }, b))
             })
             .collect();
         Manager {
@@ -454,6 +517,7 @@ impl Manager {
             backoff: Mutex::new(backoff),
             unsaved: Mutex::default(),
             file: tokio::sync::Mutex::new(()),
+            http_ready,
         }
     }
 
@@ -467,10 +531,16 @@ impl Manager {
         certs
     }
 
-    fn save_backoff(&self, backoff: &HashMap<CertRequest, (DateTime<Utc>, TimeDelta)>) {
+    fn save_backoff(&self, backoff: &HashMap<CertRequest, Backoff>) {
         let entries: Vec<BackoffEntry> = backoff
             .iter()
-            .map(|(r, (at, w))| BackoffEntry { resolver: r.resolver.clone(), domains: r.domains.clone(), retry_at: at.to_rfc3339(), wait_secs: w.num_seconds() })
+            .map(|(r, b)| BackoffEntry {
+                resolver: r.resolver.clone(),
+                domains: r.domains.clone(),
+                retry_at: b.at.to_rfc3339(),
+                wait_secs: b.wait.num_seconds(),
+                user_retry_at: b.user_at.map(|t| t.to_rfc3339()),
+            })
             .collect();
         let saved = serde_json::to_vec_pretty(&entries).map_err(anyhow::Error::from).and_then(|d| write_private(&self.backoff_path, &d));
         if let Err(e) = saved {
@@ -498,16 +568,35 @@ impl Manager {
         {
             let mut backoff = self.backoff.lock().expect("backoff lock");
             let before = backoff.len();
-            backoff.retain(|r, _| wanted.contains(r));
-            if backoff.len() != before {
+            // A set that is no longer wanted keeps its wait: switching SSL off and on is no way around it.
+            backoff.retain(|r, b| wanted.contains(r) || b.at > now);
+            let mut changed = backoff.len() != before;
+            let retries = self.tracker.take_retries();
+            for (_, b) in backoff.iter_mut().filter(|(r, _)| retries.contains(&r.domains)) {
+                // Now, or as soon as the last one is far enough. One already to come covers this save.
+                let next = b.user_at.map_or(now, |t| now.max(t + USER_RETRY_EVERY));
+                if next < b.at {
+                    (b.at, b.user_at) = (next, Some(next));
+                    changed = true;
+                }
+            }
+            if changed {
                 self.save_backoff(&backoff);
             }
         }
         // A custom certificate is the user's to renew: ACME stays out of whatever it covers whole.
         let own = CertStore::new();
         own.replace(custom, &[]);
+        let http_ready = (self.http_ready)();
+        // Whether acme.json can be written, checked before the pass' first order.
+        let mut writable = None;
         for req in wanted {
-            if req.domains.is_empty() || own.covering(&req.domains).is_some() || self.backoff.lock().expect("backoff lock").get(req).is_some_and(|(at, _)| *at > now) {
+            if req.domains.is_empty() || own.covering(&req.domains).is_some() || self.backoff.lock().expect("backoff lock").get(req).is_some_and(|b| b.at > now) {
+                continue;
+            }
+            // Nothing would answer the challenge. Not a failure of the set, so nothing is recorded.
+            if req.resolver == CERT_RESOLVER && !http_ready {
+                tracing::warn!("the proxy isn't running: not ordering the certificate for {}", req.domains.join(", "));
                 continue;
             }
             if !self.in_flight.lock().expect("in-flight lock").insert(req.clone()) {
@@ -517,6 +606,15 @@ impl Manager {
             // From ACME certificates only (a custom one partly covering the set must not trigger a new order
             // every pass), and inside the slot: a pass that just finished has already stored its certificate.
             if acme_expiry(&self.acme_certs(), &req.domains).is_some_and(|t| t - now >= RENEW_BEFORE) {
+                continue;
+            }
+            // An order whose certificate can't be kept is wasted: the next start would repeat it.
+            if writable.is_none() {
+                writable = Some(self.save(None).await.map_err(|e| format!("{e:#}")));
+            }
+            if let Some(Err(msg)) = &writable {
+                tracing::error!("not ordering the certificate for {}: {msg}", req.domains.join(", "));
+                self.tracker.record_error(&req.domains, msg, now);
                 continue;
             }
             match self.issuer.issue(req).await {
@@ -530,7 +628,9 @@ impl Manager {
                         }
                     }
                     let cert = StoredCert { resolver: req.resolver.clone(), main: req.domains[0].clone(), sans: req.domains[1..].to_vec(), chain_pem, key_pem };
-                    if let Err(e) = self.save(cert, custom).await {
+                    let saved = self.save(Some(cert)).await;
+                    self.certs.replace(custom, &self.acme_certs());
+                    if let Err(e) = saved {
                         // Served from memory; not a reason to back off the set.
                         let msg = format!("{e:#}");
                         tracing::warn!("certificate for {} could not be saved: {msg}", req.domains.join(", "));
@@ -542,43 +642,37 @@ impl Manager {
                     tracing::warn!("certificate for {} failed: {msg}", req.domains.join(", "));
                     self.tracker.record_error(&req.domains, &msg, now);
                     let mut backoff = self.backoff.lock().expect("backoff lock");
-                    let wait = backoff.get(req).map_or(FIRST_BACKOFF, |(_, w)| (*w * 2).min(MAX_BACKOFF));
-                    backoff.insert(req.clone(), (now + wait, wait));
+                    let last = backoff.get(req).copied();
+                    let wait = last.map_or(FIRST_BACKOFF, |b| (b.wait * 2).min(MAX_BACKOFF));
+                    backoff.insert(req.clone(), Backoff { at: now + wait, wait, user_at: last.and_then(|b| b.user_at) });
                     self.save_backoff(&backoff);
                 }
             }
         }
     }
 
-    /// Stores `cert` in `acme.json` (with any earlier unsaved ones) and the `CertStore`; on a write error it is
-    /// kept in memory and still served.
-    async fn save(&self, cert: StoredCert, custom: &[CustomCert]) -> Result<()> {
+    /// Writes `acme.json` with `cert` and the certificates an earlier write could not take. On an error
+    /// they stay in memory.
+    async fn save(&self, cert: Option<StoredCert>) -> Result<()> {
         let _file = self.file.lock().await;
-        let saved = (|| {
-            let mut acme = AcmeJson::load(&self.acme_json)?;
-            for c in self.unsaved.lock().expect("unsaved lock").iter().chain([&cert]) {
-                acme.upsert(c.clone());
-            }
-            acme.save(&self.acme_json)
-        })();
-        {
-            let mut unsaved = self.unsaved.lock().expect("unsaved lock");
-            match saved {
-                Ok(()) => unsaved.clear(),
-                Err(_) => {
-                    unsaved.retain(|c| (c.resolver.as_str(), c.main.as_str()) != (cert.resolver.as_str(), cert.main.as_str()));
-                    unsaved.push(cert);
-                }
-            }
+        let mut unsaved = self.unsaved.lock().expect("unsaved lock");
+        if let Some(cert) = cert {
+            unsaved.retain(|c| !c.same_set(&cert));
+            unsaved.push(cert);
         }
-        self.certs.replace(custom, &self.acme_certs());
-        saved
+        let mut acme = AcmeJson::load(&self.acme_json)?;
+        for c in unsaved.iter() {
+            acme.upsert(c.clone());
+        }
+        acme.save(&self.acme_json)?;
+        unsaved.clear();
+        Ok(())
     }
 
     /// Time until the next pass: 12 h, or sooner when a backoff ends, never under a minute.
     fn next_wake(&self, now: DateTime<Utc>) -> Duration {
         let backoff = self.backoff.lock().expect("backoff lock");
-        let soonest = backoff.values().map(|(at, _)| (*at - now).to_std().unwrap_or_default()).min();
+        let soonest = backoff.values().map(|b| (b.at - now).to_std().unwrap_or_default()).min();
         soonest.map_or(CHECK_EVERY, |s| s.min(CHECK_EVERY)).max(MIN_WAKE)
     }
 
@@ -633,6 +727,8 @@ mod tests {
         calls: Mutex<Vec<CertRequest>>,
         fail: bool,
         delay: Duration,
+        /// Replaced by a file while issuing, so `acme.json` can't be saved.
+        breaks: Option<PathBuf>,
     }
 
     #[async_trait]
@@ -640,6 +736,10 @@ mod tests {
         async fn issue(&self, req: &CertRequest) -> Result<(String, String)> {
             self.calls.lock().unwrap().push(req.clone());
             tokio::time::sleep(self.delay).await;
+            if let Some(dir) = &self.breaks {
+                let _ = std::fs::remove_dir_all(dir);
+                std::fs::write(dir, "").unwrap();
+            }
             if self.fail {
                 bail!("urn:ietf:params:acme:error:rateLimited: too many certificates");
             }
@@ -658,8 +758,12 @@ mod tests {
     }
 
     fn manager(fake: Arc<Fake>, dir: &tempfile::TempDir) -> (Manager, Arc<CertStore>, Arc<CertTracker>) {
+        manager_with(fake, dir, || true)
+    }
+
+    fn manager_with(issuer: Arc<dyn Issuer>, dir: &tempfile::TempDir, http_ready: impl Fn() -> bool + Send + Sync + 'static) -> (Manager, Arc<CertStore>, Arc<CertTracker>) {
         let (certs, tracker) = (Arc::new(CertStore::new()), Arc::new(CertTracker::default()));
-        (Manager::new(fake, dir.path().join("traefik/acme.json"), certs.clone(), tracker.clone()), certs, tracker)
+        (Manager::new(issuer, dir.path().join("traefik/acme.json"), certs.clone(), tracker.clone(), Box::new(http_ready)), certs, tracker)
     }
 
     #[tokio::test]
@@ -781,9 +885,8 @@ mod tests {
     #[tokio::test]
     async fn unsaved_certificate_is_still_served_without_backoff() {
         let dir = tempfile::tempdir().unwrap();
-        // acme.json's directory is a file: every save fails.
-        std::fs::write(dir.path().join("traefik"), "").unwrap();
-        let fake = Arc::new(Fake::default());
+        // acme.json's directory turns into a file during the order: the save fails.
+        let fake = Arc::new(Fake { breaks: Some(dir.path().join("traefik")), ..Default::default() });
         let (m, certs, tracker) = manager(fake.clone(), &dir);
         let wanted = [req(CERT_RESOLVER, &["mem.test"])];
         m.ensure(&wanted, &[], now()).await;
@@ -794,6 +897,175 @@ mod tests {
         assert!(!tracker.status(&[], &["mem.test".into()], now(), &HashMap::new())[0].error.is_empty());
         m.ensure(&wanted, &[], now()).await;
         assert_eq!(fake.calls(), 1);
+        // Once acme.json can be written again, the next pass that orders saves it too.
+        std::fs::remove_file(dir.path().join("traefik")).unwrap();
+        m.save(None).await.unwrap();
+        assert_eq!(AcmeJson::load(&dir.path().join("traefik/acme.json")).unwrap().certificates()[0].main, "mem.test");
+    }
+
+    #[tokio::test]
+    async fn unwritable_acme_json_orders_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("traefik"), "").unwrap();
+        let fake = Arc::new(Fake::default());
+        let (m, _, tracker) = manager(fake.clone(), &dir);
+        let wanted = [req(CERT_RESOLVER, &["a.test"]), req("dns-x", &["b.test"])];
+        m.ensure(&wanted, &[], now()).await;
+        assert_eq!(fake.calls(), 0);
+        for d in ["a.test", "b.test"] {
+            let st = &tracker.status(&[], &[d.into()], now(), &HashMap::new())[0];
+            assert!(st.error.contains("acme.json"), "{d}: {}", st.error);
+        }
+        assert!(m.backoff.lock().unwrap().is_empty());
+        std::fs::remove_file(dir.path().join("traefik")).unwrap();
+        m.ensure(&wanted, &[], now()).await;
+        assert_eq!(fake.calls(), 2);
+    }
+
+    #[tokio::test]
+    async fn sets_sharing_a_main_domain_are_ordered_once_each() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Arc::new(Fake::default());
+        let wanted = [req(CERT_RESOLVER, &["a.test", "b.test"]), req(CERT_RESOLVER, &["a.test", "c.test"])];
+        for _ in 0..3 {
+            // A new manager each time, so only acme.json remembers.
+            manager(fake.clone(), &dir).0.ensure(&wanted, &[], now()).await;
+        }
+        assert_eq!(fake.calls(), 2);
+    }
+
+    #[tokio::test]
+    async fn without_the_proxy_only_dns01_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Arc::new(Fake::default());
+        let up = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ready = up.clone();
+        let (m, _, tracker) = manager_with(fake.clone(), &dir, move || ready.load(std::sync::atomic::Ordering::SeqCst));
+        let wanted = [req(CERT_RESOLVER, &["http.test"]), req("dns-cloudflare", &["dns.test"])];
+        m.ensure(&wanted, &[], now()).await;
+        assert_eq!(*fake.calls.lock().unwrap(), [wanted[1].clone()]);
+        assert!(m.backoff.lock().unwrap().is_empty());
+        assert!(tracker.status(&[], &["http.test".into()], now(), &HashMap::new())[0].error.is_empty());
+        up.store(true, std::sync::atomic::Ordering::SeqCst);
+        m.ensure(&wanted, &[], now()).await;
+        assert_eq!(fake.calls(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_save_retries_its_set_at_most_every_15_minutes() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Arc::new(Fake { fail: true, ..Default::default() });
+        let (m, _, tracker) = manager(fake.clone(), &dir);
+        let (a, b) = (req(CERT_RESOLVER, &["a.test", "www.a.test"]), req(CERT_RESOLVER, &["b.test"]));
+        let wanted = [a.clone(), b.clone()];
+        let at = |mins: i64| now() + TimeDelta::minutes(mins);
+        let tries = |r: &CertRequest| fake.calls.lock().unwrap().iter().filter(|c| *c == r).count();
+        m.ensure(&wanted, &[], at(0)).await;
+        // An apply that isn't a save of this set changes nothing.
+        m.ensure(&wanted, &[], at(1)).await;
+        assert_eq!((tries(&a), tries(&b)), (1, 1));
+        // The first save tries at once, and only its own set.
+        tracker.request_retry(&a.domains);
+        m.ensure(&wanted, &[], at(3)).await;
+        assert_eq!((tries(&a), tries(&b)), (2, 1));
+        // Saving over and over adds one try, 15 minutes after the last one.
+        for min in 4..18 {
+            tracker.request_retry(&a.domains);
+            m.ensure(&wanted, &[], at(min)).await;
+            assert_eq!(tries(&a), 2, "at +{min} min");
+        }
+        assert_eq!(m.next_wake(at(16)), Duration::from_secs(120));
+        // A restart keeps the count, and so does switching SSL off and on.
+        let (m, _, tracker) = manager(fake.clone(), &dir);
+        tracker.request_retry(&a.domains);
+        m.ensure(std::slice::from_ref(&b), &[], at(17)).await;
+        tracker.request_retry(&a.domains);
+        m.ensure(&wanted, &[], at(17)).await;
+        assert_eq!(tries(&a), 2);
+        m.ensure(&wanted, &[], at(18)).await;
+        assert_eq!(tries(&a), 3);
+        // Worst case: a save every minute stays within 5 failures in any hour.
+        for min in 19..180 {
+            tracker.request_retry(&a.domains);
+            let before = tries(&a);
+            m.ensure(&wanted, &[], at(min)).await;
+            assert_eq!(tries(&a) - before, usize::from((min - 3) % 15 == 0), "at +{min} min");
+        }
+    }
+
+    /// A CA at `http://…` that signs nothing and checks nothing; it stops answering at `silent`.
+    async fn mock_ca(silent: &'static str) -> String {
+        use axum::http::{HeaderMap, StatusCode, Uri};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let url = base.clone();
+        let app = axum::Router::new().fallback(move |uri: Uri| async move {
+            let path = uri.path().to_string();
+            if path == silent {
+                std::future::pending::<()>().await;
+            }
+            let body = match path.as_str() {
+                "/dir" => serde_json::json!({"newNonce": format!("{base}/nonce"), "newAccount": format!("{base}/account"), "newOrder": format!("{base}/order"), "revokeCert": base, "keyChange": base}),
+                "/order" => serde_json::json!({"status": "pending", "authorizations": [format!("{base}/authz")], "finalize": format!("{base}/finalize")}),
+                "/authz" => serde_json::json!({"identifier": {"type": "dns", "value": "a.test"}, "status": "pending", "challenges": [{"type": "dns-01", "url": format!("{base}/challenge"), "token": "tok", "status": "pending"}]}),
+                _ => serde_json::json!({"status": "valid"}),
+            };
+            let mut headers = HeaderMap::new();
+            headers.insert("replay-nonce", "nonce".parse().unwrap());
+            headers.insert("location", format!("{base}{path}/1").parse().unwrap());
+            (StatusCode::OK, headers, body.to_string())
+        });
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        url
+    }
+
+    #[derive(Clone, Default)]
+    struct FakeDns(Arc<Mutex<Vec<String>>>);
+
+    #[async_trait]
+    impl DnsApi for FakeDns {
+        async fn set_txt(&self, fqdn: &str, _: &str) -> Result<()> {
+            self.0.lock().unwrap().push(format!("set {fqdn}"));
+            Ok(())
+        }
+        async fn remove_txt(&self, fqdn: &str, _: &str) -> Result<()> {
+            self.0.lock().unwrap().push(format!("remove {fqdn}"));
+            Ok(())
+        }
+    }
+
+    fn issuer(url: &str, dir: &tempfile::TempDir, dns: FakeDns) -> AcmeIssuer {
+        crate::install_crypto_provider();
+        let dns: DnsFactory = Arc::new(move |_| Ok(Box::new(dns.clone()) as Box<dyn DnsApi>));
+        let mut i = AcmeIssuer::new(url, "", dir.path().join("acme-account.json"), Arc::default(), dns, reqwest::Client::new());
+        i.doh = Vec::new();
+        assert_eq!(i.ca_timeout, Duration::from_secs(30));
+        i.ca_timeout = Duration::from_millis(300);
+        i
+    }
+
+    #[tokio::test]
+    async fn a_silent_ca_fails_each_set_and_backs_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = format!("{}/dir", mock_ca("/dir").await);
+        let (m, _, tracker) = manager_with(Arc::new(issuer(&ca, &dir, FakeDns::default())), &dir, || true);
+        let wanted = [req(CERT_RESOLVER, &["a.test"]), req(CERT_RESOLVER, &["b.test"])];
+        tokio::time::timeout(Duration::from_secs(10), m.ensure(&wanted, &[], now())).await.expect("the pass must end");
+        assert_eq!(m.backoff.lock().unwrap().len(), 2);
+        let st = &tracker.status(&[], &["b.test".into()], now(), &HashMap::new())[0];
+        assert!(st.error.contains("did not answer within"), "{}", st.error);
+        assert_eq!(st.hint, "", "port 80 has nothing to do with it");
+    }
+
+    #[tokio::test]
+    async fn a_ca_that_goes_silent_leaves_no_txt_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let dns = FakeDns::default();
+        let ca = format!("{}/dir", mock_ca("/challenge").await);
+        let order = req("dns-x", &["a.test"]);
+        let err = tokio::time::timeout(Duration::from_secs(10), issuer(&ca, &dir, dns.clone()).issue(&order)).await.expect("the order must end").unwrap_err();
+        assert!(format!("{err:#}").contains("did not answer within"), "{err:#}");
+        assert_eq!(*dns.0.lock().unwrap(), ["set _acme-challenge.a.test", "remove _acme-challenge.a.test"]);
     }
 
     #[tokio::test]

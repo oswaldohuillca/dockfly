@@ -283,3 +283,93 @@ async fn shutdown_frees_the_ports() {
     assert!(started.elapsed() < Duration::from_secs(10));
     std::net::TcpListener::bind(("127.0.0.1", app.http_port)).expect("the port is free again");
 }
+
+/// Waits until `n` orders were made, then a little longer for one too many.
+async fn wait_calls(app: &common::TestApp, n: usize) {
+    for _ in 0..100 {
+        if calls(app).len() >= n {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(calls(app).len(), n, "{:?}", calls(app));
+}
+
+#[tokio::test]
+async fn saving_a_host_or_redirect_retries_its_certificate() {
+    let app = common::start_configured(|c| c.proxy = true).await;
+    let (cookie, _) = setup(&app, false).await;
+    let send = |m: reqwest::Method, path: &'static str, body: Value| {
+        let r = reqwest::Client::new().request(m, format!("{}{path}", app.base)).header(COOKIE, &cookie).json(&body);
+        async move { assert!(r.send().await.unwrap().status().is_success(), "{path}") }
+    };
+    use reqwest::Method;
+    let host = |d: &str| json!({"domains": [d], "target_type": "external", "forward_host": "127.0.0.1", "forward_port": 9, "ssl": true});
+    let redirect = json!({"domains": ["old.test"], "target": "https://new.test", "ssl": true});
+    // Each new set is ordered once (the fake issuer fails it); saving another set doesn't repeat it.
+    send(Method::POST, "/api/proxy-hosts", host("a.test")).await;
+    wait_calls(&app, 1).await;
+    send(Method::POST, "/api/redirects", redirect.clone()).await;
+    wait_calls(&app, 2).await;
+    // Saving a set again retries it, once.
+    for _ in 0..3 {
+        send(Method::PUT, "/api/proxy-hosts/1", host("a.test")).await;
+    }
+    wait_calls(&app, 3).await;
+    for _ in 0..3 {
+        send(Method::PUT, "/api/redirects/1", redirect.clone()).await;
+    }
+    wait_calls(&app, 4).await;
+    let of = |d: &str| calls(&app).iter().filter(|c| c[0] == d).count();
+    assert_eq!((of("a.test"), of("old.test")), (2, 2));
+}
+
+#[tokio::test]
+async fn no_http01_order_while_the_proxy_is_down() {
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = taken.local_addr().unwrap().to_string();
+    let app = common::start_configured(|c| {
+        c.proxy = true;
+        c.http_addr = addr;
+    })
+    .await;
+    app.state.store.create_proxy_host(&mut host("down.test", 9, true)).await.unwrap();
+    app.state.apply().await.unwrap();
+    wait_calls(&app, 0).await;
+    assert!(!app.dir.path().join("acme-backoff.json").exists());
+}
+
+/// Collects what is logged on this thread.
+#[derive(Clone, Default)]
+struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn dns_credentials_that_cannot_be_decrypted_are_reported() {
+    let log = Log::default();
+    let writer = log.clone();
+    let sub = tracing_subscriber::fmt().with_ansi(false).with_writer(move || writer.clone()).finish();
+    let _guard = tracing::subscriber::set_default(sub);
+    let app = common::start().await;
+    let mut p = dockfly::store::DnsProvider {
+        provider: "cloudflare".into(),
+        env_enc: b"not-a-sealed-value".to_vec(),
+        zones: vec!["zone.test".into()],
+        ..Default::default()
+    };
+    app.state.store.create_dns_provider(&mut p).await.unwrap();
+    app.state.apply().await.unwrap();
+    let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    assert!(text.lines().any(|l| l.contains("WARN") && l.contains("cloudflare") && l.contains("can't be decrypted")), "{text}");
+    assert!(!text.contains("not-a-sealed-value"), "{text}");
+}

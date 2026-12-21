@@ -6,7 +6,7 @@
 //! per-domain status. PEM-to-rustls conversion and SNI normalization come from Temps'
 //! `tls_cert_loader.rs`; the rest follows `internal/traefik/certs.go`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
@@ -48,6 +48,17 @@ pub struct StoredCert {
     pub sans: Vec<String>,
     pub chain_pem: String,
     pub key_pem: String,
+}
+
+impl StoredCert {
+    /// Whether both are for the same resolver and set of names, whichever is the main one.
+    pub fn same_set(&self, other: &StoredCert) -> bool {
+        self.resolver == other.resolver && self.names() == other.names()
+    }
+
+    fn names(&self) -> BTreeSet<String> {
+        std::iter::once(&self.main).chain(&self.sans).map(|n| n.to_lowercase()).collect()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -299,19 +310,26 @@ impl AcmeJson {
         out
     }
 
-    /// Replaces the entry with the same resolver and main domain, or appends one.
+    /// Replaces the entry with the same resolver and names, or appends one. Entries may share a main
+    /// domain, as Traefik's do (it matches the main domain and the SANs together too).
     pub fn upsert(&mut self, c: StoredCert) {
         let mut domain = json!({ "main": c.main });
         if !c.sans.is_empty() {
             domain["sans"] = json!(c.sans);
         }
+        let names = c.names();
         let (cert, key) = (STANDARD.encode(&c.chain_pem), STANDARD.encode(&c.key_pem));
         let resolver = self.root.entry(c.resolver).or_insert_with(|| json!({ "Certificates": [] }));
         if !resolver["Certificates"].is_array() {
             resolver["Certificates"] = json!([]);
         }
         let list = resolver["Certificates"].as_array_mut().expect("just ensured");
-        match list.iter_mut().find(|e| e["domain"]["main"] == c.main) {
+        let same = |e: &Value| {
+            let sans = e["domain"]["sans"].as_array().into_iter().flatten();
+            let entry: BTreeSet<_> = sans.chain([&e["domain"]["main"]]).filter_map(Value::as_str).map(str::to_lowercase).collect();
+            entry == names
+        };
+        match list.iter_mut().find(|e| same(e)) {
             Some(e) => {
                 e["domain"] = domain;
                 e["certificate"] = json!(cert);
@@ -370,6 +388,8 @@ pub struct CertStatus {
 #[derive(Default)]
 pub struct CertTracker {
     errors: Mutex<HashMap<String, (String, DateTime<Utc>)>>,
+    /// Domain sets the user just saved: the ACME manager may skip their backoff.
+    retries: Mutex<Vec<Vec<String>>>,
 }
 
 impl CertTracker {
@@ -378,6 +398,17 @@ impl CertTracker {
         for d in domains {
             errors.insert(d.to_lowercase(), (msg.to_string(), at));
         }
+    }
+
+    /// Asks the ACME manager to try the certificate for `domains` again without waiting for its
+    /// backoff (the user saved the host, so its problem may be fixed). Call before the apply.
+    pub fn request_retry(&self, domains: &[String]) {
+        self.retries.lock().expect("tracker lock").push(domains.to_vec());
+    }
+
+    /// The retries asked for since the last call.
+    pub fn take_retries(&self) -> Vec<Vec<String>> {
+        std::mem::take(&mut self.retries.lock().expect("tracker lock"))
     }
 
     /// Forgets the errors of `domains` (a certificate was just issued for them).
@@ -630,6 +661,28 @@ mod tests {
         assert!(check_key_pair(&fx("own.key"), &fx("own.crt")).unwrap_err().ends_with("PEM inputs may have been switched"));
         assert_eq!(check_key_pair(&fx("own.crt"), &fx("own.crt")).unwrap_err(), "tls: found a certificate rather than a key in the PEM for the private key");
         assert_eq!(check_key_pair(&fx("own.crt"), &fx("rsa.key")).unwrap_err(), "tls: private key type does not match public key type");
+    }
+
+    #[test]
+    fn upsert_matches_the_whole_set_of_names() {
+        let sans = |s: &[&str]| s.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let cert = |main: &str, names: &[&str], pem: &str| StoredCert {
+            resolver: "letsencrypt".into(),
+            main: main.into(),
+            sans: sans(names),
+            chain_pem: pem.into(),
+            key_pem: String::new(),
+        };
+        let mut acme = AcmeJson::default();
+        acme.upsert(cert("a.test", &["b.test"], "1"));
+        acme.upsert(cert("a.test", &["c.test"], "2"));
+        acme.upsert(cert("a.test", &[], "3"));
+        assert_eq!(acme.certificates().len(), 3, "two sets with one main domain are kept apart");
+        // The same names in another order are the same certificate.
+        acme.upsert(cert("b.test", &["a.test"], "4"));
+        let got = acme.certificates();
+        assert_eq!(got.iter().map(|c| c.chain_pem.as_str()).collect::<Vec<_>>(), ["4", "2", "3"]);
+        assert_eq!((got[0].main.as_str(), &got[0].sans), ("b.test", &sans(&["a.test"])));
     }
 
     #[test]

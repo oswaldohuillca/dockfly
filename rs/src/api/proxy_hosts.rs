@@ -300,6 +300,7 @@ async fn after_change(st: &AppState, h: ProxyHost, status: StatusCode) -> Result
     for l in h.locations.iter().filter(|l| l.target_type == TARGET_DOCKER && l.forward_host != h.forward_host) {
         warnings.push(format!("{}: {NO_DOCKER}", l.path));
     }
+    st.tracker.request_retry(&h.domains);
     apply(st).await?;
     // Go's nil slice: `null` when there are no warnings.
     let warnings = (!warnings.is_empty()).then_some(warnings);
