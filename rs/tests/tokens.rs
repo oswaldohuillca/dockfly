@@ -1,6 +1,6 @@
 mod common;
 
-use axum::routing::{get, post};
+use axum::routing::post;
 use reqwest::{Client, Method, StatusCode};
 use sea_orm::{ConnectionTrait, Database};
 use serde_json::{Value, json};
@@ -27,13 +27,12 @@ async fn send(c: &Client, app: &common::TestApp, m: Method, path: &str, body: &s
 
 #[tokio::test]
 async fn api_tokens() {
-    let authed = axum::Router::new()
-        .route("/sites", get(|| async { "[]" }))
-        .route("/sites/{id}", get(|| async { "{}" }))
-        .route("/sites/{id}/builds", post(|| async { "{}" }));
+    let authed = axum::Router::new().route("/sites/{id}/builds", post(|| async { "{}" }));
     let app = common::start_with_authed_routes(axum::Router::new(), authed).await;
     let admin = anon();
     send(&admin, &app, Method::POST, "/api/setup", ADMIN, None).await;
+    let site = r#"{"name":"web","domains":["web.test"]}"#;
+    assert_eq!(send(&admin, &app, Method::POST, "/api/sites", site, None).await.0, StatusCode::CREATED);
 
     let (code, b) = send(&admin, &app, Method::POST, "/api/tokens", r#"{"name":"","role":"deployer"}"#, None).await;
     assert_eq!((code, &b["code"]), (StatusCode::BAD_REQUEST, &json!("token_name_required")));
