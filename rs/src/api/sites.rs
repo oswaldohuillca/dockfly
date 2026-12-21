@@ -421,6 +421,10 @@ async fn remove_deployment(
         let active = load_site(&st, &id).await?.active_deployment_id == Some(dep.id);
         return Err(if active { DEPLOYMENT_ACTIVE } else { internal(e) });
     }
+    // Unlike Go, a preview that lost its newest deployment is served from the one before it.
+    if !dep.preview.is_empty() {
+        apply(&st).await?;
+    }
     remove_files(&st, site.id, dep.id).await;
     Ok(StatusCode::NO_CONTENT)
 }

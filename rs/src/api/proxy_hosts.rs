@@ -69,6 +69,7 @@ const MAX_LOCATIONS: usize = 50;
 pub const OWNER_PROXY_HOST: &str = "proxy_host";
 pub const OWNER_REDIRECT: &str = "redirect";
 pub const OWNER_SITE: &str = "site";
+pub const OWNER_APP: &str = "app";
 
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields, default)]
@@ -210,7 +211,7 @@ pub(super) fn normalize_locations(input: Vec<LocationInput>) -> Result<Vec<Proxy
     Ok(out)
 }
 
-/// 409 if another proxy host, site or redirect already uses one of the domains: one domain can't
+/// 409 if another proxy host, site, app or redirect already uses one of the domains: one domain can't
 /// route to two targets. `self_id` (0 when creating) leaves out the resource being edited.
 pub async fn check_domains(st: &AppState, domains: &[String], kind: &str, self_id: i64) -> Result<(), ApiError> {
     let conflict = |k: &str, id: i64, theirs: &[String]| {
@@ -227,6 +228,9 @@ pub async fn check_domains(st: &AppState, domains: &[String], kind: &str, self_i
     }
     for s in st.store.list_sites().await.map_err(internal)? {
         conflict(OWNER_SITE, s.id, &s.domains)?;
+    }
+    for a in st.store.list_apps().await.map_err(internal)? {
+        conflict(OWNER_APP, a.id, &a.domains)?;
     }
     for r in st.store.list_redirects().await.map_err(internal)? {
         conflict(OWNER_REDIRECT, r.id, &r.domains)?;

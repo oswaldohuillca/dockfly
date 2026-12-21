@@ -96,16 +96,16 @@ pub struct Deployment {
     pub preview: String,
 }
 
-fn dec<T: serde::de::DeserializeOwned>(s: &str) -> Result<Vec<T>, DbErr> {
+pub(super) fn dec<T: serde::de::DeserializeOwned>(s: &str) -> Result<Vec<T>, DbErr> {
     serde_json::from_str::<Option<Vec<T>>>(s).map(Option::unwrap_or_default).map_err(|e| DbErr::Json(e.to_string()))
 }
 
-fn enc<T: Serialize>(v: &T) -> String {
+pub(super) fn enc<T: Serialize>(v: &T) -> String {
     serde_json::to_string(v).expect("plain structs serialize")
 }
 
 /// Empty bytes are stored as NULL, like Go's nil slice.
-fn blob(b: &[u8]) -> Option<Vec<u8>> {
+pub(super) fn blob(b: &[u8]) -> Option<Vec<u8>> {
     (!b.is_empty()).then(|| b.to_vec())
 }
 
@@ -286,12 +286,20 @@ impl Store {
     }
 
     pub async fn set_active_deployment(&self, site_id: i64, deployment_id: Option<i64>) -> Result<(), DbErr> {
-        let res = site::Entity::update_many()
+        let mut update = site::Entity::update_many()
             .col_expr(site::Column::ActiveDeploymentId, Expr::value(deployment_id))
             .col_expr(site::Column::UpdatedAt, Expr::value(GoTime::now().to_string()))
-            .filter(site::Column::Id.eq(site_id))
-            .exec(&self.db)
-            .await?;
+            .filter(site::Column::Id.eq(site_id));
+        // Checked in the same statement, so a deployment that a cleanup just deleted is never set.
+        if let Some(id) = deployment_id {
+            let exists = deployment::Entity::find()
+                .filter(deployment::Column::Id.eq(id))
+                .filter(deployment::Column::SiteId.eq(site_id))
+                .select_only()
+                .column(deployment::Column::Id);
+            update = update.filter(Expr::exists(exists.into_query()));
+        }
+        let res = update.exec(&self.db).await?;
         must_affect(res.rows_affected, "site", site_id)
     }
 

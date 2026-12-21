@@ -1,7 +1,12 @@
 pub mod access_list;
 pub mod api_token;
+pub mod app;
+pub mod app_deployment;
+pub mod app_job;
 pub mod build;
 pub mod certificate;
+pub mod db_backup;
+pub mod db_backup_policy;
 pub mod deployment;
 pub mod dns_provider;
 pub mod git_connection;

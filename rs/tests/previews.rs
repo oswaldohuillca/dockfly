@@ -145,3 +145,33 @@ async fn preview_and_status_urls() {
     st.store.create_dns_provider(&mut dns).await.unwrap();
     assert_eq!(Hooks::status_url(st, &site, &preview, Some(1)).await, "https://x--web.pv.test");
 }
+
+#[tokio::test]
+async fn deleting_a_preview_keeps_a_deployment_activated_as_production() {
+    let app = started(true).await;
+    let st = &app.state;
+    st.store.set_setting(SETTING_PREVIEW_DOMAIN, "pv.test").await.unwrap();
+    let first = deploy(st, "a", "a", "first").await;
+    let active = deploy(st, "a", "a", "second").await;
+    let last = deploy(st, "a", "a", "third").await;
+    dockfly::api::sites::activate(st, 1, active).await.unwrap();
+    assert_eq!(send(&app, Method::DELETE, "/api/sites/1/previews/a").await.0, 204);
+    let kept: Vec<i64> = st.store.preview_deployments(1, "a").await.unwrap().iter().map(|d| d.id).collect();
+    assert_eq!(kept, [active]);
+    assert_eq!(st.store.get_site(1).await.unwrap().unwrap().active_deployment_id, Some(active));
+    let dir = |id: i64| app.dir.path().join(format!("sites/1/{id}"));
+    assert!(dir(active).exists() && !dir(first).exists() && !dir(last).exists());
+}
+
+#[tokio::test]
+async fn deleting_the_newest_deployment_of_a_preview_serves_the_one_before() {
+    let app = started(true).await;
+    let st = &app.state;
+    st.store.set_setting(SETTING_PREVIEW_DOMAIN, "pv.test").await.unwrap();
+    deploy(st, "main", "", "production").await;
+    deploy(st, "a", "a", "old").await;
+    let new = deploy(st, "a", "a", "new").await;
+    assert_eq!(page(&app, "a--web.pv.test").await, (200, "new".into()));
+    assert_eq!(send(&app, Method::DELETE, &format!("/api/sites/1/deployments/{new}")).await.0, 204);
+    assert_eq!(page(&app, "a--web.pv.test").await, (200, "old".into()));
+}
