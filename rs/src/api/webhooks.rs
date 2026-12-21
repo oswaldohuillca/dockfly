@@ -3,7 +3,8 @@
 
 use std::time::Duration;
 
-use axum::body::{Body, Bytes, to_bytes};
+use axum::body::Body;
+use axum::extract::rejection::PathRejection;
 use axum::extract::{Path, State};
 use axum::handler::Handler;
 use axum::http::{HeaderMap, StatusCode};
@@ -12,8 +13,10 @@ use axum::routing::post;
 use axum::{Json, Router};
 use serde_json::{Value, json};
 
-use super::builds::{SITE_NOT_LINKED, unexpected};
+use super::builds::SITE_NOT_LINKED;
 use super::errors::{ApiError, internal};
+use super::git::unexpected;
+use super::json::read_limited;
 use super::previews::{preview_domain, preview_slug, remove_preview};
 use super::rate_limit::{RateLimit, limit};
 use super::users::path_id;
@@ -59,8 +62,8 @@ fn done(status: &str) -> Answer {
 
 /// Reads the body with a size cap and a deadline, so that a slow caller can't hold on to the
 /// connection or the memory. It comes before any lookup: a 413 must not depend on what exists.
-async fn read_body(body: Body) -> Result<Bytes, ApiError> {
-    let read = tokio::time::timeout(BODY_TIMEOUT, to_bytes(body, MAX_BODY)).await;
+async fn read_body(body: Body) -> Result<Vec<u8>, ApiError> {
+    let read = tokio::time::timeout(BODY_TIMEOUT, read_limited(body, MAX_BODY)).await;
     read.ok().and_then(Result::ok).ok_or(BODY_TOO_LARGE)
 }
 
@@ -74,11 +77,13 @@ fn webhook_error(e: WebhookError) -> ApiError {
 /// Pushes from a repository with a webhook of its own.
 async fn site(
     State(st): State<AppState>,
-    Path((provider, id)): Path<(String, String)>,
+    path: Result<Path<(String, String)>, PathRejection>,
     headers: HeaderMap,
     body: Body,
 ) -> Answer {
     let body = read_body(body).await?;
+    // A path that isn't UTF-8 names no site either.
+    let Ok(Path((provider, id))) = path else { return Err(BAD_SIGNATURE) };
     let id = path_id(&id).map_err(|_| BAD_SIGNATURE)?;
     let site = st.store.get_site(id).await.map_err(internal)?.ok_or(BAD_SIGNATURE)?;
     let conn = site.git.git_connection_id.filter(|_| !site.git.webhook_secret.is_empty()).ok_or(BAD_SIGNATURE)?;
@@ -176,9 +181,11 @@ async fn github_app(State(st): State<AppState>, headers: HeaderMap, body: Body) 
     done(&format!("ignored: no site deploys {}@{}", push.repo, push.branch))
 }
 
-/// Builds the site that owns the secret in the URL. It doesn't read the body: every CMS sends its
-/// own.
-async fn deploy(State(st): State<AppState>, Path(token): Path<String>) -> Answer {
+/// Builds the site that owns the secret in the URL. The body is read but not looked at: every
+/// CMS sends its own, and closing the connection with it unread could lose the answer.
+async fn deploy(State(st): State<AppState>, token: Result<Path<String>, PathRejection>, body: Body) -> Answer {
+    let _ = read_body(body).await;
+    let Ok(Path(token)) = token else { return Err(DEPLOY_HOOK_NOT_FOUND) };
     let site = st.store.get_site_by_deploy_hook(&token).await.map_err(internal)?.ok_or(DEPLOY_HOOK_NOT_FOUND)?;
     if site.git.repo.is_empty() {
         return Err(SITE_NOT_LINKED);

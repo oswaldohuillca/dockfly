@@ -71,7 +71,7 @@ pub fn routes() -> Router<AppState> {
 }
 
 /// An error without a code of its own, answered with `status`.
-fn unexpected(status: StatusCode, e: impl ToString) -> ApiError {
+pub(super) fn unexpected(status: StatusCode, e: impl ToString) -> ApiError {
     ApiError { status, ..UNEXPECTED.with("detail", e) }
 }
 

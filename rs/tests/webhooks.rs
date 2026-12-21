@@ -13,6 +13,8 @@ use dockfly::gitauth::Providers;
 use dockfly::store::{
     AUTH_GITHUB_APP, Deployment, GitConnection, GitHubApp, SETTING_PREVIEW_DOMAIN, SETTING_PUBLIC_URL, Site, SiteGit,
 };
+use axum::body::Bytes;
+use futures_util::{StreamExt, stream};
 use hmac::{Hmac, KeyInit, Mac};
 use reqwest::header::HOST;
 use reqwest::{Client, Method};
@@ -177,6 +179,8 @@ async fn unverifiable_webhooks_look_the_same() {
         ("no stored secret", "github/3", &empty, ""),
         ("another provider", "gitlab/1", &valid, &real),
         ("unknown provider", "other/1", &valid, &real),
+        ("ID not UTF-8", "github/%FF", &valid, &real),
+        ("provider not UTF-8", "%FF/1", &valid, &real),
         ("app", "github/apps/1", &valid, &real),
         ("app, not a number", "other/apps/x", &valid, &real),
     ] {
@@ -207,6 +211,15 @@ async fn webhook_body_limit() {
         assert_eq!(parsed(call(&app, path, &[], vec![b' '; LIMIT + 1]).await), (413, want.clone()), "{path}");
     }
     assert_eq!(call(&app, "github/1", &[], vec![b' '; LIMIT]).await.0, 401);
+
+    // Many tiny chunks: accepted under the limit (the signature is checked), refused over it. The
+    // memory they cost is the unit test `tiny_chunks_share_one_buffer` in json.rs.
+    let tiny = |n: usize, then: usize| {
+        let bytes = stream::iter((0..n).map(|_| Bytes::from_static(b" ")).chain(std::iter::once(Bytes::from(vec![b' '; then]))));
+        reqwest::Body::wrap_stream(bytes.map(Ok::<_, std::io::Error>))
+    };
+    assert_eq!(call(&app, "github/1", &[], tiny(64 << 10, 0)).await.0, 401);
+    assert_eq!(parsed(call(&app, "github/1", &[], tiny(64 << 10, LIMIT)).await), (413, want.clone()));
 
     // From here on, time jumps to the next timer whenever everything is waiting.
     tokio::time::pause();
@@ -482,6 +495,18 @@ async fn deploy_hook() {
     let r = Client::new().get(format!("{}/api/hooks/deploy/{new}", app.base)).send().await.unwrap();
     assert_eq!(r.status(), 405);
 
+    // A path that isn't text names no hook.
+    assert_eq!(parsed(call(&app, "deploy/%FF", &[], "").await), unknown);
+    // A large body, sent in pieces, is read and the answer arrives.
+    let pieces = stream::iter(0..64).then(|i| async move {
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        let piece = if i == 0 { format!("{{\"pad\":\"{}", "x".repeat(16 << 10)) } else { "x".repeat(16 << 10) };
+        Ok::<_, std::io::Error>(Bytes::from(if i == 63 { piece + "\"}" } else { piece }))
+    });
+    let (status, body) = parsed(call(&app, &format!("deploy/{new}"), &[], reqwest::Body::wrap_stream(pieces)).await);
+    assert_eq!((status, &body["status"]), (202, &json!("queued")), "{body}");
+    finished(&app, &body["build_id"]).await;
+
     // Without a repository there is nothing to build.
     assert_eq!(send(&app, Method::DELETE, "/sites/1/git", Value::Null).await.0, 204);
     let (status, body) = parsed(call(&app, &format!("deploy/{new}"), &[], "").await);
@@ -492,7 +517,18 @@ async fn deploy_hook() {
     let (status, body) = send(&app, Method::POST, "/sites/9/deploy-hook", Value::Null).await;
     assert_eq!((status, &body["code"]), (404, &json!("site_not_found")));
 
+    // An invitation's link is a secret too.
+    let user = json!({"name": "Mira", "email": "mira@test.com", "role": "viewer"});
+    let (_, inv) = send(&app, Method::POST, "/users", user).await;
+    let invite = inv["link"].as_str().unwrap().split("/invite/").nth(1).unwrap().to_string();
+    let c = Client::new();
+    assert_eq!(c.get(format!("{}/api/invite/{invite}", app.base)).send().await.unwrap().status(), 200);
+    let accept = c.post(format!("{}/api/invite/{invite}", app.base)).json(&json!({"password": "short"})).send().await.unwrap();
+    assert_eq!(accept.status(), 400);
+
     let logged = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
-    assert!(logged.contains("/api/hooks/deploy/"), "{logged}");
-    assert!(!logged.contains(&old) && !logged.contains(&new), "a token in the log");
+    assert!(logged.contains("/api/hooks/deploy/***") && logged.contains("/api/invite/***"), "{logged}");
+    for secret in [&old, &new, &invite] {
+        assert!(!logged.contains(secret.as_str()), "a token in the log: {secret}");
+    }
 }

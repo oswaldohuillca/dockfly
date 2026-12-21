@@ -15,7 +15,8 @@ use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
 
-use super::errors::{ApiError, UNEXPECTED, internal};
+use super::errors::{ApiError, internal};
+use super::git::unexpected;
 use super::repo_hooks::random_hex;
 use super::sites::load_site;
 use super::users::path_id;
@@ -44,11 +45,6 @@ pub fn routes() -> Router<AppState> {
         .route("/sites/{id}/builds", get(list).post(trigger))
         .route("/sites/{id}/deploy-hook", get(get_deploy_hook).post(create_deploy_hook).delete(delete_deploy_hook))
         .route("/sites/{id}/cache", delete(clear_cache))
-}
-
-/// An error without a code of its own, answered with `status`.
-pub(super) fn unexpected(status: StatusCode, e: impl ToString) -> ApiError {
-    ApiError { status, ..UNEXPECTED.with("detail", e) }
 }
 
 async fn list(State(st): State<AppState>, Path(id): Path<String>) -> Result<Json<Vec<Build>>, ApiError> {

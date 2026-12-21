@@ -165,6 +165,17 @@ async fn viewers_only_look() {
             assert_eq!(send_as(c, &app, m.clone(), path, Value::Null).await.0, want, "{m} {path}");
         }
     }
+
+    // Nor does a viewer's API token see the deploy hook.
+    let (status, token) = send_as(&viewer, &app, Method::POST, "/tokens", json!({"name": "ci", "role": "viewer"})).await;
+    assert_eq!(status, 201, "{token}");
+    let r = Client::new()
+        .get(format!("{}/api/sites/1/deploy-hook", app.base))
+        .bearer_auth(token["token"].as_str().unwrap())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403);
 }
 
 #[tokio::test]
