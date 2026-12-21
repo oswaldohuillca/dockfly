@@ -2,7 +2,7 @@ mod common;
 
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use axum::routing::{get, post};
+use axum::routing::post;
 use dockfly::auth::totp;
 use reqwest::header::{COOKIE, SET_COOKIE};
 use reqwest::{Client, Method, StatusCode};
@@ -38,14 +38,9 @@ async fn get_json(app: &common::TestApp, path: &str) -> (StatusCode, Value) {
     send(&app.client, app, Method::GET, path, "").await
 }
 
-fn authed_routes() -> axum::Router<dockfly::api::AppState> {
-    axum::Router::new()
-        .route("/sites", get(|| async { "[]" }).post(|| async { "{}" }))
-}
-
 #[tokio::test]
 async fn auth_flow() {
-    let app = common::start_with_authed_routes(axum::Router::new(), authed_routes()).await;
+    let app = common::start().await;
     assert_eq!(get_json(&app, "/api/proxy-hosts").await.0, StatusCode::UNAUTHORIZED);
     let (code, body) = get_json(&app, "/api/setup").await;
     assert_eq!((code, &body["needs_setup"], &body["setup_code_required"]), (StatusCode::OK, &json!(true), &json!(false)));
@@ -74,7 +69,7 @@ async fn auth_flow() {
 
 #[tokio::test]
 async fn unknown_api_route_stays_404_for_anonymous() {
-    let app = common::start_with_authed_routes(axum::Router::new(), authed_routes()).await;
+    let app = common::start().await;
     assert_eq!(get_json(&app, "/api/does-not-exist").await.0, StatusCode::NOT_FOUND);
 }
 
@@ -242,8 +237,7 @@ async fn go_session_cookie_and_api_token_work() {
 
 #[tokio::test]
 async fn seeded_api_token_reads_and_writes_as_admin() {
-    // The test routes stand in for the routes later tasks add.
-    let app = common::start_seeded_with_authed_routes(authed_routes()).await;
+    let app = common::start_seeded().await;
     let c = anon();
     let go = |m: Method, path: &'static str| {
         let (app, c) = (&app, &c);
@@ -257,7 +251,7 @@ async fn seeded_api_token_reads_and_writes_as_admin() {
         }
     };
     assert_eq!(go(Method::GET, "/api/proxy-hosts").await, StatusCode::OK);
-    assert_eq!(go(Method::POST, "/api/sites").await, StatusCode::OK);
+    assert_eq!(go(Method::POST, "/api/sites").await, StatusCode::BAD_REQUEST, "allowed in: only the body is missing");
     assert_eq!(go(Method::GET, "/api/users").await, StatusCode::FORBIDDEN, "user management is panel-only");
     assert_eq!(go(Method::GET, "/api/nope").await, StatusCode::NOT_FOUND);
 }
@@ -310,18 +304,14 @@ async fn unknown_email_takes_bcrypt_time() {
 
 #[tokio::test]
 async fn panel_session_is_required_for_post_routes() {
-    let app = common::start_with_authed_routes(
-        axum::Router::new().route("/open", post(|| async { "ok" })),
-        authed_routes(),
-    )
-    .await;
+    let app = common::start_with_routes(axum::Router::new().route("/open", post(|| async { "ok" }))).await;
     assert_eq!(post_json(&app, "/api/open", "{}").await.0, StatusCode::OK);
     assert_eq!(post_json(&app, "/api/sites", "{}").await.0, StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]
 async fn timestamps_are_written_in_gos_format_and_go_ones_read_back() {
-    let app = common::start_seeded_with_authed_routes(authed_routes()).await;
+    let app = common::start_seeded().await;
     // A Go-written timestamp reads back.
     let (_, b) = post_json(&app, "/api/auth/login", r#"{"email":"admin@example.com","password":"fixture-password-1"}"#).await;
     assert_eq!(b["two_factor"], true);
