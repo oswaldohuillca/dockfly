@@ -1,11 +1,13 @@
 //! Push webhooks for the sites linked to a repository. With a GitHub App the pushes arrive through
 //! the app's single webhook; with a token, Dockfly creates a webhook of its own in the repository.
 
+use std::collections::HashMap;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
 
 use axum::http::StatusCode;
 use serde_json::{Value, json};
+use tokio::sync::OwnedMutexGuard;
 
 use super::{ApiError, AppState, errors};
 use crate::gitauth::Providers;
@@ -130,6 +132,22 @@ pub async fn ensure_webhook(st: &AppState, t: &HookTarget) -> (HookState, Option
         Ok(id) => (HookState { id, secret }, None),
         Err(e) => (HookState::default(), Some(WEBHOOK_CREATE.with("detail", e))),
     }
+}
+
+/// One lock per site: a provider that hangs must not block the other sites. Not in `AppState`,
+/// because a process runs a single panel.
+static LINKS: LazyLock<Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>> = LazyLock::new(Mutex::default);
+
+/// Held from loading a site until its link to the repository is saved (or the site deleted), so
+/// that two changes at once don't leave a webhook that nobody knows.
+pub async fn lock_link(site: i64) -> OwnedMutexGuard<()> {
+    let lock = {
+        let mut links = LINKS.lock().expect("links lock");
+        // Whoever holds or awaits a lock has a clone of it.
+        links.retain(|_, l| Arc::strong_count(l) > 1);
+        links.entry(site).or_default().clone()
+    };
+    lock.lock_owned().await
 }
 
 /// Tries to delete `t`'s own webhook. A failure (token revoked, repository deleted...) is only

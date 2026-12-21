@@ -4,7 +4,8 @@
 //! secret `wrong` gets a 401 and the refresh token `stale` or the code `bad` a 400.
 //!
 //! Switches for failures: `fail_webhooks`, `fail_statuses`, `fail_app_webhook`, `fail_conversion`,
-//! `delete_installation`, `redirect_tarball`, `stall_tarball`, `stall_tarball_headers`, `stall_refresh`.
+//! `delete_installation`, `redirect_tarball`, `stall_tarball`, `stall_tarball_headers`, `stall_refresh`,
+//! `stall_calls`.
 #![allow(dead_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -50,6 +51,7 @@ struct Inner {
     pem: Mutex<String>,
     hold_tarball: watch::Sender<bool>,
     hold_refresh: watch::Sender<bool>,
+    hold_calls: watch::Sender<Option<&'static str>>,
     installation_tokens: AtomicUsize,
     refreshes: AtomicUsize,
     conversions: AtomicUsize,
@@ -72,6 +74,7 @@ pub async fn start() -> FakeGit {
         pem: Mutex::default(),
         hold_tarball: watch::Sender::new(false),
         hold_refresh: watch::Sender::new(false),
+        hold_calls: watch::Sender::new(None),
         installation_tokens: AtomicUsize::new(0),
         refreshes: AtomicUsize::new(0),
         conversions: AtomicUsize::new(0),
@@ -167,11 +170,17 @@ impl FakeGit {
         self.inner.hold_refresh.send_replace(true);
     }
 
+    /// Calls whose path contains `what` are recorded, then wait until `release`.
+    pub fn stall_calls(&self, what: &'static str) {
+        self.inner.hold_calls.send_replace(Some(what));
+    }
+
     /// Lets every stalled answer go.
     pub fn release(&self) {
         self.inner.hold_tarball.send_replace(false);
         self.inner.hold_tarball_headers.send_replace(false);
         self.inner.hold_refresh.send_replace(false);
+        self.inner.hold_calls.send_replace(None);
     }
 
     /// GitHub App installation tokens issued.
@@ -251,6 +260,7 @@ async fn handle(st: Arc<Inner>, req: Request<Body>) -> Response {
         headers: parts.headers.clone(),
         body: body.to_vec(),
     });
+    let _ = st.hold_calls.subscribe().wait_for(|what| !what.is_some_and(|w| parts.uri.path().contains(w))).await;
 
     let token = parts
         .headers

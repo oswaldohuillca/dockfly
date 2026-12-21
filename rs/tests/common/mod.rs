@@ -42,6 +42,31 @@ impl Issuer for FakeIssuer {
     }
 }
 
+/// Runs `first` until it makes a call whose path contains `what`, which `git` holds. Then starts
+/// `second` and lets the call go when it has had time to get in between.
+pub async fn while_held<A, B>(git: &fake_git::FakeGit, what: &'static str, first: impl Future<Output = A>, second: impl Future<Output = B>) -> (A, B) {
+    let calls = || git.requests().iter().filter(|r| r.path.contains(what)).count();
+    let before = calls();
+    let held = || async {
+        while calls() == before {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    };
+    git.stall_calls(what);
+    let second = async {
+        held().await;
+        second.await
+    };
+    let release = async {
+        held().await;
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        git.release();
+    };
+    let all = async { tokio::join!(first, second, release) };
+    let (a, b, ()) = tokio::time::timeout(std::time::Duration::from_secs(60), all).await.expect("the held call goes on");
+    (a, b)
+}
+
 pub fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }

@@ -32,7 +32,7 @@ use super::errors::{ApiError, internal};
 use super::json::null_default;
 use super::middleware::UPLOAD_HEADER;
 use super::proxy_hosts::{LocationInput, NO_DOCKER, OWNER_SITE, apply, check_domains, check_ssl, normalize_locations};
-use super::repo_hooks::{remove_webhook, site_hook};
+use super::repo_hooks::{lock_link, remove_webhook, site_hook};
 use super::users::path_id;
 use super::{AppState, JsonBody, collection};
 use crate::builder::Hooks;
@@ -164,6 +164,7 @@ async fn update(
 }
 
 async fn remove(State(st): State<AppState>, Path(id): Path<String>) -> Result<StatusCode, ApiError> {
+    let _link = lock_link(path_id(&id)?).await;
     let site = load_site(&st, &id).await?;
     remove_webhook(&st, &site_hook(&site)).await;
     // Stop serving it first, and only then delete the files.

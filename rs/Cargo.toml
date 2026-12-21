@@ -9,7 +9,7 @@ futures-util = { version = "0.3.34", default-features = false, features = ["std"
 httpdate = "1.0.4"
 percent-encoding = "2.3.2"
 ring = "0.17.14"
-rustix = { version = "1.1.6", features = ["fs"] }
+rustix = { version = "1.1.6", features = ["fs", "net"] }
 tar = { version = "0.4.47", default-features = false }
 tokio-util = { version = "0.7.20", features = ["io", "io-util"] }
 zip = { version = "9.10.0", default-features = false, features = ["deflate-flate2"] }
