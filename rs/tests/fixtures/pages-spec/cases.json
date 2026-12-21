@@ -1218,6 +1218,72 @@
       }
     },
     {
+      "name": "type pic.gif",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com",
+        "path": "/pic.gif",
+        "headers": {}
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "7",
+          "Content-Type": "image/gif",
+          "ETag": "\"1-7\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "\u0000\u0001\u0002\u0003GIF"
+      }
+    },
+    {
+      "name": "type doc.pdf",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com",
+        "path": "/doc.pdf",
+        "headers": {}
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "7",
+          "Content-Type": "application/pdf",
+          "ETag": "\"1-7\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "\u0000\u0001\u0002\u0003PDF"
+      }
+    },
+    {
+      "name": "type favicon.ico",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com",
+        "path": "/favicon.ico",
+        "headers": {}
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "7",
+          "Content-Type": "image/vnd.microsoft.icon",
+          "ETag": "\"1-7\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body": "\u0001\u0002\u0003\u0004ICO"
+      }
+    },
+    {
       "name": "type notes.txt",
       "request": {
         "method": "GET",
@@ -2352,6 +2418,102 @@
           "X-Frame-Options": "DENY"
         },
         "body": "404 page not found\n"
+      }
+    },
+    {
+      "name": "rewrite-to-unknown-ext",
+      "request": {
+        "method": "GET",
+        "host": "rules.example.com",
+        "path": "/rw-unk",
+        "headers": {}
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "26",
+          "Content-Type": "text/html; charset=utf-8",
+          "ETag": "\"5-1a\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff",
+          "X-Custom": "all",
+          "X-Frame-Options": "DENY"
+        },
+        "body": "\u003c!DOCTYPE html\u003e\u003cp\u003eraw\u003c/p\u003e\n"
+      }
+    },
+    {
+      "name": "rewrite-to-gif",
+      "request": {
+        "method": "GET",
+        "host": "rules.example.com",
+        "path": "/rw-gif",
+        "headers": {}
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "7",
+          "Content-Type": "image/gif",
+          "ETag": "\"5-7\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff",
+          "X-Custom": "all",
+          "X-Frame-Options": "DENY"
+        },
+        "body": "\u0000\u0001\u0002\u0003GIF"
+      }
+    },
+    {
+      "name": "headers-content-type-unknown-ext",
+      "request": {
+        "method": "GET",
+        "host": "rules.example.com",
+        "path": "/data.unk",
+        "headers": {}
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "11",
+          "Content-Type": "application/x-custom",
+          "ETag": "\"5-b\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff",
+          "X-Custom": "all",
+          "X-Frame-Options": "DENY"
+        },
+        "body": "plain data\n"
+      }
+    },
+    {
+      "name": "rules-gif",
+      "request": {
+        "method": "GET",
+        "host": "rules.example.com",
+        "path": "/pic.gif",
+        "headers": {}
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "Content-Length": "7",
+          "Content-Type": "image/gif",
+          "ETag": "\"5-7\"",
+          "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
+          "X-Content-Type-Options": "nosniff",
+          "X-Custom": "all",
+          "X-Frame-Options": "DENY"
+        },
+        "body": "\u0000\u0001\u0002\u0003GIF"
       }
     },
     {

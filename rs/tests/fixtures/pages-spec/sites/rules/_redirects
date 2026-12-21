@@ -17,3 +17,5 @@
 /evil //evil.com 301
 /back /a\b 301
 /abs /https://x 301
+/rw-unk /raw.unk 200
+/rw-gif /pic.gif 200

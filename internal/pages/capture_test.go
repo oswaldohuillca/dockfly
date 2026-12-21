@@ -39,9 +39,21 @@ var recordedHeaders = []string{
 	"X-Frame-Options", "X-Custom", "X-Cookie-Rule", "Set-Cookie",
 }
 
-// Extensions in Go's built-in mime table; the others depend on the host.
-var builtinExt = map[string]bool{".html": true, ".css": true, ".js": true, ".mjs": true, ".json": true,
-	".svg": true, ".png": true, ".webp": true, ".wasm": true, ".xml": true}
+// Extensions of Go 1.26.10's built-in mime table (builtinTypesLower in src/mime/type.go);
+// they apply in a scratch image too. The other extensions are sniffed.
+var builtinExt = map[string]bool{
+	".ai": true, ".apk": true, ".apng": true, ".avif": true, ".bin": true, ".bmp": true, ".com": true,
+	".css": true, ".csv": true, ".doc": true, ".docx": true, ".ehtml": true, ".eml": true,
+	".eps": true, ".exe": true, ".flac": true, ".gif": true, ".gz": true, ".htm": true, ".html": true,
+	".ico": true, ".ics": true, ".jfif": true, ".jpeg": true, ".jpg": true, ".js": true,
+	".json": true, ".m4a": true, ".mjs": true, ".mp3": true, ".mp4": true, ".oga": true, ".ogg": true,
+	".ogv": true, ".opus": true, ".pdf": true, ".pjp": true, ".pjpeg": true, ".png": true,
+	".ppt": true, ".pptx": true, ".ps": true, ".rdf": true, ".rtf": true, ".shtml": true,
+	".svg": true, ".text": true, ".tif": true, ".tiff": true, ".txt": true, ".vtt": true,
+	".wasm": true, ".wav": true, ".webm": true, ".webp": true, ".xbl": true, ".xbm": true,
+	".xht": true, ".xhtml": true, ".xls": true, ".xlsx": true, ".xml": true, ".xsl": true,
+	".zip": true,
+}
 
 const (
 	png  = "\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89"
@@ -75,6 +87,10 @@ var captureTrees = map[string]map[string]string{
 		"a b.txt":          "with space\n",
 		"ñandú.txt":        "non ascii\n",
 		"range.txt":        "0123456789abcdef",
+		// Binary bytes that do not sniff to the type the built-in table gives their extension.
+		"pic.gif":     "\x00\x01\x02\x03GIF",
+		"doc.pdf":     "\x00\x01\x02\x03PDF",
+		"favicon.ico": "\x01\x02\x03\x04ICO",
 	},
 	"bare": {"index.html": "<!doctype html><h1>bare</h1>\n"},
 	"rules": {
@@ -82,6 +98,9 @@ var captureTrees = map[string]map[string]string{
 		"about.html":  "<!doctype html><h1>rules about</h1>\n",
 		"real.html":   "<!doctype html><h1>real</h1>\n",
 		"cookie.html": "<!doctype html><h1>cookie</h1>\n",
+		"data.unk":    "plain data\n",
+		"raw.unk":     "<!DOCTYPE html><p>raw</p>\n",
+		"pic.gif":     "\x00\x01\x02\x03GIF",
 		"_redirects": `# comment
 /old /new 301
 /temp /new 302
@@ -101,6 +120,8 @@ var captureTrees = map[string]map[string]string{
 /evil //evil.com 301
 /back /a\b 301
 /abs /https://x 301
+/rw-unk /raw.unk 200
+/rw-gif /pic.gif 200
 `,
 		"_headers": `/*
   X-Frame-Options: DENY
@@ -112,6 +133,8 @@ var captureTrees = map[string]map[string]string{
   ! X-Content-Type-Options
 /real.html
   ! Cache-Control
+/data.unk
+  Content-Type: application/x-custom
 /cookie
   Set-Cookie: a=b
   X-Cookie-Rule: yes
@@ -165,6 +188,11 @@ func TestCapturePagesSpec(t *testing.T) {
 	}
 	if err != nil {
 		t.Fatal(err)
+	}
+	if entries, err := os.ReadDir(out); err == nil && len(entries) > 0 {
+		if _, err := os.Stat(filepath.Join(out, "cases.json")); err != nil {
+			t.Fatalf("%s exists, is not empty and has no cases.json: refusing to delete it", out)
+		}
 	}
 	if err := os.RemoveAll(out); err != nil {
 		t.Fatal(err)
@@ -268,7 +296,7 @@ func TestCapturePagesSpec(t *testing.T) {
 	add("hidden-headers-in-rules", r, "/_headers")
 
 	for _, f := range []string{"index.html", "style.css", "app.js", "mod.mjs", "data.json", "logo.svg", "pic.png", "pic.webp",
-		"font.woff2", "mod.wasm", "notes.txt", "feed.xml", "site.webmanifest", "file.xyz", "noext", "noext-bin", "noext-html"} {
+		"font.woff2", "mod.wasm", "pic.gif", "doc.pdf", "favicon.ico", "notes.txt", "feed.xml", "site.webmanifest", "file.xyz", "noext", "noext-bin", "noext-html"} {
 		add("type "+f, s, "/"+f)
 	}
 
@@ -308,6 +336,10 @@ func TestCapturePagesSpec(t *testing.T) {
 	add("rule-query-splat", r, "/blog/x?y=1")
 	add("rewrite-splat", r, "/rw/anything")
 	add("rewrite-missing-target", r, "/rwmissing")
+	add("rewrite-to-unknown-ext", r, "/rw-unk")
+	add("rewrite-to-gif", r, "/rw-gif")
+	add("headers-content-type-unknown-ext", r, "/data.unk")
+	add("rules-gif", r, "/pic.gif")
 	add("rewrite-existing-file-wins", r, "/about")
 	add("rewrite-existing-file-explicit", r, "/about.html")
 	add("rules-index", r, "/")
@@ -392,7 +424,22 @@ func tableLessType(srv *Server, c specCase, got string) string {
 	if err != nil {
 		return got
 	}
-	name, status := resolve(root, path.Clean("/"+u), route.SPA)
+	// Same steps as ServeHTTP: a 200 rewrite only applies when the path is not a file.
+	urlPath := path.Clean("/" + u)
+	rules := loadRules(route.Dir)
+	for _, h := range rules.Headers {
+		if _, set := h.Set["Content-Type"]; set && h.from.MatchString(urlPath) {
+			return got // a _headers rule chose the type
+		}
+	}
+	name, status := resolve(root, urlPath, false)
+	target := urlPath
+	if to, code, ok := rules.Match(urlPath); ok && code == http.StatusOK {
+		target = to
+	}
+	if status != http.StatusOK {
+		name, status = resolve(root, target, route.SPA)
+	}
 	if name == "" || status != http.StatusOK || builtinExt[strings.ToLower(path.Ext(name))] {
 		return got
 	}
