@@ -11,6 +11,14 @@ use tokio_util::sync::CancellationToken;
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt().with_max_level(tracing::Level::INFO).init();
+    // The proxy the builds go through, in its own container: no configuration, no database.
+    if std::env::args().nth(1).as_deref() == Some("egress") {
+        // Go listens on ":3128"; the build network is IPv4.
+        if let Err(e) = dockfly::egress::serve(&format!("0.0.0.0:{}", dockfly::egress::PORT)).await {
+            tracing::error!("egress proxy: {e:#}");
+        }
+        std::process::exit(1);
+    }
     if let Err(e) = run().await {
         tracing::error!("dockfly exited with an error: {e:#}");
         std::process::exit(1);
@@ -106,10 +114,18 @@ async fn run() -> Result<()> {
             _ = deadline => {}
         }
     };
+    // Running builds are interrupted and waited for, as Go's `wg.Wait()`, within the same grace.
+    let builds = async {
+        wait(stopped.clone()).await;
+        if tokio::time::timeout(SHUTDOWN_GRACE, state.builds.shutdown()).await.is_err() {
+            tracing::warn!("some builds were still running after {SHUTDOWN_GRACE:?}");
+        }
+    };
     tokio::join!(
         serve(listener, app, wait(stopped.clone()), HEADER_TIMEOUT, SHUTDOWN_GRACE),
         sites,
         proxy,
+        builds,
     );
     // Checkpoints the WAL, like Go's deferred Close.
     store.db().clone().close().await.context("closing the database")?;

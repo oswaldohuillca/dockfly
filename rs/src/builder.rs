@@ -1,7 +1,7 @@
 //! The build queue and publishing (Go's `internal/builder`).
 //!
-//! Docker-free in this phase: a site with no install and no build command is published
-//! straight from the repository. Phase 4 passes a `ContainerBuild` for the rest.
+//! A site with no install and no build command is published straight from the repository; the
+//! others are built by the `ContainerBuild` (Docker).
 
 use std::collections::BTreeMap;
 use std::collections::hash_map::{Entry, HashMap};
@@ -18,7 +18,7 @@ use flate2::bufread::MultiGzDecoder;
 use futures_util::future::join_all;
 use futures_util::{FutureExt, StreamExt, TryStreamExt};
 use sea_orm::DbErr;
-use tokio::sync::{Mutex as AsyncMutex, mpsc};
+use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
 use tokio_util::io::{StreamReader, SyncIoBridge};
 use tokio_util::sync::CancellationToken;
 
@@ -113,7 +113,7 @@ pub struct BuilderConfig {
     pub log_dir: PathBuf,
     pub timeout: Duration,
     pub concurrency: usize,
-    /// `None` until phase 4.
+    /// The builds with commands; `None` without Docker.
     pub container: Option<Arc<dyn ContainerBuild>>,
 }
 
@@ -124,6 +124,10 @@ pub struct Manager {
     waiting: AsyncMutex<mpsc::Receiver<i64>>,
     /// What stops each running build.
     running: Mutex<HashMap<i64, CancellationToken>>,
+    /// Stops the queue and interrupts the running builds, at shutdown.
+    shutdown: CancellationToken,
+    /// How many builds the workers are running.
+    active: watch::Sender<usize>,
 }
 
 /// Logs are informational: like Go, a full disk does not fail the build.
@@ -134,7 +138,21 @@ macro_rules! say {
 impl Manager {
     pub fn new(config: BuilderConfig) -> Manager {
         let (queue, waiting) = mpsc::channel(QUEUE_SIZE);
-        Manager { config, queue, waiting: AsyncMutex::new(waiting), running: Mutex::default() }
+        Manager {
+            config,
+            queue,
+            waiting: AsyncMutex::new(waiting),
+            running: Mutex::default(),
+            shutdown: CancellationToken::new(),
+            active: watch::Sender::new(0),
+        }
+    }
+
+    /// Stops the queue and waits for the running builds, which end as interrupted (failed, as in
+    /// Go). Those left in the queue are picked up again at the next start.
+    pub async fn shutdown(&self) {
+        self.shutdown.cancel();
+        let _ = self.active.subscribe().wait_for(|n| *n == 0).await;
     }
 
     /// Runs the queue until the process ends. First it recovers the state left by a restart:
@@ -170,19 +188,32 @@ impl Manager {
 
     async fn work(self: &Arc<Self>, hooks: &Arc<dyn Hooks>) {
         loop {
-            let Some(id) = self.waiting.lock().await.recv().await else { return };
+            let next = tokio::select! {
+                biased;
+                () = self.shutdown.cancelled() => None,
+                id = async { self.waiting.lock().await.recv().await } => id,
+            };
+            let Some(id) = next else { return };
             let canceled = CancellationToken::new();
             match self.running.lock().unwrap().entry(id) {
                 // Enqueued during the recovery, which also found it in the database.
                 Entry::Occupied(_) => continue,
                 Entry::Vacant(e) => e.insert(canceled.clone()),
             };
+            // Counted before the check, so that `shutdown` either waits for it or it does not start.
+            self.active.send_modify(|n| *n += 1);
+            if self.shutdown.is_cancelled() {
+                self.running.lock().unwrap().remove(&id);
+                self.active.send_modify(|n| *n -= 1);
+                return;
+            }
             // In a task of its own, so that a panic in a hook does not take the worker with it.
             if let Err(e) = tokio::spawn(self.clone().run_build(id, hooks.clone(), canceled)).await {
                 tracing::error!(build = id, "the build crashed: {e}");
                 finish(&self.config.store, id, store::BUILD_FAILED, "internal error", None).await;
             }
             self.running.lock().unwrap().remove(&id);
+            self.active.send_modify(|n| *n -= 1);
         }
     }
 
@@ -255,8 +286,9 @@ impl Manager {
             Err(e) => return fail(format!("could not start the build: {e}")).await,
         }
         // A build can write GiBs, so it does not start if the disk is nearly full.
-        // shortcut: only looks at the filesystem of the logs (/data); phase 4's containers may
-        // write to another disk, which needs its own check.
+        // shortcut: only looks at the filesystem holding the logs (/data); it does not cover
+        // /var/lib/docker on another disk. Move to a per-layer quota (StorageOpt) once Docker's
+        // storage driver supports it (overlay2+xfs/pquota, btrfs…).
         if let Ok(fs) = rustix::fs::statvfs(&self.config.log_dir) {
             let free = fs.f_bavail.saturating_mul(fs.f_frsize);
             if free < MIN_BUILD_FREE_BYTES {
@@ -276,8 +308,8 @@ impl Manager {
         };
 
         let start = Instant::now();
-        // Fires on a cancel and on the timeout.
-        let stop = canceled.child_token();
+        // Fires on a cancel, on the timeout and at shutdown.
+        let stop = self.shutdown.child_token();
         let mut timed_out = false;
         let mut deployment_id = None;
         let result = {
@@ -292,6 +324,10 @@ impl Manager {
             tokio::select! {
                 biased;
                 done = &mut work => done,
+                () = canceled.cancelled() => {
+                    stop.cancel();
+                    work.await
+                }
                 () = tokio::time::sleep(self.config.timeout) => {
                     timed_out = !canceled.is_cancelled();
                     stop.cancel();
@@ -319,8 +355,10 @@ impl Manager {
         }
         // Before telling anyone about the result.
         finish(st, id, status, &message, deployment_id).await;
+        // In a task of its own: a notifier that hangs must not stop the queue.
         if status != store::BUILD_CANCELED {
-            hooks.on_finish(id).await;
+            let hooks = hooks.clone();
+            tokio::spawn(async move { hooks.on_finish(id).await });
         }
         let (state, description, deployment_id) = match success {
             true if b.preview.is_empty() => (State::Success, "Published", deployment_id),
