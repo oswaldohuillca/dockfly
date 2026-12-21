@@ -478,6 +478,13 @@ impl Drop for Slot<'_> {
     }
 }
 
+/// The backoff's key: the set, whatever the order of its domains.
+fn backoff_key(req: &CertRequest) -> CertRequest {
+    let mut key = req.clone();
+    key.domains.sort();
+    key
+}
+
 /// One `acme-backoff.json` entry.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct BackoffEntry {
@@ -497,16 +504,18 @@ impl Manager {
         let data = acme_json.parent().and_then(|p| p.parent()).unwrap_or(std::path::Path::new("."));
         let backoff_path = data.join("acme-backoff.json");
         let time = |t: &str| DateTime::parse_from_rfc3339(t).ok().map(|t| t.with_timezone(&Utc));
-        let backoff = std::fs::read(&backoff_path)
+        let mut backoff: Vec<_> = std::fs::read(&backoff_path)
             .ok()
             .and_then(|d| serde_json::from_slice::<Vec<BackoffEntry>>(&d).ok())
             .unwrap_or_default()
             .into_iter()
             .filter_map(|e| {
                 let b = Backoff { at: time(&e.retry_at)?, wait: TimeDelta::seconds(e.wait_secs), user_at: e.user_retry_at.as_deref().and_then(time) };
-                Some((CertRequest { resolver: e.resolver, domains: e.domains }, b))
+                Some((backoff_key(&CertRequest { resolver: e.resolver, domains: e.domains }), b))
             })
             .collect();
+        // Older files may hold one set in two orders: the longest wait wins.
+        backoff.sort_by_key(|(_, b)| b.at);
         Manager {
             issuer,
             acme_json,
@@ -514,7 +523,7 @@ impl Manager {
             certs,
             tracker,
             in_flight: Mutex::default(),
-            backoff: Mutex::new(backoff),
+            backoff: Mutex::new(backoff.into_iter().collect()),
             unsaved: Mutex::default(),
             file: tokio::sync::Mutex::new(()),
             http_ready,
@@ -568,11 +577,13 @@ impl Manager {
         {
             let mut backoff = self.backoff.lock().expect("backoff lock");
             let before = backoff.len();
-            // A set that is no longer wanted keeps its wait: switching SSL off and on is no way around it.
-            backoff.retain(|r, b| wanted.contains(r) || b.at > now);
+            let wanted: HashSet<_> = wanted.iter().map(backoff_key).collect();
+            // A set that is no longer wanted keeps its waits: switching SSL off and on is no way around them.
+            backoff.retain(|r, b| wanted.contains(r) || b.at > now || b.user_at.is_some_and(|t| t + USER_RETRY_EVERY > now));
             let mut changed = backoff.len() != before;
-            let retries = self.tracker.take_retries();
-            for (_, b) in backoff.iter_mut().filter(|(r, _)| retries.contains(&r.domains)) {
+            let mut retries = self.tracker.take_retries();
+            retries.iter_mut().for_each(|d| d.sort());
+            for (_, b) in backoff.iter_mut().filter(|(r, _)| wanted.contains(r) && retries.contains(&r.domains)) {
                 // Now, or as soon as the last one is far enough. One already to come covers this save.
                 let next = b.user_at.map_or(now, |t| now.max(t + USER_RETRY_EVERY));
                 if next < b.at {
@@ -591,7 +602,7 @@ impl Manager {
         // Whether acme.json can be written, checked before the pass' first order.
         let mut writable = None;
         for req in wanted {
-            if req.domains.is_empty() || own.covering(&req.domains).is_some() || self.backoff.lock().expect("backoff lock").get(req).is_some_and(|b| b.at > now) {
+            if req.domains.is_empty() || own.covering(&req.domains).is_some() || self.backoff.lock().expect("backoff lock").get(&backoff_key(req)).is_some_and(|b| b.at > now) {
                 continue;
             }
             // Nothing would answer the challenge. Not a failure of the set, so nothing is recorded.
@@ -623,7 +634,7 @@ impl Manager {
                     self.tracker.clear(&req.domains);
                     {
                         let mut backoff = self.backoff.lock().expect("backoff lock");
-                        if backoff.remove(req).is_some() {
+                        if backoff.remove(&backoff_key(req)).is_some() {
                             self.save_backoff(&backoff);
                         }
                     }
@@ -642,9 +653,9 @@ impl Manager {
                     tracing::warn!("certificate for {} failed: {msg}", req.domains.join(", "));
                     self.tracker.record_error(&req.domains, &msg, now);
                     let mut backoff = self.backoff.lock().expect("backoff lock");
-                    let last = backoff.get(req).copied();
+                    let last = backoff.get(&backoff_key(req)).copied();
                     let wait = last.map_or(FIRST_BACKOFF, |b| (b.wait * 2).min(MAX_BACKOFF));
-                    backoff.insert(req.clone(), Backoff { at: now + wait, wait, user_at: last.and_then(|b| b.user_at) });
+                    backoff.insert(backoff_key(req), Backoff { at: now + wait, wait, user_at: last.and_then(|b| b.user_at) });
                     self.save_backoff(&backoff);
                 }
             }
@@ -991,6 +1002,50 @@ mod tests {
             m.ensure(&wanted, &[], at(min)).await;
             assert_eq!(tries(&a) - before, usize::from((min - 3) % 15 == 0), "at +{min} min");
         }
+    }
+
+    #[tokio::test]
+    async fn switching_ssl_off_and_on_does_not_bypass_the_retry_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Arc::new(Fake { fail: true, ..Default::default() });
+        let (m, _, tracker) = manager(fake.clone(), &dir);
+        let wanted = [req(CERT_RESOLVER, &["a.test", "www.a.test"])];
+        m.ensure(&wanted, &[], now()).await;
+        let mut ordered_at = Vec::new();
+        for min in 1..=30 {
+            // Two passes with SSL off: one must not leave the entry for the next to drop.
+            for state in [&[][..], &[][..], &wanted[..]] {
+                let before = fake.calls();
+                tracker.request_retry(&wanted[0].domains);
+                m.ensure(state, &[], now() + TimeDelta::minutes(min)).await;
+                ordered_at.extend(vec![min; fake.calls() - before]);
+            }
+        }
+        assert_eq!(ordered_at, [1, 16]);
+    }
+
+    #[tokio::test]
+    async fn the_backoff_ignores_the_order_of_the_domains() {
+        let dir = tempfile::tempdir().unwrap();
+        // Saved by an earlier version, in the user's order.
+        let entry = |domains: [&str; 2], mins: i64| {
+            let at = (now() + TimeDelta::minutes(mins)).to_rfc3339();
+            serde_json::json!({"resolver": CERT_RESOLVER, "domains": domains, "retry_at": at, "wait_secs": 3600})
+        };
+        let saved = serde_json::json!([entry(["b.test", "a.test"], 60), entry(["a.test", "b.test"], 5)]);
+        std::fs::write(dir.path().join("acme-backoff.json"), saved.to_string()).unwrap();
+        let fake = Arc::new(Fake { fail: true, ..Default::default() });
+        let (m, _, tracker) = manager(fake.clone(), &dir);
+        let orders = [req(CERT_RESOLVER, &["a.test", "b.test"]), req(CERT_RESOLVER, &["b.test", "a.test"])];
+        for wanted in &orders {
+            m.ensure(std::slice::from_ref(wanted), &[], now() + TimeDelta::minutes(10)).await;
+        }
+        assert_eq!(fake.calls(), 0, "the longer wait counts for both");
+        for wanted in &orders {
+            tracker.request_retry(&wanted.domains);
+            m.ensure(std::slice::from_ref(wanted), &[], now() + TimeDelta::minutes(11)).await;
+        }
+        assert_eq!(fake.calls(), 1, "one user retry for both");
     }
 
     /// A CA at `http://…` that signs nothing and checks nothing; it stops answering at `silent`.
