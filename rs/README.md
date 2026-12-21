@@ -78,8 +78,11 @@ Phase 1's differences still apply (see the roadmap). Proxy:
 - An upstream's addresses are tried one after the other, sharing the 30 s connect timeout (DNS and
   TLS included). Go races IPv6 and IPv4, so a first address that never answers costs more time here.
 - Client connections: headers must arrive within 180 s of connecting or of the previous response
-  (Traefik allows 180 s idle plus 60 s of reading). A request body may pause for 60 s; Traefik gives
-  the whole request 60 s. There is no limit on connections per client IP, as in Traefik.
+  (Traefik allows 180 s idle plus 60 s of reading). An HTTP/1 request body may pause for 60 s; over
+  HTTP/2 an open request body has no read limit. Traefik gives the whole request 60 s. There is no
+  limit on connections per client IP, as in Traefik.
+- Basic-auth password checks share one queue, one check per CPU at a time. Many wrong attempts on one
+  host slow down logins on every protected host.
 - The HTTP-01 challenge lookup is by token only. Traefik's is by token and domain.
 
 Kept like Traefik or Go:
