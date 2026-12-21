@@ -1,8 +1,10 @@
 //! Publishing the configuration (Go's `Apply`): the database becomes the route table, the
-//! served certificates, the stream listeners and the ACME wanted list, swapped live. Also
-//! the proxy's start and stop, and `/api/status`.
+//! static server's table, the served certificates, the stream listeners and the ACME wanted
+//! list, swapped live. Also the start and stop of the proxy and the static server, and
+//! `/api/status`.
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -10,6 +12,7 @@ use anyhow::{Context, Result};
 use axum::Json;
 use axum::extract::State;
 use serde_json::{Value, json};
+use tokio::net::TcpListener;
 
 use super::AppState;
 use crate::acme::{Issuer, Manager};
@@ -18,7 +21,8 @@ use crate::proxy::route::{CustomCert, NO_RESOLVER, dns_resolver};
 use crate::proxy::server;
 use crate::proxy::streams::BIND_RETRY;
 use crate::proxy::table::RouteTable;
-use crate::routing::{self, Previews, Snapshot};
+use crate::routing::{self, PreviewDeployment, Previews, Snapshot};
+use crate::serve::{HEADER_TIMEOUT, SHUTDOWN_GRACE, serve};
 use crate::store::{Certificate, DnsProvider, SETTING_PREVIEW_ACCESS_LIST, SETTING_PREVIEW_DOMAIN};
 
 /// Where each SSL route's certificate comes from: one of ours that covers it, Let's Encrypt
@@ -59,8 +63,11 @@ pub fn in_zone(zone: &str, domain: &str) -> bool {
 }
 
 impl AppState {
-    /// Startup: the first apply, which also loads `acme.json` into the served certificates.
+    /// Startup: deletes the uploads a previous run left unfinished, then the first apply, which
+    /// also loads `acme.json` into the served certificates.
     pub async fn prepare(&self) -> Result<()> {
+        let pages = self.pages.clone();
+        tokio::task::spawn_blocking(move || pages.clean_staging()).await?.context("cleaning up incomplete uploads")?;
         self.apply().await
     }
 
@@ -75,9 +82,13 @@ impl AppState {
         // Snapshot under the lock: the last apply to finish has seen every change before it.
         let _lock = self.apply_lock.lock().await;
         let snap = self.snapshot().await?;
+        // The last read that can fail: from the first swap on, everything is published.
+        let dns_providers = self.store.list_dns_providers().await?;
         let plan = routing::build(&snap);
         let table = RouteTable::build(&plan.dynamic);
         let wanted = table.cert_requests.clone();
+        // The static server first: by the time the proxy routes a new domain, it knows what to serve.
+        self.static_sites.set_routes(plan.static_routes);
         self.shared.table.store(Arc::new(table));
 
         if self.config.proxy {
@@ -87,7 +98,7 @@ impl AppState {
         }
 
         let mut envs = BTreeMap::new();
-        for p in self.store.list_dns_providers().await? {
+        for p in dns_providers {
             let env = self.secrets.open(&p.env_enc).ok().and_then(|raw| serde_json::from_slice(&raw).ok());
             if env.is_none() {
                 tracing::warn!(provider = %p.provider, "the DNS provider's stored credentials can't be decrypted: save them again");
@@ -106,7 +117,7 @@ impl AppState {
         Ok(())
     }
 
-    /// Everything that affects routing. Sites, apps and previews come in later phases.
+    /// Everything that affects routing. Apps come in a later phase.
     pub async fn snapshot(&self) -> Result<Snapshot> {
         let s = &self.store;
         let plan = self.load_cert_plan().await?;
@@ -121,15 +132,39 @@ impl AppState {
                 Some(CustomCert { id: c.id, domains: c.domains.clone(), cert_pem: c.cert_pem.clone(), key_pem: key? })
             })
             .collect();
-        let previews = Previews {
+        let sites = s.list_sites().await?;
+        let mut previews = Previews {
             domain: s.get_setting(SETTING_PREVIEW_DOMAIN).await?,
             // The list counts as in use even when previews are disabled.
             access_list_id: s.get_setting(SETTING_PREVIEW_ACCESS_LIST).await?.trim().parse().ok(),
             by_site: BTreeMap::new(),
         };
+        if !previews.domain.is_empty() {
+            for site in sites.iter().filter(|site| site.previews) {
+                let current = s.list_previews(site.id).await?;
+                let current = current.into_iter().map(|d| PreviewDeployment { id: d.id, preview: d.preview }).collect();
+                previews.by_site.insert(site.id, current);
+            }
+        }
+        let sites = sites
+            .into_iter()
+            .map(|s| routing::Site {
+                id: s.id,
+                name: s.name,
+                domains: s.domains,
+                ssl: s.ssl,
+                force_https: s.force_https,
+                hsts: s.hsts,
+                spa: s.spa,
+                previews: s.previews,
+                access_list_id: s.access_list_id,
+                locations: s.locations,
+                active_deployment_id: s.active_deployment_id,
+            })
+            .collect();
         Ok(Snapshot {
             hosts: s.list_proxy_hosts().await?,
-            sites: Vec::new(),
+            sites,
             apps: Vec::new(),
             redirects: s.list_redirects().await?,
             streams: s.list_streams().await?,
@@ -137,6 +172,7 @@ impl AppState {
             previews,
             custom_certs,
             static_url: self.static_url(),
+            sites_dir: self.config.data_dir.join("sites"),
             resolver: Box::new(move |d: &[String]| plan.resolver(d)),
         })
     }
@@ -157,6 +193,20 @@ impl AppState {
             Some(_) => format!("http://127.0.0.1{addr}"),
             None => format!("http://{addr}"),
         }
+    }
+
+    /// Binds the static server's address. It is needed even without the proxy, so a failure
+    /// must stop the startup.
+    pub async fn bind_static(&self) -> Result<TcpListener> {
+        let addr = &self.config.static_addr;
+        server::bind(&server::listen_addr(addr))
+            .await
+            .with_context(|| format!("listening on {addr} (DOCKFLY_STATIC_ADDR)"))
+    }
+
+    /// Serves the sites until `shutdown` completes, then lets the open requests finish.
+    pub async fn serve_static(&self, listener: TcpListener, shutdown: impl Future<Output = ()>) {
+        serve(listener, self.static_sites.clone().router(), shutdown, HEADER_TIMEOUT, SHUTDOWN_GRACE).await;
     }
 
     /// Ports a stream can't use: Dockfly itself listens on them.

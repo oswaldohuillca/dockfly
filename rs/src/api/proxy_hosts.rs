@@ -210,7 +210,7 @@ pub(super) fn normalize_locations(input: Vec<LocationInput>) -> Result<Vec<Proxy
     Ok(out)
 }
 
-/// 409 if another proxy host or redirect already uses one of the domains: one domain can't
+/// 409 if another proxy host, site or redirect already uses one of the domains: one domain can't
 /// route to two targets. `self_id` (0 when creating) leaves out the resource being edited.
 pub async fn check_domains(st: &AppState, domains: &[String], kind: &str, self_id: i64) -> Result<(), ApiError> {
     let conflict = |k: &str, id: i64, theirs: &[String]| {
@@ -224,6 +224,9 @@ pub async fn check_domains(st: &AppState, domains: &[String], kind: &str, self_i
     };
     for h in st.store.list_proxy_hosts().await.map_err(internal)? {
         conflict(OWNER_PROXY_HOST, h.id, &h.domains)?;
+    }
+    for s in st.store.list_sites().await.map_err(internal)? {
+        conflict(OWNER_SITE, s.id, &s.domains)?;
     }
     for r in st.store.list_redirects().await.map_err(internal)? {
         conflict(OWNER_REDIRECT, r.id, &r.domains)?;

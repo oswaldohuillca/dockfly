@@ -464,6 +464,7 @@ fn load_snapshot(ports: &[(u16, u16)]) -> (RouteTable, Vec<CustomCert>) {
         previews: Previews::default(),
         custom_certs: custom_certs.clone(),
         static_url: snap["static_url"].as_str().unwrap().to_string(),
+        sites_dir: "/sites".into(),
         resolver: Box::new(move |domains: &[String]| {
             resolvers
                 .iter()

@@ -6,6 +6,7 @@
 //! plain and the TLS entrypoints. The bootstrap, the shutdown bridge, the TLS settings and
 //! the bind check come from Temps' `server.rs`.
 
+use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -201,7 +202,7 @@ impl<S: Service + 'static> Service for ReportPanic<S> {
 }
 
 /// Go's `:80` means every interface; `[::]` covers IPv4 too where the host has IPv6.
-fn listen_addr(addr: &str) -> String {
+pub(crate) fn listen_addr(addr: &str) -> String {
     match addr.strip_prefix(':') {
         Some(port) if std::net::TcpListener::bind(("::", 0)).is_ok() => format!("[::]:{port}"),
         Some(port) => format!("0.0.0.0:{port}"),
@@ -224,6 +225,37 @@ fn sock_opts(addr: &str) -> TcpSocketOptions {
         sock.ipv6_only = Some(false);
     }
     sock
+}
+
+/// Binds like the proxy's listeners: `[::]` takes IPv4 too, whatever the system's default is.
+pub(crate) async fn bind(addr: &str) -> std::io::Result<tokio::net::TcpListener> {
+    if !addr.starts_with('[') {
+        return tokio::net::TcpListener::bind(addr).await;
+    }
+    let socket = tokio::net::TcpSocket::new_v6()?;
+    socket.set_reuseaddr(true)?;
+    set_only_v6(&socket, false)?;
+    socket.bind(addr.parse().map_err(std::io::Error::other)?)?;
+    socket.listen(1024)
+}
+
+fn set_only_v6(socket: &tokio::net::TcpSocket, only: bool) -> std::io::Result<()> {
+    let value = libc::c_int::from(only);
+    // SAFETY: the descriptor is open and `value` outlives the call, which only reads it.
+    let result = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_IPV6,
+            libc::IPV6_V6ONLY,
+            (&raw const value).cast(),
+            size_of_val(&value) as libc::socklen_t,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
 }
 
 fn bind_or_report(address: &str, env_var: &str) -> anyhow::Result<std::net::TcpListener> {
@@ -269,5 +301,32 @@ impl ShutdownSignalWatch for ShutdownBridge {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         ShutdownSignal::GracefulTerminate
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::{TcpSocket, TcpStream};
+
+    #[tokio::test]
+    async fn every_interface_includes_ipv4() {
+        let addr = listen_addr(":0");
+        let l = bind(&addr).await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        if !addr.starts_with('[') {
+            return; // no IPv6 here
+        }
+        // Where the system defaults to IPv6 only, the option is what lets IPv4 in.
+        for (only, ipv4) in [(true, false), (false, true)] {
+            let socket = TcpSocket::new_v6().unwrap();
+            set_only_v6(&socket, true).unwrap();
+            set_only_v6(&socket, only).unwrap();
+            socket.bind("[::]:0".parse().unwrap()).unwrap();
+            let l = socket.listen(1).unwrap();
+            let port = l.local_addr().unwrap().port();
+            assert_eq!(TcpStream::connect(("127.0.0.1", port)).await.is_ok(), ipv4, "only={only}");
+        }
     }
 }

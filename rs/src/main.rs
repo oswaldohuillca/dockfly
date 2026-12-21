@@ -6,6 +6,7 @@ use dockfly::api::{self, AppState};
 use dockfly::config::Config;
 use dockfly::serve::{HEADER_TIMEOUT, SHUTDOWN_GRACE, raise_nofile_limit, serve};
 use tokio::signal::unix::{SignalKind, signal};
+use tokio_util::sync::CancellationToken;
 
 #[tokio::main]
 async fn main() {
@@ -28,6 +29,7 @@ async fn run() -> Result<()> {
     let listener = tokio::net::TcpListener::bind(listen)
         .await
         .with_context(|| format!("listening on {listen}"))?;
+    let static_listener = state.bind_static().await?;
     if state.config.proxy {
         let http = reqwest::Client::new();
         let dns: DnsFactory = {
@@ -52,9 +54,11 @@ async fn run() -> Result<()> {
     if !token.is_empty() {
         tracing::warn!(also_in = %setup_file.display(), "fresh install: use the setup code {token} to create the administrator");
     }
+    state.start_builds();
     let store = state.store.clone();
     let app = api::router(state.clone());
     tracing::info!(%listen, "dockfly listening");
+    tracing::info!(listen = %state.config.static_addr, "static site server listening");
     // The panel and the proxy drain at the same time.
     let (stop, stopped) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
@@ -64,11 +68,29 @@ async fn run() -> Result<()> {
     let wait = |mut rx: tokio::sync::watch::Receiver<bool>| async move {
         let _ = rx.wait_for(|s| *s).await;
     };
+    let drained = CancellationToken::new();
     let proxy = async {
         wait(stopped.clone()).await;
         state.stop_proxy().await;
+        drained.cancel();
     };
-    tokio::join!(serve(listener, app, wait(stopped.clone()), HEADER_TIMEOUT, SHUTDOWN_GRACE), proxy);
+    // The proxy keeps accepting requests while it drains, and the sites' go through the static
+    // server: it stops after the proxy, in what is left of the same grace period.
+    let sites = async {
+        let deadline = async {
+            wait(stopped.clone()).await;
+            tokio::time::sleep(SHUTDOWN_GRACE).await;
+        };
+        tokio::select! {
+            _ = state.serve_static(static_listener, drained.cancelled()) => {}
+            _ = deadline => {}
+        }
+    };
+    tokio::join!(
+        serve(listener, app, wait(stopped.clone()), HEADER_TIMEOUT, SHUTDOWN_GRACE),
+        sites,
+        proxy,
+    );
     // Checkpoints the WAL, like Go's deferred Close.
     store.db().clone().close().await.context("closing the database")?;
     tracing::info!("dockfly stopped");
