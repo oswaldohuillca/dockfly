@@ -186,7 +186,11 @@ async fn matches_go_on_every_case() {
         }
         matched += 1;
     }
-    eprintln!("{matched} cases match Go, allowed differences: {allowed:?}");
+    let total = spec["cases"].as_array().unwrap().len();
+    allowed.sort();
+    assert_eq!(allowed, ["range-multiple", "type site.webmanifest"], "the allowed differences are pinned");
+    // The webmanifest case still matches in everything but its Content-Type.
+    assert_eq!(matched, total - 1, "every other case matches Go");
 }
 
 #[tokio::test]
@@ -264,10 +268,78 @@ async fn set_routes_drops_rules_of_removed_folders() {
     let env = Env::start(false).await;
     let a = env.deployment("a", &[("_redirects", "/x /y 301\n")]);
     env.route("s.test", &a, 1);
-    assert_eq!(env.get("s.test", "/x").await.status, 301);
-    // The same folder under a new table is still served with its rules.
+    assert_eq!(env.get("s.test", "/x").await.header("Location").unwrap(), "/y");
+    // A folder still in the table keeps its cached rules, even if the file changed.
+    fs::write(a.join("_redirects"), "/x /z 301\n").unwrap();
     env.route("s.test", &a, 2);
-    assert_eq!(env.get("s.test", "/x").await.status, 301);
+    assert_eq!(env.get("s.test", "/x").await.header("Location").unwrap(), "/y");
+    // A folder that left the table is read again when it comes back.
+    env.server.set_routes(HashMap::new());
+    env.route("s.test", &a, 3);
+    assert_eq!(env.get("s.test", "/x").await.header("Location").unwrap(), "/z");
+}
+
+#[tokio::test]
+async fn suffix_ranges_on_empty_and_zero_length() {
+    let env = Env::start(false).await;
+    let dir = env.deployment("a", &[("empty.txt", ""), ("range.txt", "0123456789abcdef")]);
+    env.route("s.test", &dir, 1);
+    let range = |v: &str| [("Range".to_string(), v.to_string())];
+    // Go answers 206 with "bytes 0--1/0", which is invalid: Rust sends the empty file with 200.
+    let r = request(env.addr, "GET", "s.test", "/empty.txt", &range("bytes=-5")).await;
+    assert_eq!((r.status, r.body.len()), (200, 0));
+    assert!(r.header("Content-Range").is_none());
+    // As in Go: an empty range at the end.
+    let r = request(env.addr, "GET", "s.test", "/range.txt", &range("bytes=-0")).await;
+    assert_eq!((r.status, r.body.len()), (206, 0));
+    assert_eq!(r.header("Content-Range").unwrap(), "bytes 16-15/16");
+}
+
+#[tokio::test]
+async fn splat_cannot_leave_the_site() {
+    let env = Env::start(false).await;
+    let dir = env.deployment("a", &[("_redirects", "/r/* /:splat 301\n/ext/* https://example.com/:splat 301\n/home/* / 301\n")]);
+    env.route("s.test", &dir, 1);
+    for (path, want) in [
+        ("/r/%5Cevil.com", "/evil.com"),
+        ("/r/%09%5Cevil.com", "/evil.com"),
+        ("/r/%5C%5Cevil.com", "/evil.com"),
+        ("/r//evil.com", "/evil.com"),
+        ("/r/%2Fevil.com", "/evil.com"),
+        ("/r/%09/evil.com", "/evil.com"),
+        ("/r/a/b", "/a/b"),
+        ("/ext/x", "https://example.com/x"),
+        ("/home/a", "/"),
+    ] {
+        let r = env.get("s.test", path).await;
+        assert_eq!(r.header("Location").as_deref(), Some(want), "{path}");
+    }
+    // `.` does not match a newline, so such a path matches no rule at all, as in Go.
+    assert_eq!(env.get("s.test", "/r/%0A/evil.com").await.status, 404);
+}
+
+#[tokio::test]
+async fn odd_paths_stay_inside() {
+    let env = Env::start(false).await;
+    fs::write(env.dir.path().join("secret.txt"), "secret").unwrap();
+    let dir = env.deployment("a", &[("index.html", "home"), ("_redirects", "/up /../secret.txt 200\n/rw/* /:splat 200\n")]);
+    env.route("s.test", &dir, 1);
+    for p in [
+        "/up",
+        "/rw/%2e%2e/%2e%2e/secret.txt",
+        "/rw/..%2f..%2fsecret.txt",
+        "/%252e%252e/secret.txt",
+        "/%252e%252e%252fsecret.txt",
+        "/index.html%00",
+        "/%00",
+        "/..%5csecret.txt",
+        "/sub%5c..%5c..%5csecret.txt",
+        "/rw/%5c..%5c..%5csecret.txt",
+    ] {
+        let r = env.get("s.test", p).await;
+        assert_eq!(r.status, 404, "{p}");
+        assert!(!String::from_utf8_lossy(&r.body).contains("secret"), "{p}");
+    }
 }
 
 fn rss_kib() -> u64 {

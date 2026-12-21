@@ -72,13 +72,15 @@ impl Server {
         parent.contains('.').then(|| table.get(&format!("*.{parent}")).cloned()).flatten()
     }
 
-    fn load_rules(&self, dir: &Path) -> Arc<Rules> {
+    fn load_rules(&self, dir: &Path, root: &OwnedFd) -> Arc<Rules> {
         if let Some(r) = self.rules.lock().unwrap().get(dir) {
             return r.clone();
         }
         let read = |name: &str| {
             let mut buf = Vec::new();
-            File::open(dir.join(name)).and_then(|f| f.take(1 << 20).read_to_end(&mut buf)).map(|_| buf)
+            let (file, _) = open_regular(root, name)?;
+            file.take(1 << 20).read_to_end(&mut buf).ok()?;
+            Some(buf)
         };
         let rules = Arc::new(Rules {
             redirects: read(REDIRECTS_FILE).map(|d| parse_redirects(&d)).unwrap_or_default(),
@@ -139,8 +141,8 @@ impl Server {
                 // ETag includes the deployment, so after publishing or rolling back the browser
                 // downloads the right version.
                 h.insert(CACHE_CONTROL, HeaderValue::from_static("public, max-age=0, must-revalidate"));
-                let ns = meta.mtime() * 1_000_000_000 + meta.mtime_nsec();
-                let ns = if ns < 0 { format!("-{:x}", -ns) } else { format!("{ns:x}") };
+                let ns = meta.mtime().wrapping_mul(1_000_000_000).wrapping_add(meta.mtime_nsec());
+                let ns = if ns < 0 { format!("-{:x}", ns.unsigned_abs()) } else { format!("{ns:x}") };
                 let etag = format!("\"{}-{:x}-{ns}\"", route.deployment_id, meta.len());
                 h.insert(ETAG, HeaderValue::from_str(&etag).unwrap());
                 // After Dockfly's own headers so the site can override them (e.g. Cache-Control).
@@ -167,7 +169,7 @@ impl Server {
     /// Resolves the path and opens the file in one step, so the file served is the file checked.
     fn locate(&self, dir: &Path, spa: bool, url_path: &str) -> Option<(Arc<Rules>, Found)> {
         let root = rustix::fs::open(dir, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty()).ok()?;
-        let rules = self.load_rules(dir);
+        let rules = self.load_rules(dir, &root);
 
         // First, whether the path is a real file (without the SPA mode fallback).
         let mut file = resolve(&root, url_path, false);
@@ -316,7 +318,11 @@ async fn serve_content(mut h: HeaderMap, name: &str, meta: &Metadata, mut file: 
     let (mut status, mut start, mut len) = (StatusCode::OK, 0, size);
     match parse_range(range, size) {
         Ok(ranges) if ranges.iter().map(|r| r.1).sum::<u64>() <= size => {
-            if let [(s, l)] = ranges[..] {
+            // shortcut: Go answers a suffix range on an empty file with the invalid "bytes 0--1/0";
+            // the empty file is sent whole instead.
+            if let [(s, l)] = ranges[..]
+                && s + l > 0
+            {
                 (status, start, len) = (StatusCode::PARTIAL_CONTENT, s, l);
                 h.insert(CONTENT_RANGE, HeaderValue::from_str(&format!("bytes {s}-{}/{size}", s + l - 1)).unwrap());
             }
@@ -518,9 +524,6 @@ impl RangeError {
 fn parse_range(s: &str, size: u64) -> Result<Vec<(u64, u64)>, RangeError> {
     let Some(spec) = (!s.is_empty()).then(|| s.strip_prefix("bytes=")) else { return Ok(vec![]) };
     let spec = spec.ok_or(RangeError::Invalid)?;
-    if spec.matches(',').count() + 1 > 200 {
-        return Ok(vec![]); // too many ranges: the header is ignored
-    }
     let (mut out, mut no_overlap) = (Vec::new(), false);
     for ra in spec.split(',').map(str::trim).filter(|r| !r.is_empty()) {
         let (start, end) = ra.split_once('-').ok_or(RangeError::Invalid)?;
@@ -697,7 +700,7 @@ fn detect_content_type(data: &[u8]) -> &'static str {
     if starts(b"\x1A\x45\xDF\xA3") {
         return "video/webm";
     }
-    if data.len() >= 36 && &data[34..36] == b"LP" && data[..34].iter().all(|b| *b == 0) {
+    if data.len() >= 36 && &data[34..36] == b"LP" {
         return "application/vnd.ms-fontobject";
     }
     for (sig, ct) in [
@@ -718,4 +721,17 @@ fn detect_content_type(data: &[u8]) -> &'static str {
     }
     let binary = trimmed.iter().any(|b| matches!(b, 0..=0x08 | 0x0B | 0x0E..=0x1A | 0x1C..=0x1F));
     if binary { "application/octet-stream" } else { "text/plain; charset=utf-8" }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::detect_content_type;
+
+    #[test]
+    fn fontobject_checks_only_the_signature_bytes() {
+        // Go's mask ignores bytes 0-33 and checks "LP" at 34-35.
+        let mut data = vec![0x41u8; 34];
+        data.extend_from_slice(b"LP");
+        assert_eq!(detect_content_type(&data), "application/vnd.ms-fontobject");
+    }
 }

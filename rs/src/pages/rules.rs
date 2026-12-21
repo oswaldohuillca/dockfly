@@ -166,6 +166,12 @@ impl Rules {
             for (i, name) in rule.names.iter().enumerate() {
                 to = to.replace(&format!(":{name}"), m.get(i + 1).map_or("", |g| g.as_str()));
             }
+            if rule.to.starts_with('/') {
+                // A splat can start with "\" or a tab or newline: browsers drop the control
+                // characters and read "\" as "/", so "/\evil.com" would leave the site. Go has the
+                // same hole; a path target here stays a path on this site.
+                to = format!("/{}", to.trim_start_matches(['/', '\\', '\t', '\n', '\r']));
+            }
             Some((to, rule.status))
         })
     }
