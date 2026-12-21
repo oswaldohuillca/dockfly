@@ -118,11 +118,11 @@ mod tests {
 
     #[test]
     fn window_allows_max_then_blocks_per_ip() {
-        let rl = RateLimit::per_ip(2, Duration::from_millis(50));
+        let rl = RateLimit::per_ip(2, Duration::from_secs(1));
         let (a, b): (IpAddr, IpAddr) = ("1.1.1.1".parse().unwrap(), "2.2.2.2".parse().unwrap());
         assert!(rl.allow(a) && rl.allow(a) && !rl.allow(a));
         assert!(rl.allow(b));
-        std::thread::sleep(Duration::from_millis(60));
+        std::thread::sleep(Duration::from_millis(1100));
         assert!(rl.allow(a));
     }
 
