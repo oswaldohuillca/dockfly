@@ -1,0 +1,13 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><title>Dockfly</title>
+<style>body{font-family:system-ui,sans-serif;display:grid;place-items:center;min-height:100vh;margin:0;color:#333}
+.box{text-align:center;max-width:28rem;padding:1rem}.ok{color:#16a34a}.err{color:#dc2626}</style>
+<div class="box"><h2 class="ok">✔ Connected</h2>
+<p>GitHub connected: my-org</p><p><a href="/integrations">Back to Dockfly</a></p></div>
+<script>
+
+if (window.opener) {
+  window.opener.postMessage({type: "dockfly-oauth", ok:  true , message: "GitHub connected: my-org"}, location.origin);
+  window.close();
+}
+</script></html>

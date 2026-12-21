@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><title>Dockfly</title>
+<style>body{font-family:system-ui,sans-serif;display:grid;place-items:center;min-height:100vh;margin:0;color:#333}
+.box{text-align:center;max-width:28rem;padding:1rem}.ok{color:#16a34a}.err{color:#dc2626}</style>
+<div class="box"><h2 class="err">Couldn't connect</h2>
+<p>&lt;/script&gt;&lt;script&gt;alert(&#39;x&#34;&#39;)&lt;/script&gt; a&#43;b&amp;c \ `t` ${z}=
+	�  é“q”</p><p><a href="/integrations">Back to Dockfly</a></p></div>
+<script>
+
+if (window.opener) {
+  window.opener.postMessage({type: "dockfly-oauth", ok:  false , message: "\u003c/script\u003e\u003cscript\u003ealert('x\"')\u003c/script\u003e a+b\u0026c \\ `t` ${z}=\n\t\u000b\f\u0000\u2028\u2029\u0001\u001bé“q”"}, location.origin);
+  window.close();
+}
+</script></html>
