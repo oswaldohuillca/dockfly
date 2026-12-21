@@ -16,7 +16,10 @@ use sea_orm::SqlxSqliteConnector;
 use sea_orm::sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 
 pub use users::recovery_codes;
-pub use entities::{access_list, api_token, certificate, dns_provider, proxy_host, redirect_host, setting, stream, user};
+pub use entities::{
+    access_list, api_token, build, certificate, deployment, dns_provider, git_connection, github_app, gitlab_app, proxy_host,
+    redirect_host, setting, site, stream, user,
+};
 pub use git::*;
 pub use proxy::*;
 pub use sites::*;
