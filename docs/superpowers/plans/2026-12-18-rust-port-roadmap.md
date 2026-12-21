@@ -56,7 +56,8 @@ Postponed on 2026-12-21: no compiling or testing until every phase of the port i
 3. **Recorded regression:** `rs/tests/sites_compat.rs`, Rust on `go-v0.9.0-sites` against the JSON answers recorded from Go, stored next to the fixture.
 4. **Panel walk** with the real frontend: the proxy pages left from phase 2 (hosts, redirects, streams, access lists, certificates), then create a site, upload a folder, roll back, link a repository from the fake server, watch a build log, open a preview; note what the OAuth popup does under the CSP.
 5. **Measurements:** the "Rust phase 3" column of `rs/README.md` (binary glibc and musl, image, idle RSS), RSS after a 100 MiB zip upload, requests per second for one small file through the proxy against Go. Builds one at a time, at most 4 cargo jobs, watching free memory and disk.
-6. The same checks for phases 4–6, then the full suite, clippy, and the image from `rs/Dockerfile`.
+6. **Phase 3 leftovers to check on the first build:** `a_failed_read_never_publishes_a_preview_as_production` also passes on the old code (activation fails on the renamed table too); make only the read fail. A possible unused `public_url` in `sync_github_webhooks`. If `apply` fails in `remove_deployment`, the files of a preview deployment stay.
+7. The same checks for phases 4–6, then the full suite, clippy, and the image from `rs/Dockerfile`.
 
 ## Carried from phase 2
 
