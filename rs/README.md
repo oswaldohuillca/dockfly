@@ -156,8 +156,8 @@ Phase 3 (sites, git, builds; each one checked against the code):
   - Deleting a preview with a deployment that was activated as production keeps that one and
     deletes the rest with their files (Go fails halfway). Deleting a preview's newest deployment
     applies the configuration, so the preview is served from the one before it (Go leaves it on 503).
-  - A request whose client leaves is dropped at its next await point, where Go cancels its context;
-    work already spawned, such as a webhook sync, runs on.
+  - An API request whose client leaves still runs to its end. Go cancels the request's context,
+    which stops its database and apply calls halfway.
   - A new build supersedes only the older queued builds of the same site and preview (Go also
     cancels newer ones), and with a full queue the build that was already waiting is kept.
   - Starting a build and saving its result are retried 5 times, 1 s apart. A build that still can't
