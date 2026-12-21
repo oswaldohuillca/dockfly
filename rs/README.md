@@ -1,6 +1,6 @@
 # Dockfly (Rust port)
 
-Phases 1 and 2 of the Rust port. The binary reads the same data directory as the Go server.
+Phases 1 to 3 of the Rust port. The binary reads the same data directory as the Go server.
 Routes of later phases answer with a JSON 404.
 
 - **Phase 1:** setup, login + 2FA, logout, sessions, users, invites, password change, API tokens
@@ -11,6 +11,10 @@ Routes of later phases answer with a JSON 404.
   DNS-01) runs through instant-acme. There is no Traefik. Go's generated Traefik config is the
   behavioral spec (`tests/fixtures/proxy-spec/`). Certificates Traefik issued stay in
   `<data>/traefik/acme.json` and are served from there.
+- **Phase 3:** static sites (folder and `.zip` uploads, rollback, `_redirects`/`_headers`, SPA
+  fallback), previews, git accounts (token, GitHub App, GitLab OAuth), repository links, push
+  webhooks, deploy hooks, the build queue and build logs. Sites are served by a separate loopback
+  HTTP server (`DOCKFLY_STATIC_ADDR`) that the proxy forwards their domains to, as in Go.
 
 ## Build and run
 
@@ -39,12 +43,25 @@ Image (build from the repo root):
 | `DOCKFLY_HTTPS_ADDR` | `:443` | Proxy, TLS |
 | `DOCKFLY_ACME_EMAIL` | empty | Let's Encrypt account email |
 | `DOCKFLY_ACME_STAGING` | unset | `true` uses Let's Encrypt staging |
-| `DOCKFLY_STATIC_ADDR` | `127.0.0.1:8099` | Static site server (phase 3) |
+| `DOCKFLY_STATIC_ADDR` | `127.0.0.1:8099` | Static site server. Keep it on loopback: requests to this port skip the sites' access lists, which the proxy applies. Failing to bind it stops startup, also with the proxy off |
+| `DOCKFLY_MAX_UPLOAD_MB` | `512` | Largest site upload |
+| `DOCKFLY_BUILD_TIMEOUT_MIN` | `15` | How long a build may run (fractions allowed, e.g. `0.5`) |
+| `DOCKFLY_BUILD_CONCURRENCY` | `1` | Builds that run at once |
 | `DOCKFLY_PROXY` | `on` | `off` = development: no listeners, no ACME. `DOCKFLY_TRAEFIK=off` is accepted as an alias |
 | `DOCKFLY_TRUSTED_PROXIES` | empty | IPs/CIDRs whose `X-Forwarded-*` headers are trusted |
 
 An empty value counts as unset. `DOCKFLY_TRAEFIK_BIN` and `DOCKFLY_TRAEFIK_LOG_LEVEL` are ignored
 with one warning.
+
+## Sites and builds without Docker
+
+Phase 3 ports the builder's Docker-free half; container builds come in phase 4. Pushes, deploy hooks
+and manual builds go through the queue as in Go. A site with no install and no build command is
+published straight from the repository's tarball (downloaded through the provider's API; there is no
+`git` process). Any other build ends `failed` with `Docker is unavailable: mount
+/var/run/docker.sock to be able to run builds`, which is what Go answers without a Docker socket.
+`DELETE /api/sites/{id}/cache` answers 204. Build logs live in `<data>/builds/<id>.log` (5 MiB at
+most, deleted after 30 days).
 
 ## Test
 
@@ -101,6 +118,66 @@ ACME:
 - HTTP-01 certificates are not ordered while the proxy isn't running (e.g. port 80 is taken), and
   nothing is ordered while `acme.json` can't be written.
 
+Phase 3 (sites, git, builds; each one checked against the code):
+
+- **Git providers:**
+  - Credentials (the `Authorization` header and GitLab's `PRIVATE-TOKEN`) survive a redirect only to
+    the same origin, or from http on port 80 to https on port 443 of the same host. Go compares host
+    names only, so it also keeps them on other port changes, on https to http, on subdomains, and it
+    keeps `PRIVATE-TOKEN` even on another host. A 307/308 with a body is refused where the
+    credentials would be dropped (Go re-sends it).
+  - A JSON error from a provider says only "invalid JSON": the parser's text could quote a token.
+  - An installation token answer without a valid `expires_at` is an error (Go keeps a zero time).
+- **OAuth and GitHub App:**
+  - `panel_url` is reduced to the browser's origin (lowercase host, no default port, punycode);
+    Go keeps the text.
+  - A database error while loading an app (`install-url`, `authorize`) answers 500; Go answers 404
+    for any error. The 302 to the installation page has no body (Go adds a short HTML link).
+  - The public `GET /api/git/github/setup` has a rate limit per IP; Go has none.
+- **Webhooks:**
+  - A site webhook (`/hooks/{provider}/{id}`, also `/apps/{id}`) with a non-numeric ID answers 401
+    `webhook_bad_signature`, like any other webhook that can't be verified. Go answers 400 `invalid_id`.
+  - A database error while looking up the GitHub App answers 500 (Go 404), and while listing an
+    uninstalled app's accounts 500 (Go 200). An error while deleting a preview from a push answers
+    500 `internal_error` (Go 503 with the error text).
+  - The request log prints `/api/hooks/deploy/***`: Go logs the deploy hook's token.
+- **Uploads and archives:**
+  - Refused: a `.zip` with repeated names (even folders or `__MACOSX` files, which Go ignores), a zip
+    whose index is over the bound, sparse tar files (GNU and PAX; Go expands the PAX ones). A regular
+    tar entry whose name ends in `/` is skipped.
+  - The headers of a multipart part (with the boundary before them) may take 1 MiB; Go allows 10 MB.
+    A long text before the first boundary is refused.
+- **Sites and builds:**
+  - The active deployment is never deleted, even when it is activated at the same moment (Go has
+    that race).
+  - A new build supersedes only the older queued builds of the same site and preview (Go also
+    cancels newer ones), and with a full queue the build that was already waiting is kept.
+  - Starting a build and saving its result are retried 5 times, 1 s apart. A build that still can't
+    start fails with `could not start the build: …`.
+  - A cancel that arrives as a worker picks up the build still stops it (in Go the row says
+    canceled and the build publishes). A panic in a build marks it failed and the queue goes on
+    (Go's process ends).
+  - `PUT /api/settings` validates everything before saving anything. Go saves the preview domain
+    (and applies it) before refusing a bad access list or public URL.
+- **Static server** (120 of the 122 recorded cases of `tests/fixtures/pages-spec` match exactly):
+  - A request for several ranges gets the whole file with 200 (Go: `multipart/byteranges`).
+  - `site.webmanifest` is `application/manifest+json`; Go sniffs `text/plain`.
+  - A suffix range on an empty file answers 200 with no `Content-Range`. Go sends the invalid
+    `bytes 0--1/0`.
+  - A `_redirects` rule whose target is a path on the site stays on the site after the splat is
+    substituted: `/r/* /:splat` with `/r/%5Cevil.com` no longer redirects to `/\evil.com`, which
+    browsers read as another host. Go has this open redirect.
+  - Symlinks inside a deployment folder are not followed (Dockfly never writes them).
+  - `Content-Length` is still sent when `_headers` sets `Content-Encoding`; a `Location` that is not
+    a valid header value becomes `/`; patterns can match non-ASCII literals; patterns the regex crate
+    refuses are skipped; file names that are not UTF-8 can't be requested.
+
+Kept as in Go: every API request runs to its end even if the client leaves; a deploy hook token is
+looked up by equality in SQLite; `json_only` covers the webhooks, so a form posted to a deploy hook
+gets 415; a cancel or timeout during publishing leaves the site live while the build shows as
+canceled or failed; the OAuth result page's inline script is blocked by the panel's CSP (the popup
+neither closes itself nor notifies the panel; open question in the roadmap).
+
 Shutdown lets open traffic finish for up to 8 s, within Docker's 10 s stop timeout.
 
 API:
@@ -124,15 +201,18 @@ Not carried from Go's Traefik setup:
 
 ## Measurements (amd64)
 
-| | Rust phase 2 | Rust phase 1 | Go `ghcr.io/oswaldohuillca/dockfly:latest` |
-|---|---|---|---|
-| Binary, release glibc (`dev.sh`) | 13.3 MB | 4.7 MB | n/a |
-| Binary, static musl (in the image) | 13.5 MB | n/a | n/a |
-| Image, uncompressed | 20.2 MB | 7.5 MB | 264 MB |
-| Image, `docker save \| gzip` | 6.5 MB | 2.4 MB | 58.8 MB |
-| Idle RSS (`docker stats`) | 3.1 MiB (proxy listening on :80/:443) | 1.6 MiB | 123 MiB |
+| | Rust phase 3 | Rust phase 2 | Rust phase 1 | Go `ghcr.io/oswaldohuillca/dockfly:latest` |
+|---|---|---|---|---|
+| Binary, release glibc (`dev.sh`) | pending | 13.3 MB | 4.7 MB | n/a |
+| Binary, static musl (in the image) | pending | 13.5 MB | n/a | n/a |
+| Image, uncompressed | pending | 20.2 MB | 7.5 MB | 264 MB |
+| Image, `docker save \| gzip` | pending | 6.5 MB | 2.4 MB | 58.8 MB |
+| Idle RSS (`docker stats`) | pending | 3.1 MiB (proxy listening on :80/:443) | 1.6 MiB | 123 MiB |
 
 The Go image bundles Traefik and runs it, so phase 1 against Go was not like for like. Phase 2
 serves the proxy too.
+
+Phase 3's column, plus RSS after a 100 MiB zip upload and requests per second for one small file
+through the proxy against Go, is measured in the final verification (see the roadmap).
 
 Pending: the arm64 image build and the ACME end-to-end run against Pebble.

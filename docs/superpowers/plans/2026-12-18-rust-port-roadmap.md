@@ -28,6 +28,33 @@ The former phase 7 (the proxy) was merged into phase 2.
 
 After phase 6: switch the Dockerfile to the Rust binary (static musl on `scratch`, amd64 + arm64), release, and delete the Go code.
 
+## Carried from phase 3
+
+Phase 3's code is written (`rs/`, 446 tests passed at its last run). Its parity run against Go and its measurements wait for the final verification below.
+
+- **Phase 4:** a `ContainerBuild` implementation, passed to `BuilderConfig` (repack, script, cache volume, egress, `DOCKFLY_BUILD_MEMORY_MB`/`_CPUS`/`_EGRESS`); `ContainerBuild::build` must return by itself after a cancel or timeout; the free-disk check looks only at `/data`. The four Docker builder tests and the egress proxy tests. App domains in `check_domains`; app pushes from the GitHub App webhook and `/hooks/{provider}/apps/{id}` (always 401 today); the full apps model behind `app_names_using_connections`; the `/api/apps` assertion of `TestDeployerCannotLinkRepos`.
+- **Phase 4/5:** `Hooks::{publish, status_url, on_finish}` have no time limit, and with one worker a hung one stops the queue: bound every network call made there.
+- **Phase 5:** `Hooks::on_finish` (build notifications, `TestBuildFailureIsNotified`); `acme-account.json` in the backup.
+- **Phase 6:** the CLI and MCP deploy paths over the upload API; the `healthcheck` subcommand.
+- **Before release:** HTTP/2 request bodies have no read limit (needs a cap per IP); Pebble and arm64 are still untested; drop `rs/vendor/pingora-proxy` when a release after 0.9.1 has the fix.
+- **Known differences:** listed in `rs/README.md` (git providers, OAuth, webhooks, uploads, builds, static server).
+- **User decisions still open:**
+  - The CSP (`script-src 'self'`) blocks the inline script of the OAuth result page, in Go too: the popup neither closes nor notifies the panel. A hash can't cover it as it is (it holds the message); it needs a nonce or a static script that reads the message from the page.
+  - A site may own a domain under the preview domain, and then its access list can be skipped. Recommendation: refuse such domains.
+  - Changing the public URL does not move the webhooks already created in repositories; only unlink and link does.
+  - A cancel or timeout during publishing leaves the site live while the build shows as canceled or failed (as in Go).
+
+## Final verification (after all phases are written)
+
+Postponed on 2026-12-21: no compiling or testing until every phase of the port is written. Then, in this order:
+
+1. **Phase 3 parity** (Task 14 steps 1–3 of `2026-12-21-rust-port-3-sites-git.md`): start Go and Rust on two copies of `go-v0.9.0-sites`, with `fake-git-server.py` behind both, Docker absent and both proxies off. Compare status, JSON and relevant headers for every GET in scope as admin, deployer and viewer; the same writes on both (site create, update, delete, uploads as folder and zip, activate, link, manual build, signed push, preview push and branch deletion, settings, deploy hook); each error case of Tasks 10–13; the static servers with `pages-spec/cases.json`. Fix or list every difference.
+2. **Downgrade:** Go on the data directory Rust wrote: sites, previews, accounts and builds list the same and a new upload works (also phase 1's pending downgrade check).
+3. **Recorded regression:** `rs/tests/sites_compat.rs`, Rust on `go-v0.9.0-sites` against the JSON answers recorded from Go, stored next to the fixture.
+4. **Panel walk** with the real frontend: the proxy pages left from phase 2 (hosts, redirects, streams, access lists, certificates), then create a site, upload a folder, roll back, link a repository from the fake server, watch a build log, open a preview; note what the OAuth popup does under the CSP.
+5. **Measurements:** the "Rust phase 3" column of `rs/README.md` (binary glibc and musl, image, idle RSS), RSS after a 100 MiB zip upload, requests per second for one small file through the proxy against Go. Builds one at a time, at most 4 cargo jobs, watching free memory and disk.
+6. The same checks for phases 4–6, then the full suite, clippy, and the image from `rs/Dockerfile`.
+
 ## Carried from phase 2
 
 Phase 2 is done (`rs/`, 244 tests; Go v0.9.0 and Rust answer the same JSON on the proxy fixture). Items left for later phases:
