@@ -269,6 +269,10 @@ fn routing_app(a: App) -> routing::App {
 
 /// `GET /api/status`. The `traefik` key stays for the panel; it now describes the proxy.
 pub async fn status(State(st): State<AppState>) -> Json<Value> {
+    let docker_available = match &st.docker {
+        Some(d) => d.available().await,
+        None => false,
+    };
     let proxy = if st.config.proxy {
         let status = st.proxy.lock().expect("proxy lock").as_ref().map(|h| h.status()).unwrap_or_default();
         serde_json::to_value(status).expect("status serializes")
@@ -277,7 +281,7 @@ pub async fn status(State(st): State<AppState>) -> Json<Value> {
     };
     Json(json!({
         "version": option_env!("DOCKFLY_VERSION").unwrap_or("dev"),
-        "docker_available": false,
+        "docker_available": docker_available,
         "traefik": proxy,
     }))
 }

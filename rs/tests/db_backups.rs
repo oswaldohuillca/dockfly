@@ -777,7 +777,7 @@ async fn prune_and_schedule() {
 }
 
 #[tokio::test]
-async fn run_fails_interrupted_backups() {
+async fn recover_fails_interrupted_backups() {
     let env = Env::new().await;
     let app = env.db_app("db", "postgres:17").await;
     let stuck = seed(&env, &app, DB_BACKUP_RUNNING, "").await;
@@ -786,17 +786,34 @@ async fn run_fails_interrupted_backups() {
     std::fs::create_dir_all(&tmp).unwrap();
     std::fs::write(tmp.join("dbbackup-left.gz"), b"x").unwrap();
     std::fs::write(tmp.join("other.txt"), b"x").unwrap();
-    let task = tokio::spawn(env.manager().clone().run());
-    wait_for("the interrupted backup to fail", async || {
-        env.store().get_db_backup(app.id, stuck.id).await.unwrap().unwrap().status == DB_BACKUP_FAILED
-    })
-    .await;
-    wait_for("the old dump to go", async || !tmp.join("dbbackup-left.gz").exists()).await;
+    // Done when `recover` returns: main awaits it before the API serves.
+    env.manager().recover().await;
+    assert!(!tmp.join("dbbackup-left.gz").exists());
     assert!(tmp.join("other.txt").exists());
-    task.abort();
     let b = env.store().get_db_backup(app.id, stuck.id).await.unwrap().unwrap();
+    assert_eq!(b.status, DB_BACKUP_FAILED);
     assert_eq!(b.error, "interrupted: Dockfly restarted");
     assert!(b.finished_at.is_some());
+}
+
+#[tokio::test]
+async fn shutdown_fails_the_running_backup() {
+    let env = Env::new().await;
+    let app = env.db_app("db", "postgres:17").await;
+    env.fake.hold_streams();
+    let (status, body) = env.send(Method::POST, &format!("/apps/{}/backups", app.id), Value::Null).await;
+    assert_eq!(status, 202, "{body}");
+    wait_for("the temporary file", async || !env.tmp_files().is_empty()).await;
+    // When `shutdown` returns, the row is recorded and the dump deleted.
+    tokio::time::timeout(Duration::from_secs(30), env.manager().shutdown()).await.expect("shutdown waits for the backup");
+    let b = env.store().get_db_backup(app.id, body["id"].as_i64().unwrap()).await.unwrap().unwrap();
+    assert_eq!((b.status.as_str(), b.error.as_str()), (DB_BACKUP_FAILED, "interrupted: Dockfly restarted"));
+    assert!(b.finished_at.is_some());
+    assert!(env.tmp_files().is_empty(), "{:?}", env.tmp_files());
+    // No backup starts any more.
+    let (status, body) = env.send(Method::POST, &format!("/apps/{}/backups", app.id), Value::Null).await;
+    assert_ne!(status, 202, "{body}");
+    env.fake.release_streams();
 }
 
 #[tokio::test]

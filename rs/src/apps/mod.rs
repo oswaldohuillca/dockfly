@@ -21,7 +21,7 @@ use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
 use sea_orm::DbErr;
 use serde::Serialize;
-use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, mpsc};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::docker::Docker;
@@ -84,6 +84,11 @@ pub struct Manager {
     waiting: AsyncMutex<mpsc::Receiver<i64>>,
     /// What stops each running deployment.
     running: Mutex<HashMap<i64, CancellationToken>>,
+    /// How many deployments run right now (`running`'s size), for `shutdown` to wait on.
+    active: watch::Sender<usize>,
+    /// Set by `shutdown`: no deployment starts any more, and the one cut ends as failed (Go's
+    /// cancelled context), not as canceled by the user.
+    stopping: CancellationToken,
     /// One operation at a time per app.
     app_locks: Mutex<HashMap<i64, Arc<AsyncMutex<()>>>>,
     /// Scheduled jobs running right now.
@@ -101,6 +106,8 @@ impl Manager {
             queue,
             waiting: AsyncMutex::new(waiting),
             running: Mutex::default(),
+            active: watch::Sender::new(0),
+            stopping: CancellationToken::new(),
             app_locks: Mutex::default(),
             jobs: Mutex::default(),
         }
@@ -185,18 +192,41 @@ impl Manager {
         loop {
             let Some(id) = self.waiting.lock().await.recv().await else { return };
             let canceled = CancellationToken::new();
-            match self.running.lock().unwrap().entry(id) {
-                // Queued by the recovery and by an enqueue at the same time.
-                Entry::Occupied(_) => continue,
-                Entry::Vacant(e) => e.insert(canceled.clone()),
-            };
+            {
+                let mut running = self.running.lock().unwrap();
+                // Under the lock `shutdown` takes: a deployment either starts before it, and is
+                // cancelled and waited for, or not at all (it stays queued for the next start).
+                if self.stopping.is_cancelled() {
+                    return;
+                }
+                match running.entry(id) {
+                    // Queued by the recovery and by an enqueue at the same time.
+                    Entry::Occupied(_) => continue,
+                    Entry::Vacant(e) => e.insert(canceled.clone()),
+                };
+                self.active.send_replace(running.len());
+            }
             // In a task of its own, so that a panic does not take the worker with it.
             if let Err(e) = tokio::spawn(self.clone().run_deployment(id, hooks.clone(), canceled)).await {
                 tracing::error!(deployment = id, "the deployment crashed: {e}");
                 let _ = self.cfg.store.finish_app_deployment(id, store::DEPLOY_FAILED, "internal error").await;
             }
-            self.running.lock().unwrap().remove(&id);
+            let mut running = self.running.lock().unwrap();
+            running.remove(&id);
+            self.active.send_replace(running.len());
+            drop(running);
         }
+    }
+
+    /// Stops the queue, cancels the running deployment and waits until it has ended and been
+    /// recorded, as Go's `wg.Wait()`. Those still queued are deployed at the next start.
+    pub async fn shutdown(&self) {
+        {
+            let running = self.running.lock().unwrap();
+            self.stopping.cancel();
+            running.values().for_each(CancellationToken::cancel);
+        }
+        let _ = self.active.subscribe().wait_for(|n| *n == 0).await;
     }
 
     /// Queues a deployment. With `image` not empty that image is reused without building (a

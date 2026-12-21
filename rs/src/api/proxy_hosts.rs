@@ -11,6 +11,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::access_lists::check_access_list;
+use super::docker::ensure_reachable;
 use super::domains::{DOMAIN_IN_USE, is_valid_host, normalize_domains};
 use super::errors::{ApiError, internal};
 use super::users::path_id;
@@ -58,9 +59,6 @@ pub const WILDCARD_SSL_NEEDS_DNS: ApiError = ApiError::new(
     "wildcard_ssl_needs_dns",
     "For a wildcard domain with SSL, set up its DNS zone in Settings → Certificates (Let's Encrypt only issues wildcards via DNS) or upload your own certificate",
 );
-
-/// The warning Go gives a Docker target when Docker isn't available (always, in this phase).
-pub(super) const NO_DOCKER: &str = "Docker isn't available: couldn't check the container's network";
 
 /// How many locations a proxy host can have; the rest are dropped.
 const MAX_LOCATIONS: usize = 50;
@@ -298,15 +296,19 @@ async fn read(st: &AppState, req: Request, self_id: i64) -> Result<ProxyHost, Ap
     Ok(h)
 }
 
-/// Applies the configuration and warns about container targets, whose network can't be
-/// checked without Docker.
+/// Applies the configuration and, when the target is a container, makes sure the proxy can reach
+/// it over the network.
 async fn after_change(st: &AppState, h: ProxyHost, status: StatusCode) -> Result<(StatusCode, Json<Value>), ApiError> {
     let mut warnings = Vec::new();
-    if h.target_type == TARGET_DOCKER {
-        warnings.push(NO_DOCKER.to_string());
+    if h.target_type == TARGET_DOCKER
+        && let Err(e) = ensure_reachable(st, &h.forward_host).await
+    {
+        warnings.push(e);
     }
     for l in h.locations.iter().filter(|l| l.target_type == TARGET_DOCKER && l.forward_host != h.forward_host) {
-        warnings.push(format!("{}: {NO_DOCKER}", l.path));
+        if let Err(e) = ensure_reachable(st, &l.forward_host).await {
+            warnings.push(format!("{}: {e}", l.path));
+        }
     }
     st.tracker.request_retry(&h.domains);
     apply(st).await?;

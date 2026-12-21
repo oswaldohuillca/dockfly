@@ -410,6 +410,26 @@ async fn cancel_restores_the_previous_version() {
 }
 
 #[tokio::test]
+async fn shutdown_cuts_the_deployment_as_failed() {
+    let e = running().await;
+    let app = e.create(image_app("web")).await;
+    e.fake.stall("/images/create");
+    let d = e.m.enqueue(app.id, store::TRIGGER_MANUAL, Commit::default(), "").await.unwrap();
+    eventually("the pull", || async { !e.fake.requests_to("/images/create").is_empty() }).await;
+    tokio::time::timeout(Duration::from_secs(30), e.m.shutdown()).await.expect("shutdown waits for the deployment");
+    // Recorded, log included, before `shutdown` returns; failed like Go's cancelled context, not canceled.
+    let got = e.deployment(d.id).await;
+    assert_eq!(got.status, store::DEPLOY_FAILED, "{got:?}");
+    assert_eq!(got.error, "pulling nginx:latest: canceled");
+    let log = std::fs::read_to_string(e.m.log_path(d.id)).unwrap();
+    assert!(log.ends_with("\n✘ pulling nginx:latest: canceled\n"), "{log}");
+    // Nothing starts after it: the next one stays queued for the next start.
+    let next = e.m.enqueue(app.id, store::TRIGGER_MANUAL, Commit::default(), "").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(e.deployment(next.id).await.status, store::DEPLOY_QUEUED);
+}
+
+#[tokio::test]
 async fn recover_after_restart() {
     let e = setup().await;
     // A deploy with volumes stopped the current version and was cut short by a restart.
