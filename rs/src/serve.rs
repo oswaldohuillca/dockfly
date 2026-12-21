@@ -14,7 +14,25 @@ use hyper_util::service::TowerToHyperService;
 use tokio::net::TcpListener;
 
 pub const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
-pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
+/// How long the panel, the proxy and the streams (all at once) let their traffic finish. The
+/// database still has to be closed before Docker's default stop timeout (10 s) kills us.
+pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(8);
+
+/// Raises the open files limit to the most the system allows, as Go's runtime does: the usual soft
+/// limit (1024) is too low for a proxy.
+pub fn raise_nofile_limit() {
+    let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: both calls only read or write the struct passed to them.
+    let raised = unsafe {
+        libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0 && {
+            limit.rlim_cur = limit.rlim_max;
+            libc::setrlimit(libc::RLIMIT_NOFILE, &limit) == 0
+        }
+    };
+    if !raised {
+        tracing::warn!("could not raise the open files limit: {}", std::io::Error::last_os_error());
+    }
+}
 
 /// Serves `app` until `shutdown` completes, then waits up to `grace` for open connections.
 /// A connection that doesn't deliver a request's headers within `header_timeout` (including an

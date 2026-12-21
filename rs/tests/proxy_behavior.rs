@@ -14,7 +14,7 @@ use dockfly::acme::Challenges;
 use dockfly::proxy::certs::CertStore;
 use dockfly::proxy::route::{CustomCert, Dynamic, MW_DENY, Middleware, Route};
 use dockfly::proxy::server::{self, ProxyHandle};
-use dockfly::proxy::service::ProxyShared;
+use dockfly::proxy::service::{ProxyShared, Timeouts};
 use dockfly::proxy::table::RouteTable;
 use dockfly::routing::{self, Previews, Snapshot};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -117,6 +117,15 @@ fn serve_upstream_conn<S: Read + Write>(name: &str, stream: S, hits: &Hits) {
                 }
             }
         }
+    }
+    if path == "/events" {
+        // One event, then silence with the stream still open.
+        let _ = stream.get_mut().write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: one\n\n",
+        );
+        let _ = stream.get_mut().flush();
+        std::thread::sleep(Duration::from_secs(5));
+        return;
     }
     if path == "/slow" {
         std::thread::sleep(Duration::from_secs(1));
@@ -352,6 +361,8 @@ fn shared(table: RouteTable) -> ProxyShared {
         certs: Arc::new(CertStore::new()),
         challenges: Arc::new(Challenges::default()),
         trusted: Arc::new(Vec::new()),
+        timeouts: Timeouts::default(),
+        resolves_to: None,
     }
 }
 
@@ -903,4 +914,403 @@ async fn raw_bytes_fragments_and_query_semicolons_like_traefik() {
     );
     assert!(hits.lock().unwrap().is_empty());
     proxy.handle.shutdown().await;
+}
+
+// ---- time limits (shortened here; `production_timeouts` checks the real ones) ----
+
+const MS: Duration = Duration::from_millis(1);
+
+fn shared_with(routes: Vec<Route>, timeouts: Timeouts) -> ProxyShared {
+    ProxyShared {
+        timeouts,
+        ..shared(table(routes))
+    }
+}
+
+#[test]
+fn production_timeouts() {
+    let t = Timeouts::default();
+    assert_eq!(t.connect, Duration::from_secs(30), "Traefik's dialTimeout");
+    assert_eq!(t.idle, Duration::from_secs(180), "Traefik's idleTimeout");
+    assert_eq!(t.read, Duration::from_secs(60));
+    assert!(
+        t.drain <= Duration::from_secs(8),
+        "must fit in Docker's 10 s stop timeout"
+    );
+}
+
+/// Reads until the peer closes; how long that took.
+fn closed_after<S: Read>(s: &mut S) -> Duration {
+    let started = Instant::now();
+    let mut buf = [0u8; 1024];
+    while matches!(s.read(&mut buf), Ok(n) if n > 0) {}
+    started.elapsed()
+}
+
+fn connect(addr: &str) -> TcpStream {
+    let s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    s
+}
+
+fn connect_tls(addr: &str, alpn: &[u8]) -> rustls::StreamOwned<rustls::ClientConnection, TcpStream> {
+    let mut config = rustls::ClientConfig::builder()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AcceptAny))
+        .with_no_client_auth();
+    config.alpn_protocols = vec![alpn.to_vec()];
+    let name = ServerName::try_from("secure.test").unwrap();
+    let conn = rustls::ClientConnection::new(Arc::new(config), name).unwrap();
+    let mut tls = rustls::StreamOwned::new(conn, connect(addr));
+    while tls.conn.is_handshaking() {
+        tls.conn.complete_io(&mut tls.sock).unwrap();
+    }
+    assert_eq!(tls.conn.alpn_protocol(), Some(alpn));
+    tls
+}
+
+/// Opens a websocket through the proxy.
+fn open_websocket(addr: &str) -> TcpStream {
+    let mut s = connect(addr);
+    s.write_all(
+        b"GET /ws HTTP/1.1\r\nHost: plain.test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+          Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+    )
+    .unwrap();
+    let head = read_head(&mut s);
+    assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+    s
+}
+
+fn read_head(s: &mut impl Read) -> String {
+    let mut head = Vec::new();
+    let mut b = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        assert_eq!(s.read(&mut b).unwrap(), 1, "closed before the response");
+        head.push(b[0]);
+    }
+    String::from_utf8(head).unwrap()
+}
+
+#[tokio::test]
+async fn an_idle_websocket_outlives_the_read_timeout() {
+    let up = free_port();
+    start_upstream("a", up, false, Arc::default());
+    let timeouts = Timeouts {
+        read: 300 * MS,
+        idle: 300 * MS,
+        ..Default::default()
+    };
+    let proxy = start_proxy(shared_with(vec![route("plain", "plain.test", up)], timeouts));
+    let http = proxy.http.clone();
+    blocking(move || {
+        let mut ws = open_websocket(&http);
+        std::thread::sleep(Duration::from_secs(1));
+        ws.write_all(b"still here").unwrap();
+        let mut got = [0u8; 10];
+        ws.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"still here");
+        // The lowered limit is real: a body that stops arriving is cut.
+        let mut post = connect(&http);
+        post.write_all(b"POST / HTTP/1.1\r\nHost: plain.test\r\nContent-Length: 10\r\n\r\nabc")
+            .unwrap();
+        assert!(closed_after(&mut post) < Duration::from_secs(5));
+    })
+    .await;
+    proxy.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn quiet_connections_are_closed() {
+    let up = free_port();
+    start_upstream("a", up, false, Arc::default());
+    let secure = Route {
+        ssl: true,
+        ..route("secure", "secure.test", up)
+    };
+    let timeouts = Timeouts {
+        idle: 700 * MS,
+        ..Default::default()
+    };
+    let proxy = start_proxy(shared_with(vec![secure], timeouts));
+    let (http, https) = (proxy.http.clone(), proxy.https.clone());
+    blocking(move || {
+        let in_time = |what: &str, took: Duration| {
+            assert!(took > 300 * MS && took < 5000 * MS, "{what}: closed after {took:?}");
+        };
+        // HTTP/1: headers dripping in, each byte well within any read timeout.
+        let started = Instant::now();
+        let mut drip = connect(&http);
+        drip.write_all(b"GET / HTTP/1.1\r\nHost: secure.test\r\nX-Slow: ").unwrap();
+        while drip.write_all(b"a").is_ok() && started.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(100 * MS);
+        }
+        in_time("slow headers", started.elapsed());
+        // HTTP/1: a kept-alive connection after its request.
+        let mut kept = connect(&http);
+        kept.write_all(b"GET /small HTTP/1.1\r\nHost: secure.test\r\n\r\n").unwrap();
+        in_time("keep-alive", closed_after(&mut kept));
+        // HTTP/2: no preface, and a preface with no request after it.
+        in_time("h2 without preface", closed_after(&mut connect_tls(&https, b"h2")));
+        let mut h2 = connect_tls(&https, b"h2");
+        h2.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0").unwrap();
+        in_time("idle h2", closed_after(&mut h2));
+        // HTTP/2 after a request: GET / on stream 1, hand-encoded (HPACK static entries, then
+        // `:authority` as a literal).
+        let mut h2 = connect_tls(&https, b"h2");
+        h2.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0").unwrap();
+        h2.write_all(b"\0\0\x10\x01\x05\0\0\0\x01\x82\x87\x84\x41\x0bsecure.test").unwrap();
+        in_time("h2 after a request", closed_after(&mut h2));
+        // HTTP/1 over TLS, never sending anything.
+        in_time("silent https", closed_after(&mut connect_tls(&https, b"http/1.1")));
+    })
+    .await;
+    proxy.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn http2_works_and_the_idle_timeout_spares_active_requests() {
+    let up = free_port();
+    start_upstream("a", up, false, Arc::default());
+    let secure = Route {
+        ssl: true,
+        ..route("secure", "secure.test", up)
+    };
+    let timeouts = Timeouts {
+        idle: 300 * MS,
+        ..Default::default()
+    };
+    let proxy = start_proxy(shared_with(vec![secure], timeouts));
+    let client = reqwest::Client::builder()
+        .danger_accept_invalid_certs(true)
+        .resolve("secure.test", proxy.https.parse().unwrap())
+        .build()
+        .unwrap();
+    // `/slow` takes a second, longer than the idle timeout; several streams share the connection.
+    let url = format!("https://secure.test:{}/slow", proxy.https.rsplit_once(':').unwrap().1);
+    let (a, b) = tokio::join!(client.get(&url).send(), client.get(&url).send());
+    for r in [a.unwrap(), b.unwrap()] {
+        assert_eq!((r.status().as_u16(), r.version()), (200, reqwest::Version::HTTP_2));
+        let seen: Value = r.json().await.unwrap();
+        assert_eq!(seen["headers"]["X-Forwarded-Proto"], "https", "{seen}");
+    }
+    proxy.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn accepted_connections_use_tcp_keepalive() {
+    let proxy = start_proxy(shared(RouteTable::default()));
+    for addr in [&proxy.http, &proxy.https] {
+        let client = TcpStream::connect(addr).unwrap();
+        let hex = |port: u16| format!(":{port:04X}");
+        let (ours, theirs) = (
+            hex(addr.rsplit_once(':').unwrap().1.parse().unwrap()),
+            hex(client.local_addr().unwrap().port()),
+        );
+        // The accepted side's line: `sl local remote st tx:rx tr:when ...`; timer 02 is keepalive.
+        let timer = || {
+            let tcp = std::fs::read_to_string("/proc/self/net/tcp").unwrap();
+            tcp.lines().find_map(|l| {
+                let f: Vec<&str> = l.split_whitespace().collect();
+                (f[1].ends_with(&ours) && f[2].ends_with(&theirs)).then(|| f[5][..2].to_string())
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while timer().as_deref() != Some("02") {
+            assert!(Instant::now() < deadline, "{addr}: timer {:?}", timer());
+            tokio::time::sleep(20 * MS).await;
+        }
+    }
+    proxy.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn server_sent_events_are_delivered_as_they_are_sent() {
+    let up = free_port();
+    start_upstream("a", up, false, Arc::default());
+    let compressed = Route {
+        compress: true,
+        ..route("gzip", "gzip.test", up)
+    };
+    let proxy = start_proxy(shared(table(vec![route("plain", "plain.test", up), compressed])));
+    for host in ["plain.test", "gzip.test"] {
+        let http = proxy.http.clone();
+        blocking(move || {
+            let started = Instant::now();
+            let mut s = connect(&http);
+            let req = format!("GET /events HTTP/1.1\r\nHost: {host}\r\nAccept-Encoding: gzip\r\n\r\n");
+            s.write_all(req.as_bytes()).unwrap();
+            let head = read_head(&mut s).to_ascii_lowercase();
+            assert!(!head.contains("content-encoding"), "{host}: {head}");
+            let mut body = Vec::new();
+            let mut buf = [0u8; 256];
+            while !body.windows(9).any(|w| w == b"data: one") {
+                let n = s.read(&mut buf).unwrap();
+                assert!(n > 0, "{host}: closed before the event");
+                body.extend_from_slice(&buf[..n]);
+            }
+            // The upstream keeps the stream open for 5 s after the event.
+            assert!(started.elapsed() < Duration::from_secs(3), "{host}: {:?}", started.elapsed());
+        })
+        .await;
+    }
+    proxy.handle.shutdown().await;
+}
+
+/// A route to a host with two addresses, `127.0.0.2` first.
+fn dual_address(port: u16) -> ProxyShared {
+    let dual = Route {
+        url: format!("http://dual.internal:{port}"),
+        ..route("dual", "dual.test", port)
+    };
+    ProxyShared {
+        resolves_to: Some(vec![([127, 0, 0, 2], port).into(), ([127, 0, 0, 1], port).into()]),
+        ..shared(table(vec![dual]))
+    }
+}
+
+#[tokio::test]
+async fn every_upstream_address_is_tried() {
+    // As with `localhost` (`::1`, then `127.0.0.1`) and an app that listens on the second one only.
+    let up = free_port();
+    start_upstream("a", up, false, Arc::default());
+    let proxy = start_proxy(dual_address(up));
+    for method in ["GET", "POST"] {
+        let http = proxy.http.clone();
+        let r = blocking(move || send(&http, None, method, "dual.test", "/", &[])).await;
+        assert_eq!(r.status, 200, "{method}");
+    }
+    proxy.handle.shutdown().await;
+
+    // Nothing listens on either: 502, as Traefik.
+    let proxy = start_proxy(dual_address(free_port()));
+    let http = proxy.http.clone();
+    let r = blocking(move || send(&http, None, "GET", "dual.test", "/", &[])).await;
+    assert_eq!(r.status, 502);
+    proxy.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_request_that_reached_an_upstream_is_not_sent_again() {
+    // Both addresses accept, read the request and close without an answer.
+    let one = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = one.local_addr().unwrap().port();
+    let two = TcpListener::bind(("127.0.0.2", port)).unwrap();
+    let seen = Arc::new(Mutex::new(0));
+    for l in [one, two] {
+        let seen = seen.clone();
+        std::thread::spawn(move || {
+            for mut conn in l.incoming().flatten() {
+                read_head(&mut conn);
+                *seen.lock().unwrap() += 1;
+            }
+        });
+    }
+    let proxy = start_proxy(dual_address(port));
+    for method in ["GET", "POST"] {
+        let http = proxy.http.clone();
+        let r = blocking(move || send(&http, None, method, "dual.test", "/", &[])).await;
+        assert_eq!(r.status, 502, "{method}");
+        assert_eq!(std::mem::take(&mut *seen.lock().unwrap()), 1, "{method}");
+    }
+    proxy.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_reused_connection_that_closes_only_repeats_safe_requests() {
+    // Each connection answers one request, then closes on the next without an answer.
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let up = l.local_addr().unwrap().port();
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let log = seen.clone();
+    std::thread::spawn(move || {
+        for mut conn in l.incoming().flatten() {
+            let log = log.clone();
+            std::thread::spawn(move || {
+                let line = |head: String| head.split(' ').next().unwrap().to_string();
+                let first = read_head(&mut conn);
+                log.lock().unwrap().push(line(first));
+                let _ = conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+                let second = read_head(&mut conn);
+                log.lock().unwrap().push(line(second));
+            });
+        }
+    });
+    for (method, status, sent) in [("GET", 200, 2), ("DELETE", 502, 1), ("POST", 502, 1)] {
+        let proxy = start_proxy(shared(table(vec![route("plain", "plain.test", up)])));
+        let get = |method: &'static str| {
+            let http = proxy.http.clone();
+            blocking(move || send(&http, None, method, "plain.test", "/", &[]))
+        };
+        assert_eq!(get("GET").await.status, 200);
+        tokio::time::sleep(100 * MS).await; // the connection goes back to the pool
+        seen.lock().unwrap().clear();
+        assert_eq!(get(method).await.status, status, "{method}");
+        assert_eq!(*seen.lock().unwrap(), vec![method; sent], "{method}");
+        proxy.handle.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn an_unreachable_upstream_is_a_504_after_the_connect_timeout() {
+    // A listener whose queue is full drops new SYNs, like an address that doesn't answer.
+    let full = tokio::net::TcpSocket::new_v4().unwrap();
+    full.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let full = full.listen(1).unwrap();
+    let addr = full.local_addr().unwrap();
+    let mut queued = Vec::new();
+    while let Ok(Ok(c)) = tokio::time::timeout(200 * MS, tokio::net::TcpStream::connect(addr)).await {
+        queued.push(c);
+        assert!(queued.len() < 100, "the queue never fills");
+    }
+    // One that accepts but never speaks TLS.
+    let mute = TcpListener::bind("127.0.0.1:0").unwrap();
+    let tls = Route {
+        url: format!("https://{}", mute.local_addr().unwrap()),
+        skip_tls_verify: true,
+        ..route("tls", "tls.test", 1)
+    };
+    let slow = Route {
+        url: format!("http://127.0.0.1:{}", { let up = free_port(); start_upstream("a", up, false, Arc::default()); up }),
+        ..route("slow", "slow.test", 1)
+    };
+    let timeouts = Timeouts {
+        connect: 500 * MS,
+        ..Default::default()
+    };
+    let proxy = start_proxy(shared_with(vec![route("tcp", "tcp.test", addr.port()), tls, slow], timeouts));
+    let get = |host: &'static str, path: &'static str| {
+        let http = proxy.http.clone();
+        blocking(move || {
+            let started = Instant::now();
+            (send(&http, None, "GET", host, path, &[]).status, started.elapsed())
+        })
+    };
+    for host in ["tcp.test", "tls.test"] {
+        let (status, took) = get(host, "/").await;
+        assert_eq!(status, 504, "{host}");
+        assert!(took > 300 * MS && took < Duration::from_secs(5), "{host}: {took:?}");
+    }
+    // An answer slower than the connect timeout is fine.
+    assert_eq!(get("slow.test", "/slow").await.0, 200);
+    proxy.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn shutdown_is_bounded_with_an_open_websocket() {
+    let up = free_port();
+    start_upstream("a", up, false, Arc::default());
+    let timeouts = Timeouts {
+        drain: 1500 * MS,
+        ..Default::default()
+    };
+    let proxy = start_proxy(shared_with(vec![route("plain", "plain.test", up)], timeouts));
+    let http = proxy.http.clone();
+    let mut ws = blocking(move || open_websocket(&http)).await;
+    let started = Instant::now();
+    proxy.handle.shutdown().await;
+    let took = started.elapsed();
+    assert!(took > 800 * MS && took < 2500 * MS, "{took:?}");
+    assert!(blocking(move || closed_after(&mut ws)).await < Duration::from_secs(5));
+    TcpListener::bind(&proxy.http).expect("the port is free again");
 }
