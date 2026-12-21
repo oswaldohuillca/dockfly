@@ -13,8 +13,13 @@ async fn main() {
     tracing_subscriber::fmt().with_max_level(tracing::Level::INFO).init();
     // The proxy the builds go through, in its own container: no configuration, no database.
     if std::env::args().nth(1).as_deref() == Some("egress") {
-        // Go listens on ":3128"; the build network is IPv4.
-        if let Err(e) = dockfly::egress::serve(&format!("0.0.0.0:{}", dockfly::egress::PORT)).await {
+        // Go's ":3128": both IPv6 and IPv4, or IPv4 alone where IPv6 is off.
+        let port = dockfly::egress::PORT;
+        let served = match dockfly::egress::serve(&format!("[::]:{port}")).await {
+            Err(_) => dockfly::egress::serve(&format!("0.0.0.0:{port}")).await,
+            served => served,
+        };
+        if let Err(e) = served {
             tracing::error!("egress proxy: {e:#}");
         }
         std::process::exit(1);

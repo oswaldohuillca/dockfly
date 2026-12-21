@@ -19,10 +19,10 @@ use tokio::sync::mpsc;
 use tokio_util::io::{StreamReader, SyncIoBridge};
 use tokio_util::sync::CancellationToken;
 
-use crate::builder::{CappedWriter, ContainerBuild, ContainerJob};
+use crate::builder::{CappedWriter, ContainerBuild, ContainerJob, until};
 use crate::docker::archive::{BUILD_UID, repack};
 use crate::docker::{ContainerSpec, Docker, with_default_tag};
-use crate::gitprovider::Provider;
+use crate::gitprovider::{Commit, Provider};
 use crate::gitprovider::http::network_error;
 use crate::pages::Staging;
 use crate::store;
@@ -245,17 +245,45 @@ impl ContainerBuild for DockerBuild {
         }
     }
 
-    async fn build(&self, job: ContainerJob<'_>) -> Result<()> {
+    async fn build(&self, job: ContainerJob<'_>) -> Result<Staging> {
         let ContainerJob { site, build, commit, provider, env, staging, log, cancel: stop } = job;
+        // Taken by the output copy; if the build fails before, it is deleted below.
+        let mut staging = Some(staging);
+        let result = self.run(site, build, commit, provider, &env, log, &stop, &mut staging).await;
+        if let Some(staging) = staging {
+            // Deleting the folder blocks.
+            let _ = tokio::task::spawn_blocking(move || drop(staging)).await;
+        }
+        result
+    }
+
+    async fn clear_cache(&self, site_id: i64) -> Result<()> {
+        Ok(self.docker.remove_volume(&cache_volume(site_id)).await?)
+    }
+}
+
+impl DockerBuild {
+    #[allow(clippy::too_many_arguments)]
+    async fn run(
+        &self,
+        site: &store::Site,
+        build: &store::Build,
+        commit: &Commit,
+        provider: &dyn Provider,
+        env: &BTreeMap<String, String>,
+        log: &mut CappedWriter,
+        stop: &CancellationToken,
+        staging: &mut Option<Staging>,
+    ) -> Result<Staging> {
         let docker = &self.docker;
         let limits = self.limits();
         let image = match site.git.build_image.as_str() {
             "" => DEFAULT_IMAGE,
             image => image,
         };
-        if !until(&stop, docker.image_exists(&with_default_tag(image))).await? {
+        if !until(stop, docker.image_exists(&with_default_tag(image))).await? {
             let _ = writeln!(log, "▶ Pulling image {image}…");
-            until(&stop, docker.pull_image(image, &mut *log)).await.with_context(|| format!("pulling image {image}"))?;
+            until(stop, docker.pull_image(image, &mut *log)).await.with_context(|| format!("pulling image {image}"))?;
         }
 
         let mut env_list = vec![
@@ -274,7 +302,7 @@ impl ContainerBuild for DockerBuild {
             env_list.extend(["NO_PROXY=".to_string(), "no_proxy=".to_string()]);
         }
         let mut volumes = BTreeMap::new();
-        if self.ensure_cache(site.id, image, log, &stop).await {
+        if self.ensure_cache(site.id, image, log, stop).await {
             volumes.insert(cache_volume(site.id), CACHE_DIR.to_string());
             env_list.extend(CACHE_ENV.iter().map(|e| e.to_string()));
         }
@@ -300,23 +328,19 @@ impl ContainerBuild for DockerBuild {
         let removal = Removal::new(docker.clone(), id.clone(), REMOVE_TIMEOUT);
         let result = async {
             let _ = writeln!(log, "▶ Downloading the code…");
-            self.copy_source(provider, &site.git.repo, &commit.sha, &id, &stop).await?;
+            self.copy_source(provider, &site.git.repo, &commit.sha, &id, stop).await?;
             let _ = writeln!(log, "▶ Running the build in {image}");
-            until(&stop, docker.start_container(&id)).await.context("starting the build")?;
-            let code = run_logged(docker, &id, log, &stop).await?;
+            until(stop, docker.start_container(&id)).await.context("starting the build")?;
+            let code = run_logged(docker, &id, log, stop).await?;
             if code != 0 {
                 bail!("the build exited with code {code}");
             }
             let out = join(&workdir, output_dir(site));
-            copy_output(docker, &id, &out, output_dir(site), staging, &stop).await
+            copy_output(docker, &id, &out, output_dir(site), staging, stop).await
         }
         .await;
         removal.finish().await;
         result
-    }
-
-    async fn clear_cache(&self, site_id: i64) -> Result<()> {
-        Ok(self.docker.remove_volume(&cache_volume(site_id)).await?)
     }
 }
 
@@ -326,27 +350,48 @@ async fn run_logged(docker: &Docker, id: &str, log: &mut CappedWriter, stop: &Ca
     let logs = docker.logs(id);
     let mut copying = pin!(async move {
         let mut logs = pin!(logs);
-        // Like Go's `Demux`, a broken stream only ends the log.
-        while let Some(Ok(chunk)) = logs.next().await {
-            let _ = log.write_all(&chunk);
+        let mut attached = false;
+        while let Some(chunk) = logs.next().await {
+            match chunk {
+                Ok(chunk) => {
+                    let _ = log.write_all(&chunk);
+                }
+                // Docker refused the attach (the stream's first answer): the build fails, as Go.
+                Err(e) if !attached => return Err(e),
+                // Like Go's `Demux`, a stream that breaks later only ends the log.
+                Err(_) => break,
+            }
+            attached = true;
         }
+        Ok(())
     });
     let mut waiting = pin!(until(stop, docker.wait(id)));
     let mut copied = false;
     let code = loop {
         tokio::select! {
             code = &mut waiting => break code?,
-            () = &mut copying, if !copied => copied = true,
+            done = &mut copying, if !copied => {
+                done?;
+                copied = true;
+            }
         }
     };
-    if !copied {
-        stop.run_until_cancelled(copying).await;
+    if !copied && let Some(done) = stop.run_until_cancelled(copying).await {
+        done?;
     }
     Ok(code)
 }
 
-/// Copies the built folder `out` into the staging folder.
-async fn copy_output(docker: &Docker, id: &str, out: &str, output_dir: &str, staging: &mut Staging, stop: &CancellationToken) -> Result<()> {
+/// Copies the built folder `out` into the staging folder, which it takes from `staging` and
+/// returns. On an error once taken, the folder is deleted on the blocking pool.
+async fn copy_output(
+    docker: &Docker,
+    id: &str,
+    out: &str,
+    output_dir: &str,
+    staging: &mut Option<Staging>,
+    stop: &CancellationToken,
+) -> Result<Staging> {
     let mut archive = Box::pin(docker.get_archive(id, out));
     // A missing folder is the first answer, before any byte.
     let first = match stop.run_until_cancelled(archive.next()).await {
@@ -359,18 +404,13 @@ async fn copy_output(docker: &Docker, id: &str, out: &str, output_dir: &str, sta
     };
     let tar = stream::iter(first).chain(archive).map_err(io::Error::other).take_until(stop.clone().cancelled_owned());
     let tar = SyncIoBridge::new(StreamReader::new(Box::pin(tar)));
-    // `staging` is borrowed, so it cannot move to the blocking pool: the worker thread becomes a
-    // blocking one for the extraction instead.
-    tokio::task::block_in_place(move || staging.add_tar(tar, ""))?;
-    Ok(())
-}
-
-/// Waits for `call` until `stop` fires.
-async fn until<T, E: Into<anyhow::Error>>(stop: &CancellationToken, call: impl Future<Output = Result<T, E>>) -> Result<T> {
-    match stop.run_until_cancelled(call).await {
-        Some(result) => result.map_err(Into::into),
-        None => bail!("canceled"),
-    }
+    let mut staging = staging.take().ok_or_else(|| anyhow!("internal error"))?;
+    // `stop` ends the stream, so the extraction ends soon after it.
+    let extract = move || {
+        staging.add_tar(tar, "")?;
+        anyhow::Ok(staging)
+    };
+    tokio::task::spawn_blocking(extract).await.map_err(|_| anyhow!("internal error"))?
 }
 
 fn output_dir(site: &store::Site) -> &str {

@@ -54,7 +54,9 @@ pub trait Hooks: Send + Sync {
 pub trait ContainerBuild: Send + Sync {
     /// Cleans up what a previous run left behind.
     async fn recover(&self);
-    async fn build(&self, job: ContainerJob<'_>) -> anyhow::Result<()>;
+    /// Returns the staging folder with the output. On an error it drops the folder itself, off the
+    /// async threads (deleting it blocks).
+    async fn build(&self, job: ContainerJob<'_>) -> anyhow::Result<Staging>;
     async fn clear_cache(&self, site_id: i64) -> anyhow::Result<()>;
 }
 
@@ -65,7 +67,7 @@ pub struct ContainerJob<'a> {
     pub commit: &'a Commit,
     pub provider: &'a dyn Provider,
     pub env: BTreeMap<String, String>,
-    pub staging: &'a mut Staging,
+    pub staging: Staging,
     pub log: &'a mut CappedWriter,
     /// The user canceled the build or its time ran out. The builder waits for `build` to return,
     /// so that it can clean up: it must stop soon after this fires.
@@ -152,6 +154,9 @@ impl Manager {
     /// Go). Those left in the queue are picked up again at the next start.
     pub async fn shutdown(&self) {
         self.shutdown.cancel();
+        for canceled in self.running.lock().unwrap().values() {
+            canceled.cancel();
+        }
         let _ = self.active.subscribe().wait_for(|n| *n == 0).await;
     }
 
@@ -308,9 +313,16 @@ impl Manager {
         };
 
         let start = Instant::now();
-        // Fires on a cancel, on the timeout and at shutdown.
-        let stop = self.shutdown.child_token();
-        let mut timed_out = false;
+        // Fires on a cancel (also the one `shutdown` sends) and on the time limit, at once: the
+        // build sees it wherever it is.
+        let stop = canceled.child_token();
+        let limit = {
+            let (stop, timeout) = (stop.clone(), self.config.timeout);
+            tokio::spawn(async move {
+                tokio::time::sleep(timeout).await;
+                stop.cancel();
+            })
+        };
         let mut deployment_id = None;
         let result = {
             let work = async {
@@ -319,27 +331,17 @@ impl Manager {
             };
             // A panic ends the build like any other failure; its details go to the server's output.
             let work = AssertUnwindSafe(work).catch_unwind();
-            let work = work.map(|done| done.unwrap_or_else(|_| Err(anyhow!("internal error"))));
-            tokio::pin!(work);
-            tokio::select! {
-                biased;
-                done = &mut work => done,
-                () = canceled.cancelled() => {
-                    stop.cancel();
-                    work.await
-                }
-                () = tokio::time::sleep(self.config.timeout) => {
-                    timed_out = !canceled.is_cancelled();
-                    stop.cancel();
-                    // It cleans up after itself, so it is awaited and never dropped.
-                    work.await
-                }
-            }
+            // It ends soon after `stop` fires and cleans up after itself, so it is never dropped.
+            work.await.unwrap_or_else(|_| Err(anyhow!("internal error")))
         };
+        limit.abort();
+        let timed_out = stop.is_cancelled() && !canceled.is_cancelled();
+        // A shutdown interrupts the build: it ends failed with its error, as in Go.
+        let user_canceled = canceled.is_cancelled() && !self.shutdown.is_cancelled();
 
         let (status, message) = if timed_out {
             (store::BUILD_FAILED, format!("exceeded the {} time limit", go_duration(self.config.timeout)))
-        } else if canceled.is_cancelled() {
+        } else if user_canceled {
             (store::BUILD_CANCELED, "canceled".into())
         } else if let Err(e) = result {
             (store::BUILD_FAILED, format!("{e:#}"))
@@ -493,15 +495,9 @@ impl Manager {
         };
         let env = site_env(&self.config.secrets, site).context("reading the environment variables")?;
         let (pages, site_id) = (self.config.pages.clone(), site.id);
-        let mut staging = blocking(move || pages.new_staging(site_id)).await??;
-        let job = ContainerJob { site, build, commit, provider, env, staging: &mut staging, log, cancel: stop.clone() };
-        match container.build(job).await {
-            Ok(()) => Ok(staging),
-            Err(e) => {
-                blocking(move || drop(staging)).await?;
-                Err(e)
-            }
-        }
+        let staging = blocking(move || pages.new_staging(site_id)).await??;
+        let job = ContainerJob { site, build, commit, provider, env, staging, log, cancel: stop.clone() };
+        container.build(job).await
     }
 
     /// Creates the deployment, moves its files into place and activates it. These steps must not be
@@ -556,7 +552,7 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
 }
 
 /// Waits for `call` until `stop` fires.
-async fn until<T, E: Into<anyhow::Error>>(stop: &CancellationToken, call: impl Future<Output = Result<T, E>>) -> Result<T> {
+pub(crate) async fn until<T, E: Into<anyhow::Error>>(stop: &CancellationToken, call: impl Future<Output = Result<T, E>>) -> Result<T> {
     match stop.run_until_cancelled(call).await {
         Some(result) => result.map_err(Into::into),
         None => bail!("canceled"),

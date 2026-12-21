@@ -13,7 +13,7 @@ use common::fake_git::{self, FakeGit, make_tarball};
 use dockfly::builder::{self, BuilderConfig, ContainerBuild, ContainerJob, Hooks, Manager};
 use dockfly::gitauth::Resolver;
 use dockfly::gitprovider::Commit;
-use dockfly::pages::{DEFAULT_LIMITS, Limits, Storage};
+use dockfly::pages::{DEFAULT_LIMITS, Limits, Staging, Storage};
 use dockfly::secrets::SecretBox;
 use dockfly::store::{self, Build, Deployment, GitConnection, Site, SiteGit, Store};
 use sea_orm::ConnectionTrait;
@@ -372,7 +372,7 @@ impl ContainerBuild for FakeContainer {
         self.recovered.store(true, Ordering::SeqCst);
     }
 
-    async fn build(&self, job: ContainerJob<'_>) -> anyhow::Result<()> {
+    async fn build(&self, mut job: ContainerJob<'_>) -> anyhow::Result<Staging> {
         let run = self.runs.fetch_add(1, Ordering::SeqCst);
         *self.seen.lock().unwrap() = Some((serde_json::to_value(&job.env)?, job.commit.clone(), job.build.commit_sha.clone()));
         writeln!(job.log, "$ make")?;
@@ -394,7 +394,7 @@ impl ContainerBuild for FakeContainer {
                 anyhow::bail!("stopped");
             }
         }
-        Ok(())
+        Ok(job.staging)
     }
 
     async fn clear_cache(&self, _: i64) -> anyhow::Result<()> {

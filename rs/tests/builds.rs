@@ -12,6 +12,7 @@ use common::TestApp;
 use common::fake_git::{self, FakeGit};
 use dockfly::builder::{BuilderConfig, ContainerBuild, ContainerJob, Manager};
 use dockfly::gitprovider::Commit;
+use dockfly::pages::Staging;
 use dockfly::store::{BUILD_FAILED, BUILD_QUEUED, BUILD_RUNNING, BUILD_SUCCESS, Build};
 use reqwest::{Client, Method, Response};
 use serde_json::{Value, json};
@@ -195,8 +196,8 @@ struct BusyCache;
 #[async_trait]
 impl ContainerBuild for BusyCache {
     async fn recover(&self) {}
-    async fn build(&self, _: ContainerJob<'_>) -> anyhow::Result<()> {
-        Ok(())
+    async fn build(&self, job: ContainerJob<'_>) -> anyhow::Result<Staging> {
+        Ok(job.staging)
     }
     async fn clear_cache(&self, _: i64) -> anyhow::Result<()> {
         anyhow::bail!("volume is in use")

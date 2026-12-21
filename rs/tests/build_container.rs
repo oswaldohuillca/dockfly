@@ -198,6 +198,13 @@ async fn build_limits_reach_docker() {
     ];
     want.extend(CACHE_ENV.iter().map(|e| e.to_string()));
     assert_eq!(body["Env"], json!(want));
+
+    // The code goes in at `/` (repack puts it under `workspace/`); the output comes from
+    // `<workdir>/<output_dir>`.
+    let archive = fake.requests_to("/archive");
+    let put: Vec<_> = archive.iter().filter(|r| r.method == "PUT").map(|r| r.query.as_str()).collect();
+    let get: Vec<_> = archive.iter().filter(|r| r.method == "GET").map(|r| r.query.as_str()).collect();
+    assert_eq!((put, get), (vec!["path=/"], vec!["path=/workspace/app/dist"]));
     // The environment goes to Docker only, never to the log.
     assert!(!log.contains("api.example.com"), "{log}");
 }
@@ -271,6 +278,36 @@ async fn build_returns_after_cancel() {
     let removal = fake.requests().into_iter().rfind(|r| r.method == "DELETE" && r.path.starts_with("/containers/")).unwrap();
     assert!(removal.query.contains("force=true") && removal.query.contains("v=true"), "{}", removal.query);
     assert!(!fake.containers().contains(&name));
+}
+
+/// A cancel reaches the build while it fetches the output.
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_while_copying_the_output() {
+    let (fake, docker) = fake().await;
+    // The log stays open after the build ends, so the build waits there, after its `wait`.
+    fake.hold_streams();
+    let e = setup(docker.clone(), commands(), None, &[("package.json", "{}")]).await;
+    docker.create_volume(&cache_volume(e.site.id), Default::default()).await.unwrap();
+    let id = e.enqueue().await;
+    eventually("the build's wait", || async { (!fake.requests_to("/wait").is_empty()).then_some(()) }).await;
+    // Then the output download never answers.
+    fake.stall("/archive");
+    fake.release_streams();
+    eventually("the output download", || async {
+        fake.requests_to("/archive").iter().any(|r| r.method == "GET").then_some(())
+    })
+    .await;
+
+    let start = Instant::now();
+    e.mgr.cancel(id).await.unwrap();
+    let (got, log) = e.wait(id).await;
+    assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
+    assert_eq!((got.status.as_str(), got.error.as_str()), ("canceled", "canceled"), "{log}");
+    assert!(!fake.containers().contains(&format!("dockfly-build-{id}")));
+    // The staging folder was deleted.
+    let site_dir = e.pages.site_dir(e.site.id);
+    let left: Vec<_> = std::fs::read_dir(&site_dir).into_iter().flatten().flatten().collect();
+    assert!(left.is_empty(), "{left:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
