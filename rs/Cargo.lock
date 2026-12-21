@@ -1197,7 +1197,6 @@ dependencies = [
  "instant-acme",
  "ipnet",
  "libc",
- "mime_guess",
  "percent-encoding",
  "pingora",
  "qrcode",
