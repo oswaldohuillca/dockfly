@@ -9,9 +9,10 @@ use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::routing::{get, post};
-use common::TestApp;
 use common::fake_git::{self, FakeGit};
+use common::{TestApp, while_held};
 use dockfly::api::oauth::{Kind, OAuthState, StateStore, sync_github_webhooks};
+use dockfly::gitauth::Providers;
 use dockfly::store::{GitConnection, GitHubApp, SETTING_PUBLIC_URL};
 use reqwest::{Client, Method};
 use sea_orm::{ConnectionTrait, DbBackend, Statement};
@@ -22,7 +23,11 @@ const ADMIN: &str = r#"{"name":"Admin","email":"admin@test.com","password":"secr
 const PKCS1: &str = include_str!("fixtures/certs/rsa-pkcs1.key");
 
 async fn send(app: &TestApp, m: Method, path: &str, body: Value) -> (u16, Value) {
-    let mut r = app.client.request(m, format!("{}/api{path}", app.base));
+    send_as(&app.client, app, m, path, body).await
+}
+
+async fn send_as(c: &Client, app: &TestApp, m: Method, path: &str, body: Value) -> (u16, Value) {
+    let mut r = c.request(m, format!("{}/api{path}", app.base));
     if !body.is_null() {
         r = r.json(&body);
     }
@@ -431,6 +436,13 @@ async fn app_secrets_are_sealed_and_never_returned() {
     assert_eq!(list.len(), 2);
     seen += &serde_json::to_string(&list).unwrap();
 
+    // What fails is logged, without the codes.
+    let gl_failed = gitlab_state(&app).await;
+    assert_eq!(browse(format!("{}/api/git/gitlab/callback?code=bad&state={gl_failed}", app.base)).await.status, 400);
+    git.fail_conversion();
+    let gh_failed = manifest_state(&app, &git).await;
+    assert_eq!(browse(format!("{}/api/git/github/manifest?code=CODE-marker&state={gh_failed}", app.base)).await.status, 400);
+
     let ghapp = app.state.store.get_github_app(1).await.unwrap().unwrap();
     let glapp = app.state.store.get_gitlab_app(1).await.unwrap().unwrap();
     let mut db = std::fs::read(app.dir.path().join("dockfly.db")).unwrap();
@@ -438,6 +450,9 @@ async fn app_secrets_are_sealed_and_never_returned() {
     assert!(db.windows(12).any(|w| w == b"dockfly-oswa"), "the rows are in these files");
     let logged = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
     assert!(logged.contains("/api/git/github/manifest"), "{logged}");
+    for line in ["GitLab rejected the authorization: invalid_grant", "not found, or the token has no access"] {
+        assert!(logged.lines().any(|l| l.contains("WARN") && l.contains(line)), "{line} in {logged}");
+    }
     for (sealed, plain) in [
         (&ghapp.client_secret_enc, "csecret"),
         (&ghapp.webhook_secret_enc, "wsecret"),
@@ -453,7 +468,7 @@ async fn app_secrets_are_sealed_and_never_returned() {
         assert!(!logged.contains(marker), "{marker} in {logged}");
         assert!(!db.windows(marker.len()).any(|w| w == marker.as_bytes()), "{marker} in the database");
     }
-    for state in [state, install, gl_state] {
+    for state in [state, install, gl_state, gl_failed, gh_failed, "CODE-marker".into()] {
         assert!(!logged.contains(&state), "a state in {logged}");
     }
 }
@@ -486,6 +501,82 @@ async fn public_url_change_updates_app_webhooks() {
           https://other.example.com/api/hooks/github-app (error 500: Server Error)"]
     );
     assert_eq!(stored().await.webhook_secret_enc, saved.webhook_secret_enc, "the secret GitHub still uses is kept");
+}
+
+/// Interleaved, they would leave GitHub with the secret of one and the database with the other's.
+#[tokio::test]
+async fn two_webhook_syncs_do_not_interleave() {
+    let (app, git) = start().await;
+    create_app(&app, &git).await;
+    let st = &app.state;
+    let patches = || git.requests().into_iter().filter(|r| r.method == "PATCH").collect::<Vec<_>>();
+    let during = async {
+        let second = sync_github_webhooks(st, "https://b.example.com");
+        // The first call is still held when this ends.
+        let count = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            patches().len()
+        };
+        tokio::join!(second, count)
+    };
+    let (first, (second, count)) = while_held(&git, "/app/hook/config", sync_github_webhooks(st, "https://a.example.com"), during).await;
+    assert!(first.is_empty() && second.is_empty(), "{first:?} {second:?}");
+    assert_eq!(count, 1, "the second sync waits for the first");
+    let sent = patches();
+    assert_eq!(sent.len(), 2);
+    let last: Value = serde_json::from_slice(&sent[1].body).unwrap();
+    let saved = st.store.get_github_app(1).await.unwrap().unwrap();
+    assert_eq!(st.secrets.open(&saved.webhook_secret_enc).unwrap(), last["secret"].as_str().unwrap().as_bytes());
+}
+
+#[tokio::test]
+async fn deleting_an_app_forgets_its_tokens() {
+    let (app, git) = start().await;
+    let install = create_app(&app, &git).await;
+    browse(format!("{}/api/git/github/setup?installation_id=9&state={install}", app.base)).await;
+    let conn = conns(&app).await.remove(0);
+    app.state.git.provider(&conn).await.unwrap();
+    assert_eq!(send(&app, Method::DELETE, "/git/github/apps/1", Value::Null).await.0, 204);
+    // With its token still cached, the account would go on working.
+    assert!(app.state.git.provider(&conn).await.is_err());
+    assert_eq!(git.installation_tokens(), 1);
+}
+
+#[tokio::test]
+async fn only_an_admin_changes_the_apps() {
+    let (app, _git) = start().await;
+    for role in ["viewer", "deployer"] {
+        let user = json!({"name": role, "email": format!("{role}@test.com"), "role": role});
+        let (_, inv) = send(&app, Method::POST, "/users", user).await;
+        let token = inv["link"].as_str().unwrap().split("/invite/").nth(1).unwrap();
+        let c = Client::builder().cookie_store(true).build().unwrap();
+        assert_eq!(send_as(&c, &app, Method::POST, &format!("/invite/{token}"), json!({"password": "user-secret"})).await.0, 200);
+        assert_eq!(send_as(&c, &app, Method::GET, "/git/apps", Value::Null).await.0, 200, "{role}");
+        for (m, path) in [
+            (Method::POST, "/git/github/manifest"),
+            (Method::POST, "/git/github/apps/1/install-url"),
+            (Method::DELETE, "/git/github/apps/1"),
+            (Method::PUT, "/git/gitlab/apps"),
+            (Method::DELETE, "/git/gitlab/apps/1"),
+            (Method::POST, "/git/gitlab/authorize"),
+        ] {
+            let (status, body) = send_as(&c, &app, m.clone(), path, json!({})).await;
+            assert_eq!((status, &body["code"]), (403, &json!("role_forbidden")), "{role} {m} {path}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_public_setup_page_is_rate_limited() {
+    let (app, _git) = start().await;
+    let setup = || browse(format!("{}/api/git/github/setup?setup_action=request", app.base));
+    for _ in 0..10 {
+        assert_eq!(setup().await.status, 200);
+    }
+    let p = setup().await;
+    assert!(p.status == 429 && p.body.contains("too_many_attempts"), "{} {}", p.status, p.body);
+    // The other return trips have their own fate.
+    assert_eq!(browse(format!("{}/api/git/gitlab/callback", app.base)).await.status, 400);
 }
 
 #[tokio::test]

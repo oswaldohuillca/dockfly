@@ -22,7 +22,7 @@ use super::oauth::sync_github_webhooks;
 use super::previews::preview_domain;
 use super::proxy_hosts::apply;
 use super::repo_hooks::{
-    ConnectionError, connection_provider, ensure_webhook, problem, refuse_if_in_use, remove_webhook, site_hook,
+    ConnectionError, connection_provider, ensure_webhook, lock_link, problem, refuse_if_in_use, remove_webhook, site_hook,
 };
 use super::sites::load_site;
 use super::users::path_id;
@@ -307,9 +307,12 @@ async fn link_site(
     Path(id): Path<String>,
     req: Request,
 ) -> Result<Json<Value>, ApiError> {
-    let mut site = load_site(&st, &id).await?;
+    let site = load_site(&st, &id).await?;
     let JsonBody(mut input) = JsonBody::<SiteGitInput>::from_request(req, &()).await?;
     input.normalize()?;
+    // Not before the body, which may be slow to arrive. The site may have changed meanwhile.
+    let _link = lock_link(site.id).await;
+    let mut site = load_site(&st, &id).await?;
     let same_repo = site.git.repo == input.repo && site.git.git_connection_id == Some(input.connection_id);
     // The accounts are the administrator's and see all of their private repositories: a deployer
     // could publish any of them.
@@ -358,6 +361,7 @@ async fn link_site(
 
 /// Unlinks the repository. The deployments stay.
 async fn unlink_site(State(st): State<AppState>, Path(id): Path<String>) -> Result<StatusCode, ApiError> {
+    let _link = lock_link(path_id(&id)?).await;
     let site = load_site(&st, &id).await?;
     remove_webhook(&st, &site_hook(&site)).await;
     st.store.update_site_git(site.id, &SiteGit::default()).await.map_err(internal)?;

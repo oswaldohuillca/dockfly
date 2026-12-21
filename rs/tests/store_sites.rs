@@ -1,5 +1,5 @@
 use dockfly::store::*;
-use sea_orm::{ConnectionTrait, DbBackend, Statement};
+use sea_orm::{ConnectionTrait, EntityTrait, DbBackend, Statement};
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/go-v0.9.0-sites/dockfly.db");
 
@@ -309,4 +309,16 @@ async fn delete_site_removes_builds_and_deployments() {
     assert!(s.list_deployments(a.id).await.unwrap().is_empty() && s.list_builds(a.id, 10).await.unwrap().is_empty());
     assert_eq!((s.list_deployments(b.id).await.unwrap().len(), s.list_builds(b.id, 10).await.unwrap().len()), (1, 1));
     assert!(s.delete_site(a.id).await.is_err());
+}
+
+#[tokio::test]
+async fn a_site_row_prints_no_secrets() {
+    let (s, _d) = fresh().await;
+    s.create_site(&mut site("web")).await.unwrap();
+    s.update_site_git(1, &SiteGit { webhook_secret: "hook-marker".into(), ..Default::default() }).await.unwrap();
+    s.set_site_deploy_hook(1, "deploy-marker").await.unwrap();
+    let row = entities::site::Entity::find_by_id(1).one(s.db()).await.unwrap().unwrap();
+    assert_eq!((row.webhook_secret.as_str(), row.deploy_hook.as_str()), ("hook-marker", "deploy-marker"));
+    let text = format!("{row:?}");
+    assert!(text.contains("web") && !text.contains("marker"), "{text}");
 }
