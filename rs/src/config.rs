@@ -124,10 +124,14 @@ impl Config {
             }
         };
         if let Some(m) = positive("DOCKFLY_BUILD_TIMEOUT_MIN")? {
-            c.build_timeout = Duration::from_secs_f64(m * 60.0);
+            c.build_timeout = Duration::try_from_secs_f64(m * 60.0)
+                .map_err(|_| anyhow::anyhow!("DOCKFLY_BUILD_TIMEOUT_MIN must be a positive number"))?;
         }
         if let Some(n) = positive("DOCKFLY_BUILD_CONCURRENCY")? {
-            c.build_concurrency = (n as usize).max(1); // Go would stall a queue at 0.5; one worker is the sane reading
+            if n > u32::MAX as f64 {
+                bail!("DOCKFLY_BUILD_CONCURRENCY must be a positive number");
+            }
+            c.build_concurrency = (n as usize).max(1); // like Go's builder.New: below 1 means 1
         }
         c.acme_email = var("DOCKFLY_ACME_EMAIL").unwrap_or_default();
         c.acme_staging = var("DOCKFLY_ACME_STAGING").as_deref() == Some("true");
@@ -171,10 +175,13 @@ mod tests {
     fn build_settings_must_be_positive() {
         let c = with(&[]).unwrap();
         assert_eq!((c.max_upload_mb, c.build_timeout, c.build_concurrency), (512, Duration::from_secs(900), 1));
-        for (k, v) in [("DOCKFLY_MAX_UPLOAD_MB", "0"), ("DOCKFLY_BUILD_TIMEOUT_MIN", "-1"), ("DOCKFLY_BUILD_CONCURRENCY", "x")] {
-            let vars: &'static [(&str, &str)] = Box::leak(Box::new([(k, v)]));
-            assert_eq!(with(vars).unwrap_err().to_string(), format!("{k} must be a positive number"));
+        for k in ["DOCKFLY_MAX_UPLOAD_MB", "DOCKFLY_BUILD_TIMEOUT_MIN", "DOCKFLY_BUILD_CONCURRENCY"] {
+            for v in ["0", "-1", "x", "1e20"] {
+                let vars: &'static [(&str, &str)] = Box::leak(Box::new([(k, v)]));
+                assert_eq!(with(vars).unwrap_err().to_string(), format!("{k} must be a positive number"), "{k}={v}");
+            }
         }
+        assert_eq!(with(&[("DOCKFLY_BUILD_CONCURRENCY", "0.5")]).unwrap().build_concurrency, 1);
         let c = with(&[("DOCKFLY_MAX_UPLOAD_MB", "7"), ("DOCKFLY_BUILD_TIMEOUT_MIN", "0.5"), ("DOCKFLY_BUILD_CONCURRENCY", "3")]).unwrap();
         assert_eq!((c.max_upload_mb, c.build_timeout, c.build_concurrency), (7, Duration::from_secs(30), 3));
     }

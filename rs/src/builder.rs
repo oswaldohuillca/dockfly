@@ -106,7 +106,7 @@ impl Manager {
 
 /// The environment of a site's builds, opened. Task 9 fills this in.
 pub fn site_env(_secrets: &SecretBox, _site: &store::Site) -> anyhow::Result<BTreeMap<String, String>> {
-    Ok(BTreeMap::new())
+    anyhow::bail!("not implemented yet")
 }
 
 /// Deletes the logs older than `max_age`. Task 9 fills this in.

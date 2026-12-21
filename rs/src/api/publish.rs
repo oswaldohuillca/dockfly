@@ -14,7 +14,7 @@ const LOG_MAX_AGE: Duration = Duration::from_secs(30 * 24 * 3600);
 #[async_trait]
 impl Hooks for AppState {
     async fn publish(&self, _site_id: i64, _deployment_id: i64) -> anyhow::Result<()> {
-        Ok(())
+        anyhow::bail!("not implemented yet")
     }
 
     async fn status_url(&self, _site: &store::Site, _build: &store::Build, _deployment_id: Option<i64>) -> String {
