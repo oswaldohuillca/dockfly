@@ -150,8 +150,10 @@ async fn proxy_round_trip() {
     assert!(msg.contains("privileged"), "{msg}");
     e.allowed("POST", "/v1.47/containers/mine/start", "").await;
     e.refused("GET", "/v1.47/containers/dockfly/archive?path=/data", "").await;
-    let (code, _) = e.allowed("POST", "/v1.47/containers/ghost/stop", "").await;
-    assert_eq!(code, 404, "a non-existent container is Docker's to answer");
+    // A container Docker does not know: the proxy answers Docker's 404 and never forwards the name.
+    let (code, answer) = call(e.addr, "POST", "/v1.47/containers/ghost/stop", "").await;
+    assert!(code == 404 && answer.contains("No such container: ghost"), "{code} {answer}");
+    assert_eq!(seen(&e.fake, "POST", "/containers/ghost/stop"), 0);
     for raw in ["/v1.47/containers/mine/../dockfly/archive", "/v1.47/containers/mine%2F..%2Fdockfly/json", "/v1.47//swarm"] {
         let (code, answer) = call(e.addr, "GET", raw, "").await;
         assert!(code == 403 && answer.contains("non-canonical path"), "non-canonical path {raw}: {code} {answer}");
@@ -327,8 +329,27 @@ async fn forwards_with_the_checked_ids() {
     assert!(code == 403 && answer.contains("container names with / are not allowed: mine/x"), "{answer}");
     assert_eq!(e.fake.requests().len(), before);
     e.refused("POST", "/v1.44/networks/dockfly/connect", r#"{"Container":"mine/../dockfly"}"#).await;
-    e.refused("POST", "/v1.44/containers/create", r#"{"Labels":{"com.docker.compose.project":"dockfly-web"},"HostConfig":{"Links":["dockfly:db"]}}"#).await;
     e.refused("POST", "/v1.44/containers/create", r#"{"Labels":{"com.docker.compose.project":"dockfly-web"},"Privileged":true}"#).await;
+
+    // Links: only to the project's containers, pinned to their IDs.
+    e.refused("POST", "/v1.44/containers/create", r#"{"Labels":{"com.docker.compose.project":"dockfly-web"},"HostConfig":{"Links":["dockfly:db"]}}"#).await;
+    e.refused("POST", "/v1.44/containers/create", r#"{"Labels":{"com.docker.compose.project":"dockfly-web"},"HostConfig":{"Links":["dockfly-web-db-postgres-1:db"]}}"#).await;
+    e.allowed("POST", "/v1.44/containers/create", r#"{"Labels":{"com.docker.compose.project":"dockfly-web"},"HostConfig":{"Links":["mine:db","/mine"]}}"#).await;
+    let got = e.fake.requests_to("/containers/create").pop().unwrap().json();
+    assert_eq!(got["HostConfig"]["Links"], serde_json::json!([format!("{mine}:db"), format!("{mine}:mine")]));
+
+    // A name Docker does not know is answered with Docker's 404, never forwarded.
+    for (path, body) in [
+        ("/v1.44/containers/create", r#"{"Labels":{"com.docker.compose.project":"dockfly-web"},"HostConfig":{"PidMode":"container:ghost"}}"#),
+        ("/v1.44/containers/create", r#"{"Labels":{"com.docker.compose.project":"dockfly-web"},"HostConfig":{"Links":["ghost:db"]}}"#),
+        ("/v1.44/networks/dockfly/connect", r#"{"Container":"ghost"}"#),
+        ("/v1.44/networks/dockfly/disconnect", r#"{"Container":"ghost"}"#),
+    ] {
+        let before = seen(&e.fake, "POST", unversioned(path));
+        let (code, answer) = call(e.addr, "POST", path, body).await;
+        assert!(code == 404 && answer.contains("No such container: ghost"), "{path} {body}: {code} {answer}");
+        assert_eq!(seen(&e.fake, "POST", unversioned(path)), before, "{path} {body} must not reach Docker");
+    }
 }
 
 #[tokio::test]
@@ -337,20 +358,33 @@ async fn builds_and_images_stay_in_their_lane() {
     // A form body would carry networkmode=host where the query check does not look.
     let before = seen(&e.fake, "POST", "/build");
     let (code, answer) = call_typed(e.addr, "POST", "/v1.44/build?t=x", "application/x-www-form-urlencoded", "networkmode=host").await;
-    assert!(code == 403 && answer.contains("Dockfly: form bodies are not allowed"), "{answer}");
+    assert!(code == 403 && answer.contains("Dockfly: the Content-Type application/x-www-form-urlencoded is not allowed"), "{answer}");
+    // Only the Docker client's body types, and only in ASCII.
+    for t in ["multipart/form-data; boundary=x", "application/x-www-form-urlencoded\u{e9}", "application/json\u{e9}"] {
+        let (code, answer) = call_typed(e.addr, "POST", "/v1.44/build?t=x", t, "networkmode=host").await;
+        assert!(code == 403 && answer.contains("Dockfly: the Content-Type "), "{t:?}: {answer}");
+    }
     assert_eq!(seen(&e.fake, "POST", "/build"), before);
+    let (code, answer) = call_typed(e.addr, "POST", "/v1.44/containers/mine/start", "Text/Plain; charset=utf-8", "").await;
+    assert!(!answer.contains("Dockfly: "), "{code} {answer}");
+    // BuildKit through /build.
+    e.refused("POST", "/v1.44/build?version=2", "").await;
     // BuildKit goes around the proxy's view of the build.
     e.refused("POST", "/v1.44/session", "").await;
     e.refused("POST", "/v1.44/grpc", "").await;
-    // Dockfly's images are not replaced nor exported.
+    // Dockfly's images are not replaced; nothing is loaded.
     e.refused("POST", "/v1.44/build?t=docker:cli", "").await;
     e.refused("POST", "/v1.44/build?t=dockfly/web:3", "").await;
     e.refused("POST", "/v1.44/images/create?fromImage=docker&tag=cli", "").await;
     e.refused("POST", "/v1.44/images/x/tag?repo=dockfly/web&tag=3", "").await;
-    e.refused("GET", "/v1.44/images/get?names=dockfly/web:3", "").await;
+    e.refused("POST", "/v1.44/images/create?fromImage=docker:latest&tag=cli", "").await;
+    e.refused("POST", "/v1.44/images/load", "").await;
     e.allowed("POST", "/v1.44/images/create?fromImage=redis&tag=7", "").await;
     // Volume options checked on /volumes/create.
     e.refused("POST", "/v1.44/volumes/create", r#"{"Name":"dockfly-web_o","DriverOpts":{"type":"overlay","o":"lowerdir=/etc"}}"#).await;
     e.refused("POST", "/v1.44/volumes/create", r#"{"Name":"dockfly-web_o","DriverOpts":{"type":"none","o":"bind","device":"etc"}}"#).await;
     e.allowed("POST", "/v1.44/volumes/create", r#"{"Name":"dockfly-web_t","DriverOpts":{"type":"tmpfs","device":"tmpfs"}}"#).await;
+    // A bind through any type.
+    e.refused("POST", "/v1.44/volumes/create", r#"{"Name":"dockfly-web_n","DriverOpts":{"type":"nfs","o":"bind","device":"/etc"}}"#).await;
+    e.refused("POST", "/v1.44/volumes/create", r#"{"Name":"dockfly-web_n","DriverOpts":{"type":"tmpfs","o":"rbind","device":"var"}}"#).await;
 }

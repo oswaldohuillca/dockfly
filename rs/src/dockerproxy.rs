@@ -92,9 +92,14 @@ impl Proxy {
     async fn handle(&self, req: Request<Incoming>, project: &str, stop: &CancellationToken) -> Response<ProxyBody> {
         let (mut parts, body) = req.into_parts();
         let mut body = Either::Left(body);
-        if let Err(reason) = self.check(&mut parts, &mut body, project).await {
-            tracing::warn!(project = %project, method = %parts.method, path = %parts.uri.path(), reason = %reason, "docker proxy: request refused");
-            return deny(StatusCode::FORBIDDEN, format!("Dockfly: {reason}"));
+        match self.check(&mut parts, &mut body, project).await {
+            Ok(()) => {}
+            Err(Denied::Refused(reason)) => {
+                tracing::warn!(project = %project, method = %parts.method, path = %parts.uri.path(), reason = %reason, "docker proxy: request refused");
+                return deny(StatusCode::FORBIDDEN, format!("Dockfly: {reason}"));
+            }
+            // Docker's own answer: forwarding the name could reach a container created since.
+            Err(Denied::Missing(name)) => return deny(StatusCode::NOT_FOUND, format!("No such container: {name}")),
         }
         match self.forward(Request::from_parts(parts, body), stop).await {
             Ok(resp) => resp,
@@ -105,8 +110,8 @@ impl Proxy {
         }
     }
 
-    /// Sends the request on a connection of its own. A 101 answer (exec, attach, BuildKit's session)
-    /// upgrades both sides, which are then copied into each other.
+    /// Sends the request on a connection of its own. A 101 answer (exec, attach) upgrades both sides,
+    /// which are then copied into each other.
     async fn forward(&self, mut req: Request<ProxyBody>, stop: &CancellationToken) -> Result<Response<ProxyBody>, String> {
         let client_side = hyper::upgrade::on(&mut req);
         let io = self.docker.dial().await.map_err(|e| e.to_string())?;
@@ -130,25 +135,25 @@ impl Proxy {
     /// Enforces the policy on a request from the project. To check a body it reads it and puts it
     /// back unchanged, except that the containers it names are pinned to the IDs that were checked
     /// (as is the path), so that a container renamed in between is not the one Docker acts on.
-    async fn check(&self, parts: &mut Parts, body: &mut ProxyBody, project: &str) -> Result<(), String> {
+    async fn check(&self, parts: &mut Parts, body: &mut ProxyBody, project: &str) -> Result<(), Denied> {
         let method = parts.method.clone();
         let query = parts.uri.query().unwrap_or("").to_string();
         // The path we check must be exactly the one Docker will see: nothing encoded (Go allows the
         // default encoding; no Docker name needs one) and nothing to clean.
         let raw = parts.uri.path().to_string();
         if raw.contains('%') || clean(&raw) != raw {
-            return Err(format!("non-canonical path: {raw}"));
+            return Err(format!("non-canonical path: {raw}").into());
         }
         // Docker reads form values from a form body too (`r.FormValue`): they would go around the
-        // checks on the query.
-        if parts.headers.get_all(CONTENT_TYPE).iter().any(|v| is_form(v.as_bytes())) {
-            return Err("form bodies are not allowed".into());
+        // checks on the query. Only the body types the Docker client sends pass.
+        if let Some(t) = parts.headers.get_all(CONTENT_TYPE).iter().find(|v| !content_type_ok(v.as_bytes())) {
+            return Err(format!("the Content-Type {} is not allowed", String::from_utf8_lossy(t.as_bytes())).into());
         }
         let route = clean_route(&raw);
         check_route(method.as_str(), &route, &query)?;
         check_images(method.as_str(), &route, &query)?;
         if route.ends_with("/prune") {
-            return Err(format!("{route} is not allowed: it would delete resources of other apps"));
+            return Err(format!("{route} is not allowed: it would delete resources of other apps").into());
         }
         let read = method == Method::GET || method == Method::HEAD;
         let post = method == Method::POST;
@@ -160,15 +165,14 @@ impl Proxy {
             // routes skip it (Go skipped any id "create"/"json", e.g. a container named "json").
             if route != "/containers/create" && route != "/containers/json" {
                 let (target, action) = container_target(after);
-                if let Some(id) = self.own_container(target, project).await? {
-                    // The path is canonical: it is the route after the API version.
-                    let version = raw.strip_suffix(route.as_str()).unwrap_or_default();
-                    let path = match action {
-                        "" => format!("{version}/containers/{id}"),
-                        action => format!("{version}/containers/{id}/{action}"),
-                    };
-                    set_path(parts, &path, &query)?;
-                }
+                let id = self.own_container(target, project).await?;
+                // The path is canonical: it is the route after the API version.
+                let version = raw.strip_suffix(route.as_str()).unwrap_or_default();
+                let path = match action {
+                    "" => format!("{version}/containers/{id}"),
+                    action => format!("{version}/containers/{id}/{action}"),
+                };
+                set_path(parts, &path, &query)?;
             }
             if post && route == "/containers/create" {
                 let mut v = read_json(body).await?;
@@ -176,12 +180,11 @@ impl Proxy {
                 // and app "web-db" share a prefix).
                 let mut ids = HashMap::new();
                 for target in check_create(&v, project, &self.network, &self.protected)? {
-                    if let Some(id) = self.own_container(&target, project).await? {
-                        ids.insert(target, id);
-                    }
+                    let id = self.own_container(&target, project).await?;
+                    ids.insert(target, id);
                 }
                 if !ids.is_empty() {
-                    pin_namespaces(&mut v, &ids);
+                    pin_containers(&mut v, &ids);
                     set_body(parts, body, &v);
                 }
             } else if post && route.ends_with("/exec") {
@@ -189,7 +192,7 @@ impl Proxy {
                 // (CAP_SYS_MODULE/ADMIN → root on the host), going around the create policy.
                 let v = read_json(body).await?;
                 if as_bool(Fields::new(&v, "")?.get("privileged"), "Privileged")? {
-                    return Err("privileged exec (privileged: true) is not allowed".into());
+                    return Err(Denied::Refused("privileged exec (privileged: true) is not allowed".into()));
                 }
             }
         } else if let Some(after) = rest.strip_prefix("exec/") {
@@ -206,7 +209,7 @@ impl Proxy {
                 check_driver_opts(&as_str_map(v.get("driveropts"), "DriverOpts")?, project, &self.protected)?;
             }
             if !name.is_empty() && !owned(&name) {
-                return Err(format!("volume {name} does not belong to this project"));
+                return Err(format!("volume {name} does not belong to this project").into());
             }
         } else if let Some(after) = rest.strip_prefix("networks/").filter(|_| !read) {
             let (id, action) = after.split_once('/').unwrap_or((after, ""));
@@ -214,7 +217,7 @@ impl Proxy {
                 let v = read_json(body).await?;
                 let name = as_str(Fields::new(&v, "")?.get("name"), "Name")?;
                 if !owned(name) {
-                    return Err(format!("network {name} does not belong to this project"));
+                    return Err(format!("network {name} does not belong to this project").into());
                 }
             } else if action == "connect" || action == "disconnect" {
                 // Only the project's containers may be attached (or detached)…
@@ -227,47 +230,48 @@ impl Proxy {
                     && !owned(&name)
                     && label != project
                 {
-                    return Err(format!("network {name} does not belong to this project"));
+                    return Err(format!("network {name} does not belong to this project").into());
                 }
-                if let Some(pinned) = pinned {
-                    set_field(&mut v, "container", Value::String(pinned));
-                    set_body(parts, body, &v);
-                }
+                set_field(&mut v, "container", Value::String(pinned));
+                set_body(parts, body, &v);
             } else if action.is_empty() && method == Method::DELETE {
                 // Compose deletes them by ID: ask Docker whose they are.
                 if let Some((name, label)) = self.network_info(id).await?
                     && label != project
                     && !owned(&name)
                 {
-                    return Err(format!("network {name} does not belong to this project"));
+                    return Err(format!("network {name} does not belong to this project").into());
                 }
             } else {
-                return Err(format!("{method} {route} is not allowed"));
+                return Err(format!("{method} {route} is not allowed").into());
             }
         }
         Ok(())
     }
 
     /// Checks that a container belongs to the project and returns its full ID. One Docker does not
-    /// know is Docker's to answer (404): `None`.
-    async fn own_container(&self, id: &str, project: &str) -> Result<Option<String>, String> {
+    /// know is `Denied::Missing`.
+    async fn own_container(&self, id: &str, project: &str) -> Result<String, Denied> {
         // Docker's routes take names with "/" (`{name:.*}`): one would not be the name checked here.
         if id.contains('/') {
-            return Err(format!("container names with / are not allowed: {id}"));
+            return Err(format!("container names with / are not allowed: {id}").into());
         }
         if matches!(id, "" | "." | "..") {
-            return Err(format!("container {id} does not belong to this project"));
+            return Err(format!("container {id} does not belong to this project").into());
         }
         let path = format!("/containers/{}/json", utf8_percent_encode(id, SEGMENT));
-        let Some(info) = self.inspect(&path).await? else { return Ok(None) };
+        let Some(info) = self.inspect(&path).await? else { return Err(Denied::Missing(id.to_string())) };
         if info["Config"]["Labels"][PROJECT_LABEL].as_str() != Some(project) {
-            return Err(format!("container {id} does not belong to this project"));
+            return Err(format!("container {id} does not belong to this project").into());
         }
-        Ok(info["Id"].as_str().filter(|id| is_full_id(id)).map(String::from))
+        match info["Id"].as_str().filter(|id| is_full_id(id)) {
+            Some(full) => Ok(full.to_string()),
+            None => Err(format!("Docker gave no ID for container {id}").into()),
+        }
     }
 
     /// Checks that an exec runs in one of the project's containers.
-    async fn own_exec(&self, id: &str, project: &str) -> Result<(), String> {
+    async fn own_exec(&self, id: &str, project: &str) -> Result<(), Denied> {
         let path = format!("/exec/{}/json", utf8_percent_encode(id, SEGMENT));
         match self.inspect(&path).await? {
             Some(info) => self.own_container(info["ContainerID"].as_str().unwrap_or_default(), project).await.map(|_| ()),
@@ -315,6 +319,19 @@ fn deny(status: StatusCode, message: String) -> Response<ProxyBody> {
         .expect("a valid response")
 }
 
+/// Why a request is not forwarded: refused (403), or a container Docker does not know (404, answered
+/// by the proxy so the name is never forwarded).
+enum Denied {
+    Refused(String),
+    Missing(String),
+}
+
+impl From<String> for Denied {
+    fn from(reason: String) -> Self {
+        Denied::Refused(reason)
+    }
+}
+
 /// A container route's target and action: `<target>/<action>`, `<target>/attach/ws` or `<target>`.
 /// A target with "/" in it is refused by `own_container`.
 fn container_target(after: &str) -> (&str, &str) {
@@ -359,11 +376,21 @@ fn set_field(v: &mut Value, lower: &str, value: Value) {
 /// The HostConfig fields that take `container:<x>`.
 const NAMESPACE_FIELDS: &[&str] = &["pidmode", "ipcmode", "networkmode", "utsmode", "usernsmode", "cgroupnsmode"];
 
-/// Rewrites `container:<name>` to `container:<id>` in a create body's namespace modes.
-fn pin_namespaces(body: &mut Value, ids: &HashMap<String, String>) {
+/// Rewrites the containers a create body names to the IDs checked: `container:<name>` in the
+/// namespace modes, and `<name>[:<alias>]` in Links (the alias stays the name).
+fn pin_containers(body: &mut Value, ids: &HashMap<String, String>) {
     let Value::Object(top) = body else { return };
     for (_, host) in top.iter_mut().filter(|(k, _)| k.eq_ignore_ascii_case("hostconfig")) {
         let Value::Object(host) = host else { continue };
+        for (_, links) in host.iter_mut().filter(|(k, _)| k.eq_ignore_ascii_case("links")) {
+            let Value::Array(links) = links else { continue };
+            for link in links.iter_mut() {
+                let pinned = link.as_str().and_then(parse_link).and_then(|(name, alias)| Some(format!("{}:{alias}", ids.get(name)?)));
+                if let Some(pinned) = pinned {
+                    *link = Value::String(pinned);
+                }
+            }
+        }
         for (field, mode) in host.iter_mut() {
             if !NAMESPACE_FIELDS.contains(&field.to_ascii_lowercase().as_str()) {
                 continue;
@@ -376,10 +403,15 @@ fn pin_namespaces(body: &mut Value, ids: &HashMap<String, String>) {
     }
 }
 
-/// A form body (`application/x-www-form-urlencoded`, `multipart/form-data`).
-fn is_form(content_type: &[u8]) -> bool {
-    let t = String::from_utf8_lossy(content_type).trim().to_ascii_lowercase();
-    t.starts_with("application/x-www-form-urlencoded") || t.starts_with("multipart/form-data")
+/// A body type the Docker client sends: JSON, a tar (build, archive), raw bytes or text. The media
+/// type is compared without its parameters; one that is not ASCII is refused.
+fn content_type_ok(content_type: &[u8]) -> bool {
+    if !content_type.is_ascii() {
+        return false;
+    }
+    let t = String::from_utf8_lossy(content_type);
+    let media = t.split(';').next().unwrap_or_default().trim();
+    ["application/json", "application/x-tar", "application/octet-stream", "text/plain"].iter().any(|m| media.eq_ignore_ascii_case(m))
 }
 
 /// Reads the body as JSON and leaves it ready to be forwarded.
@@ -474,18 +506,27 @@ pub fn check_route(method: &str, route: &str, query: &str) -> Result<(), String>
     {
         return Err("builds on the host network are not allowed".into());
     }
+    // version=2 is BuildKit, whose options the proxy does not see (like /session and /grpc).
+    if method == "POST" && route == "/build" && url::form_urlencoded::parse(query.as_bytes()).any(|(k, v)| k == "version" && v != "1") {
+        return Err("BuildKit builds (version=2) are not allowed".into());
+    }
     Ok(())
 }
 
 /// Images are shared by every app: a project must not replace Dockfly's (`dockfly/*`, which other
-/// apps run, and the Compose helper's `docker:cli`) nor export the apps' images.
+/// apps run, and the Compose helper's `docker:cli`). Exports stay allowed: `FROM` and `/archive`
+/// read the same content.
 pub fn check_images(method: &str, route: &str, query: &str) -> Result<(), String> {
     let values = |key: &str| -> Vec<String> {
         url::form_urlencoded::parse(query.as_bytes()).filter(|(k, _)| k == key).map(|(_, v)| v.into_owned()).collect()
     };
-    let mut tags = values("tag");
-    tags.push(String::new());
-    let replaces = |names: Vec<String>| names.iter().find(|n| tags.iter().any(|t| dockfly_image(n, t))).cloned();
+    // A non-empty tag replaces the reference's own, as Docker does; every value is checked.
+    let mut tags: Vec<String> = values("tag").into_iter().filter(|t| !t.is_empty()).collect();
+    let untagged = tags.is_empty();
+    if untagged {
+        tags.push(String::new());
+    }
+    let replaces = |names: Vec<String>| names.into_iter().find(|n| tags.iter().any(|t| dockfly_image(n, t)));
     let refused = |name: String| Err(format!("{name} is one of Dockfly's images: it cannot be replaced"));
     match method {
         "POST" if route == "/build" => {
@@ -493,15 +534,15 @@ pub fn check_images(method: &str, route: &str, query: &str) -> Result<(), String
                 return refused(name);
             }
         }
+        "POST" if route == "/images/load" => return Err("/images/load is not allowed".into()),
         "POST" if route == "/images/create" => {
             let mut names = values("fromImage");
             names.extend(values("repo"));
-            if let Some(name) = replaces(names.clone()) {
-                return refused(name);
-            }
             // With no tag at all, Docker pulls every tag of the repository, "cli" among them.
-            let untagged = values("tag").iter().all(String::is_empty);
-            if let Some(name) = names.into_iter().find(|n| untagged && dockfly_image(n, "cli")) {
+            if let Some(name) = names.iter().find(|n| untagged && !n.contains('@') && split_image(n) == ("docker".into(), String::new())) {
+                return refused(name.clone());
+            }
+            if let Some(name) = replaces(names) {
                 return refused(name);
             }
         }
@@ -510,40 +551,28 @@ pub fn check_images(method: &str, route: &str, query: &str) -> Result<(), String
                 return refused(name);
             }
         }
-        "GET" | "HEAD" => {
-            let mut names = values("names").into_iter().filter(|_| route == "/images/get").collect::<Vec<_>>();
-            if let Some(name) = route.strip_prefix("/images/").and_then(|r| r.strip_suffix("/get")) {
-                names.push(name.to_string());
-            }
-            if let Some(name) = names.into_iter().find(|n| normalize_image(n).starts_with("dockfly/")) {
-                return Err(format!("{name} belongs to another app: it cannot be exported"));
-            }
-        }
         _ => {}
     }
     Ok(())
 }
 
-/// An image reference without Docker Hub's implicit prefixes, lowercased.
-fn normalize_image(reference: &str) -> String {
+/// An image reference's repository and tag, without Docker Hub's implicit prefixes, lowercased.
+fn split_image(reference: &str) -> (String, String) {
     let r = reference.to_ascii_lowercase();
     let r = r.strip_prefix("docker.io/").or_else(|| r.strip_prefix("index.docker.io/")).unwrap_or(&r);
-    r.strip_prefix("library/").unwrap_or(r).to_string()
+    let r = r.strip_prefix("library/").unwrap_or(r);
+    let name = r.split('@').next().unwrap_or_default();
+    match name.rfind(':') {
+        Some(i) if !name[i..].contains('/') => (name[..i].to_string(), name[i + 1..].to_string()),
+        _ => (name.to_string(), String::new()),
+    }
 }
 
-/// Whether `reference` (with `tag` when it carries none) names Dockfly's images.
+/// Whether `reference`, with `tag` replacing its own when not empty, names Dockfly's images.
 fn dockfly_image(reference: &str, tag: &str) -> bool {
-    let r = normalize_image(reference);
-    if r.starts_with("dockfly/") {
-        return true;
-    }
-    let name = r.split('@').next().unwrap_or_default();
-    let (repo, own_tag) = match name.rfind(':') {
-        Some(i) if !name[i..].contains('/') => (&name[..i], &name[i + 1..]),
-        _ => (name, ""),
-    };
-    let tag = if own_tag.is_empty() { tag } else { own_tag };
-    repo == "docker" && tag == "cli"
+    let (repo, own_tag) = split_image(reference);
+    let tag = if tag.is_empty() { own_tag.as_str() } else { tag };
+    repo.starts_with("dockfly/") || (repo == "docker" && tag == "cli")
 }
 
 /// A JSON object read as Go's decoder reads a struct: keys match whatever their ASCII case. Keys are
@@ -644,7 +673,7 @@ pub fn sensitive_path(src: &str) -> bool {
 /// in the future (it needs a value to do harm) is blocked without us having to know about it.
 const SAFE: &[&str] = &[
     // Mounts, network, ports and restart.
-    "binds", "mounts", "networkmode", "restartpolicy", "portbindings", "publishallports", "volumedriver", "dns",
+    "binds", "mounts", "networkmode", "restartpolicy", "portbindings", "publishallports", "links", "volumedriver", "dns",
     "dnsoptions", "dnssearch", "extrahosts", "groupadd", "isolation", "init", "autoremove", "consolesize", "annotations",
     "logconfig", "containeridfile",
     // Resource limits (bounded DoS, not an escape from the isolation).
@@ -693,11 +722,6 @@ pub fn check_host_fields(host: &Value) -> Result<(), String> {
     }
     if !empty("devices") || !empty("devicerequests") || !empty("devicecgrouprules") {
         return Err("reaching host devices (devices, gpus) is not allowed".into());
-    }
-    // A link reaches any container by name (Dockfly's, another app's) and copies its environment.
-    // Compose links through EndpointsConfig.Links.
-    if !empty("links") {
-        return Err("HostConfig.Links is not allowed: use the networks".into());
     }
     for (field, name) in
         [("capabilities", "Capabilities"), ("sysctls", "Sysctls"), ("oomkilldisable", "OomKillDisable"), ("tmpfs", "Tmpfs"), ("volumesfrom", "VolumesFrom")]
@@ -754,6 +778,17 @@ fn ok_namespace<'a>(mode: &'a str, project: &str, network: &str, net: bool) -> (
     (net && (mode.starts_with(&format!("{project}_")) || (!network.is_empty() && mode == network)), "")
 }
 
+/// Docker's `ParseLink`: `<name>[:<alias>]`, the name without its leading "/", the alias the name
+/// when absent.
+fn parse_link(link: &str) -> Option<(&str, &str)> {
+    let (name, alias) = link.split_once(':').unwrap_or((link, ""));
+    let name = name.strip_prefix('/').unwrap_or(name);
+    if name.is_empty() || alias.contains(':') {
+        return None;
+    }
+    Some((name, if alias.is_empty() { name } else { alias }))
+}
+
 /// The top-level keys of a create body: Docker's `Config`, plus HostConfig and NetworkingConfig.
 const CONFIG_FIELDS: &[&str] = &[
     "hostname", "domainname", "user", "attachstdin", "attachstdout", "attachstderr", "exposedports", "tty", "openstdin", "stdinonce",
@@ -788,6 +823,14 @@ pub fn check_create(body: &Value, project: &str, network: &str, protected: &[Str
         if !target.is_empty() {
             refs.push(target.to_string());
         }
+    }
+    // A link reaches the target by name and copies its environment: only the project's containers
+    // (returned with the others: the caller checks them).
+    for link in as_strs(h.get("links"), "Links")? {
+        let Some((name, _)) = parse_link(link) else {
+            return Err(format!("invalid link {link:?}"));
+        };
+        refs.push(name.to_string());
     }
     let networking = Fields::new(req.get("networkingconfig"), "NetworkingConfig")?;
     match networking.get("endpointsconfig") {
@@ -830,7 +873,7 @@ fn check_host(req: &Fields, h: &Fields, project: &str, protected: &[String]) -> 
         // Not in Go: "disable" (label=disable, SELinux off), an SELinux type (label=type:spc_t runs
         // unconfined) and a seccomp profile given inline (it can allow anything).
         if o.contains("unconfined")
-            || o.starts_with("no-new-privileges:false")
+            || (key.eq_ignore_ascii_case("no-new-privileges") && matches!(value.trim().to_ascii_lowercase().as_str(), "false" | "0" | "f"))
             || o.contains("disable")
             || (key.eq_ignore_ascii_case("label") && value.to_ascii_lowercase().starts_with("type:"))
             || (key.eq_ignore_ascii_case("seccomp") && value.trim_start().starts_with('{'))
@@ -883,10 +926,12 @@ fn check_driver_opts(opts: &[(&str, &str)], project: &str, protected: &[String])
         return Err("overlay options (lowerdir, upperdir, workdir) are not allowed in a volume".into());
     }
     let device = lower.get("device").copied().unwrap_or_default();
-    if matches!(typ, "" | "none") && !device.is_empty() {
-        if !device.starts_with('/') {
-            return Err(format!("the volume device {device} must be an absolute path"));
-        }
+    // mount(2) binds with "bind" or "rbind" in the options, whatever the type.
+    let bind = o.split(',').any(|t| matches!(t.trim(), "bind" | "rbind"));
+    if (bind || (matches!(typ, "" | "none") && !device.is_empty())) && !device.starts_with('/') {
+        return Err(format!("the volume device {device} must be an absolute path"));
+    }
+    if device.starts_with('/') {
         check_mount(device, true, project, protected)?;
     }
     Ok(())
@@ -1134,10 +1179,23 @@ mod tests {
         assert_eq!(container_target("a/b/json"), ("a/b", "json"));
         assert_eq!(container_target("mine/attach/ws"), ("mine", "attach/ws"));
         assert_eq!(container_target("a/b/attach/ws"), ("a/b", "attach/ws"));
-        assert_eq!(check_host_fields(&json!({"Links": ["dockfly:db"]})).unwrap_err(), "HostConfig.Links is not allowed: use the networks");
-        assert!(check_host_fields(&json!({"links": ["dockfly:db"]})).is_err());
-        assert!(check_host_fields(&json!({"Links": null})).is_ok());
-        assert!(check_host_fields(&json!({"Links": []})).is_ok());
+    }
+
+    /// Links name containers: they are returned for the ownership check, like `container:<x>`.
+    #[test]
+    fn links_are_checked_like_references() {
+        assert_eq!(parse_link("db"), Some(("db", "db")));
+        assert_eq!(parse_link("/db:alias"), Some(("db", "alias")));
+        assert_eq!(parse_link("a:b:c"), None);
+        assert_eq!(parse_link(":x"), None);
+        assert_eq!(create(&ok(r#"{"Links":["mine:db","/other"]}"#)).unwrap(), ["mine", "other"]);
+        assert_eq!(create(&ok(r#"{"links":["dockfly"]}"#)).unwrap(), ["dockfly"]);
+        assert!(create(&ok(r#"{"Links":["a:b:c"]}"#)).unwrap_err().contains("invalid link"));
+        assert!(create(&ok(r#"{"Links":null}"#)).unwrap().is_empty());
+        let id = "b".repeat(64);
+        let mut body = json!({"HostConfig": {"Links": ["mine:db", "/mine", "other:x"]}});
+        pin_containers(&mut body, &HashMap::from([("mine".to_string(), id.clone())]));
+        assert_eq!(body["HostConfig"]["Links"], json!([format!("{id}:db"), format!("{id}:mine"), "other:x"]));
     }
 
     #[test]
@@ -1165,6 +1223,15 @@ mod tests {
         assert!(mount(r#"{"type":"overlay","o":"lowerdir=/"}"#).is_err());
         assert!(mount(r#"{"type":"none","o":"bind","device":"var/lib"}"#).is_err());
         assert!(mount(r#"{"type":"tmpfs","device":"tmpfs"}"#).is_ok());
+        // Fix round 2: "bind" in o binds whatever the type.
+        assert!(opts(&[("type", "nfs"), ("o", "bind"), ("device", "/etc")]).is_err());
+        assert!(opts(&[("type", "tmpfs"), ("o", "ro, RBind "), ("device", "/root")]).is_err());
+        assert!(opts(&[("type", "cifs"), ("o", "bind"), ("device", "etc")]).unwrap_err().contains("absolute"));
+        assert!(opts(&[("type", "nfs"), ("o", "bind")]).unwrap_err().contains("absolute"));
+        assert!(opts(&[("type", "tmpfs"), ("o", "bind"), ("device", "/srv/apps/web")]).is_ok());
+        assert!(opts(&[("type", "nfs"), ("device", "/etc")]).is_err(), "a device starting with / is always checked");
+        assert!(opts(&[("type", "nfs"), ("o", "addr=1.2.3.4,bindaddr=x"), ("device", ":/export")]).is_ok());
+        assert!(mount(r#"{"type":"nfs","o":"bind","device":"/var/lib"}"#).is_err());
     }
 
     #[test]
@@ -1196,7 +1263,7 @@ mod tests {
 
     #[test]
     fn security_options() {
-        for o in ["label=type:spc_t", "label:type:container_runtime_t", "seccomp={\"defaultAction\":\"SCMP_ACT_ALLOW\"}", "seccomp: {}", "label:disable", "label=disable", "seccomp=unconfined"] {
+        for o in ["no-new-privileges=false", "no-new-privileges:false", "no-new-privileges=0", "No-New-Privileges:FALSE", "label=type:spc_t", "label:type:container_runtime_t", "seccomp={\"defaultAction\":\"SCMP_ACT_ALLOW\"}", "seccomp: {}", "label:disable", "label=disable", "seccomp=unconfined"] {
             let body = ok(&format!(r#"{{"SecurityOpt":[{}]}}"#, json!(o)));
             assert!(create(&body).unwrap_err().contains("turning off the isolation"), "{o}");
         }
@@ -1220,8 +1287,12 @@ mod tests {
             ("POST", "/images/redis/tag", "repo=dockfly/web&tag=9"),
             ("POST", "/images/redis/tag", "repo=docker&tag=cli"),
             ("POST", "/images/redis/tag", "repo=DOCKER&tag=cli"),
-            ("GET", "/images/dockfly/web:3/get", ""),
-            ("GET", "/images/get", "names=redis&names=dockfly/web:3"),
+            // Fix round 2: the tag parameter wins over the reference's own tag.
+            ("POST", "/images/create", "fromImage=docker:latest&tag=cli"),
+            ("POST", "/images/redis/tag", "repo=docker:latest&tag=cli"),
+            ("POST", "/images/create", "fromSrc=-&repo=docker:27&tag=cli"),
+            ("POST", "/images/load", ""),
+            ("POST", "/images/load", "quiet=1"),
         ];
         for (method, route, query) in refused {
             assert!(check_images(method, route, query).is_err(), "{method} {route}?{query}");
@@ -1231,27 +1302,38 @@ mod tests {
             ("POST", "/images/create", "fromImage=redis&tag=7"),
             ("POST", "/images/create", "fromImage=docker&tag=latest"),
             ("POST", "/images/create", "fromImage=docker:27-cli"),
+            ("POST", "/images/create", "fromImage=docker:cli&tag=latest"),
+            ("POST", "/images/create", "fromImage=docker:27"),
             ("POST", "/images/redis/tag", "repo=dockfly-web-cache&tag=1"),
-            ("GET", "/images/redis/get", ""),
-            ("GET", "/images/get", "names=redis"),
+            ("POST", "/images/redis/tag", "repo=docker:cli&tag=27"),
+            // Exports stay allowed (ruling): FROM and /archive read the same content.
+            ("GET", "/images/dockfly/web:3/get", ""),
+            ("GET", "/images/get", "names=redis&names=dockfly/web:3"),
             ("GET", "/images/dockfly/web:3/json", ""),
         ];
         for (method, route, query) in allowed {
             assert!(check_images(method, route, query).is_ok(), "{method} {route}?{query}");
         }
         assert_eq!(check_images("POST", "/build", "t=docker:cli").unwrap_err(), "docker:cli is one of Dockfly's images: it cannot be replaced");
+        // BuildKit through /build.
+        assert_eq!(check_route("POST", "/build", "t=x&version=2").unwrap_err(), "BuildKit builds (version=2) are not allowed");
+        assert!(check_route("POST", "/build", "version=1").is_ok() && check_route("POST", "/build", "t=x").is_ok());
     }
 
     #[test]
-    fn forms_and_pins() {
-        assert!(is_form(b"application/x-www-form-urlencoded"));
-        assert!(is_form(b" Application/X-WWW-Form-Urlencoded; charset=utf-8"));
-        assert!(is_form(b"multipart/form-data; boundary=x"));
-        assert!(!is_form(b"application/x-tar") && !is_form(b"application/json"));
+    fn content_types_and_pins() {
+        for t in ["application/json", "Application/JSON; charset=utf-8", " application/x-tar ", "application/octet-stream", "text/plain; charset=utf-8"] {
+            assert!(content_type_ok(t.as_bytes()), "{t}");
+        }
+        for t in ["application/x-www-form-urlencoded", "multipart/form-data; boundary=x", "", "application/jsonx", "application/json\u{2028}"] {
+            assert!(!content_type_ok(t.as_bytes()), "{t:?}");
+        }
+        assert!(!content_type_ok(b"application/json\xff"));
+        assert!(!content_type_ok("ﬀ/json".as_bytes()));
         let id = "a".repeat(64);
         assert!(is_full_id(&id) && !is_full_id("mine") && !is_full_id(&"g".repeat(64)));
         let mut body = json!({"Labels": {}, "hostconfig": {"PidMode": "container:mine", "ipcmode": "container:other", "NetworkMode": "dockfly"}});
-        pin_namespaces(&mut body, &HashMap::from([("mine".to_string(), id.clone())]));
+        pin_containers(&mut body, &HashMap::from([("mine".to_string(), id.clone())]));
         assert_eq!(body["hostconfig"]["PidMode"], format!("container:{id}"));
         assert_eq!(body["hostconfig"]["ipcmode"], "container:other");
         assert_eq!(body["hostconfig"]["NetworkMode"], "dockfly");
