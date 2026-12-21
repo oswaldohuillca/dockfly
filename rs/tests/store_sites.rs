@@ -1,5 +1,5 @@
 use dockfly::store::*;
-use sea_orm::{ConnectionTrait, EntityTrait, DbBackend, Statement};
+use sea_orm::{ConnectionTrait, DbBackend, EntityTrait, Statement};
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/go-v0.9.0-sites/dockfly.db");
 
@@ -321,4 +321,22 @@ async fn a_site_row_prints_no_secrets() {
     assert_eq!((row.webhook_secret.as_str(), row.deploy_hook.as_str()), ("hook-marker", "deploy-marker"));
     let text = format!("{row:?}");
     assert!(text.contains("web") && !text.contains("marker"), "{text}");
+}
+
+#[tokio::test]
+async fn only_an_existing_deployment_of_the_site_can_be_activated() {
+    let (s, _d) = fresh().await;
+    s.create_site(&mut site("web")).await.unwrap();
+    s.create_site(&mut site("other")).await.unwrap();
+    let mut d = Deployment { site_id: 1, ..Default::default() };
+    s.create_deployment(&mut d).await.unwrap();
+    // Deleted by a cleanup a moment ago, or somebody else's: not found, and the pointer stays.
+    s.set_active_deployment(1, Some(d.id)).await.unwrap();
+    for (site_id, deployment) in [(1, d.id + 1), (2, d.id)] {
+        assert!(matches!(s.set_active_deployment(site_id, Some(deployment)).await, Err(sea_orm::DbErr::RecordNotFound(_))));
+    }
+    assert_eq!(s.get_site(1).await.unwrap().unwrap().active_deployment_id, Some(d.id));
+    assert_eq!(s.get_site(2).await.unwrap().unwrap().active_deployment_id, None);
+    s.set_active_deployment(1, None).await.unwrap();
+    assert_eq!(s.get_site(1).await.unwrap().unwrap().active_deployment_id, None);
 }

@@ -74,13 +74,19 @@ pub async fn status_url(st: &AppState, site: &Site, build: &Build, deployment_id
 /// Deletes every deployment of a preview and stops serving it.
 pub async fn remove_preview(st: &AppState, site_id: i64, preview: &str) -> Result<(), ApiError> {
     let deps = st.store.preview_deployments(site_id, preview).await.map_err(internal)?;
+    // One that was activated as production stays: the store refuses to delete the active one.
+    let mut deleted = Vec::new();
     for d in &deps {
-        st.store.delete_deployment(site_id, d.id).await.map_err(internal)?;
+        match st.store.delete_deployment(site_id, d.id).await {
+            Ok(()) => deleted.push(d.id),
+            Err(DbErr::RecordNotFound(_)) => {}
+            Err(e) => return Err(internal(e)),
+        }
     }
     // Stop serving it first, and only then delete the files.
     apply(st).await?;
-    for d in &deps {
-        remove_files(st, site_id, d.id).await;
+    for id in deleted {
+        remove_files(st, site_id, id).await;
     }
     Ok(())
 }

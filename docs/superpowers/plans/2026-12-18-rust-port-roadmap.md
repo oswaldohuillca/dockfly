@@ -30,9 +30,12 @@ After phase 6: switch the Dockerfile to the Rust binary (static musl on `scratch
 
 ## Carried from phase 3
 
-Phase 3's code is written (`rs/`, 446 tests passed at its last run). Its parity run against Go and its measurements wait for the final verification below.
+Phase 3's code is written (`rs/`; 446 tests passed at one point, but the tests added in d3df61a and e2750a3 and in the final fix wave have never run). Its parity run against Go and its measurements wait for the final verification below.
 
 - **Phase 4:** a `ContainerBuild` implementation, passed to `BuilderConfig` (repack, script, cache volume, egress, `DOCKFLY_BUILD_MEMORY_MB`/`_CPUS`/`_EGRESS`); `ContainerBuild::build` must return by itself after a cancel or timeout; the free-disk check looks only at `/data`. The four Docker builder tests and the egress proxy tests. App domains in `check_domains`; app pushes from the GitHub App webhook and `/hooks/{provider}/apps/{id}` (always 401 today); the full apps model behind `app_names_using_connections`; the `/api/apps` assertion of `TestDeployerCannotLinkRepos`.
+- **Parked, same as Go:** a token overwritten when an account reconnects during a refresh; the routing check reads the site before the body; the upload spool recreates a deleted site's folder.
+- **Parked:** a final build write that fails 5 times leaves the row until a restart; the settings writes are not one transaction; the rate limiter scans its whole map past 4096 IPs (CPU only); the `webhook_body_limit` test uses `tokio::time::pause` with a real pool and may be flaky.
+- **Phase 4:** shutdown does not wait for running builds; give the build manager a cancel token and await it in `main` within the grace period.
 - **Phase 4/5:** `Hooks::{publish, status_url, on_finish}` have no time limit, and with one worker a hung one stops the queue: bound every network call made there.
 - **Phase 5:** `Hooks::on_finish` (build notifications, `TestBuildFailureIsNotified`); `acme-account.json` in the backup.
 - **Phase 6:** the CLI and MCP deploy paths over the upload API; the `healthcheck` subcommand.
