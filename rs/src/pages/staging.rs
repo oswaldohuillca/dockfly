@@ -1,7 +1,7 @@
 //! A deployment being written. Archives come from users and git hosts, so every name, size and
 //! entry type in them is hostile.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs::{self, File};
@@ -50,7 +50,7 @@ fn invalid<T>(message: impl Into<String>) -> Result<T, StagingError> {
 pub struct Staging {
     pub(super) dir: PathBuf,
     /// Descriptor of `dir`: every write is resolved from it, never from a path.
-    pub(super) root: OwnedFd,
+    root: OwnedFd,
     limits: Limits,
     files: usize,
     bytes: u64,
@@ -139,9 +139,23 @@ impl Staging {
     /// Extracts a whole .zip file.
     pub fn add_zip(&mut self, mut r: impl Read + Seek) -> Result<(), StagingError> {
         let archive_len = r.seek(SeekFrom::End(0))?;
-        let Ok(mut zip) = zip::ZipArchive::new(r) else {
+        let source = RefCell::new(r);
+        let budget = Cell::new(self.max_zip_index());
+        let Ok(mut zip) = zip::ZipArchive::new(Budgeted { inner: &source, budget: &budget }) else {
+            if budget.get() == 0 && declared_entries(&source) > self.limits.max_files {
+                return self.too_many_files();
+            }
             return invalid("not a valid .zip file");
         };
+        budget.set(u64::MAX);
+        // The crate stops at the declared count and leaves the reader there: one more header
+        // means that the rest would be dropped in silence. With none declared it does not look for
+        // the index, but a non-zero offset gives away that something lies before the end record.
+        let mut next = [0; 4];
+        let truncated = source.borrow_mut().read_exact(&mut next).is_err() || next == *b"PK\x01\x02";
+        if truncated || (zip.is_empty() && zip.offset() != 0) {
+            return invalid("not a valid .zip file");
+        }
         // `ZipArchive` keeps only the last of several equal names.
         if zip.has_duplicate_names() {
             return invalid("duplicate file names in the .zip file");
@@ -177,6 +191,16 @@ impl Staging {
         Ok(())
     }
 
+    /// Bytes that may be read to open a .zip. The crate keeps the whole index in memory, at up to
+    /// some 17 times its size, so this also bounds the memory (about 180 MB by default).
+    ///
+    /// An entry takes 46 bytes, its name and some 36 bytes of timestamps: 512 bytes per allowed
+    /// file cover one with a 90-byte path and its `__MACOSX` twin (353), with room for folders.
+    /// The fixed part covers the search for the end record, behind a comment of up to 64 KiB.
+    fn max_zip_index(&self) -> u64 {
+        (256 << 10) + 512 * self.limits.max_files as u64
+    }
+
     /// Extracts a tar. Drops the first component of every path (the tar's root folder) and, if
     /// `prefix` is not empty, only includes what is inside it. With the prefix `dist`:
     ///
@@ -190,8 +214,9 @@ impl Staging {
         if !prefix.is_empty() {
             prefix.push(b'/');
         }
+        let source = RefCell::new(r);
         let budget = Cell::new(0);
-        let mut archive = tar::Archive::new(Budgeted { inner: r, budget: &budget });
+        let mut archive = tar::Archive::new(Budgeted { inner: &source, budget: &budget });
         let mut entries = archive.entries().map_err(bad_tar)?;
         loop {
             // The crate loads long names and pax records whole into memory, at their declared size.
@@ -203,7 +228,8 @@ impl Staging {
             let kind = entry.header().entry_type();
             // Its holes read as zeros up to a size the header makes up, so it cannot be skipped
             // by reading it. Git hosts never produce one.
-            if kind.is_gnu_sparse() {
+            // A pax one is a regular file with a made-up name whose content starts with a map.
+            if kind.is_gnu_sparse() || (kind.is_file() && is_pax_sparse(&mut entry).map_err(bad_tar)?) {
                 return invalid("invalid tar: sparse files are not supported");
             }
             // Regular files only: no links, no devices. Old tars mark folders with a final slash.
@@ -287,9 +313,25 @@ fn create_beneath(root: &OwnedFd, path: &[u8]) -> rustix::io::Result<OwnedFd> {
 /// long link and the pax records.
 const MAX_TAR_HEADERS: u64 = 4 << 20;
 
+fn is_pax_sparse(entry: &mut tar::Entry<impl Read>) -> io::Result<bool> {
+    let Some(mut records) = entry.pax_extensions()? else { return Ok(false) };
+    Ok(records.any(|r| r.is_ok_and(|r| r.key_bytes().starts_with(b"GNU.sparse."))))
+}
+
+/// The entry count in the end record of a .zip without a comment; 0 if it is not there.
+fn declared_entries(zip: &RefCell<impl Read + Seek>) -> usize {
+    let mut zip = zip.borrow_mut();
+    let mut end = [0; 22];
+    let read = zip.seek(SeekFrom::End(-22)).and_then(|_| zip.read_exact(&mut end));
+    if read.is_err() || !end.starts_with(b"PK\x05\x06") {
+        return 0;
+    }
+    u16::from_le_bytes([end[10], end[11]]).into()
+}
+
 /// Fails once `budget` bytes have been read.
 struct Budgeted<'a, R> {
-    inner: R,
+    inner: &'a RefCell<R>,
     budget: &'a Cell<u64>,
 }
 
@@ -300,9 +342,15 @@ impl<R: Read> Read for Budgeted<'_, R> {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "header too large"));
         }
         let max = usize::try_from(budget).unwrap_or(usize::MAX).min(buf.len());
-        let n = self.inner.read(&mut buf[..max])?;
+        let n = self.inner.borrow_mut().read(&mut buf[..max])?;
         self.budget.set(budget - n as u64);
         Ok(n)
+    }
+}
+
+impl<R: Seek> Seek for Budgeted<'_, R> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.inner.borrow_mut().seek(pos)
     }
 }
 
@@ -402,15 +450,16 @@ mod tests {
         out
     }
 
-    /// Every file under `dir`, as sorted relative paths.
+    /// Everything under `dir`, as sorted relative paths; folders end in a slash.
     fn tree(dir: &Path) -> Vec<String> {
         fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) {
             for entry in fs::read_dir(dir).unwrap() {
-                let entry = entry.unwrap();
-                if entry.file_type().unwrap().is_dir() {
-                    walk(root, &entry.path(), out);
-                } else {
-                    out.push(entry.path().strip_prefix(root).unwrap().to_str().unwrap().to_owned());
+                let path = entry.unwrap().path();
+                let is_dir = path.symlink_metadata().unwrap().is_dir();
+                let slash = if is_dir { "/" } else { "" };
+                out.push(format!("{}{slash}", path.strip_prefix(root).unwrap().display()));
+                if is_dir {
+                    walk(root, &path, out);
                 }
             }
         }
@@ -418,6 +467,14 @@ mod tests {
         walk(dir, dir, &mut out);
         out.sort();
         out
+    }
+
+    #[track_caller]
+    fn assert_nothing_outside(tmp: &TempDir, s: &Staging) {
+        let staged = s.dir.strip_prefix(tmp.path()).unwrap().to_str().unwrap();
+        let mut found = tree(tmp.path());
+        found.retain(|p| !p.starts_with(&format!("{staged}/")));
+        assert_eq!(found, ["sites/", "sites/1/"], "something was written outside");
     }
 
     #[track_caller]
@@ -429,7 +486,7 @@ mod tests {
     }
 
     const HOSTILE: [&str; 5] = ["../evil", "/abs", "a/../../evil2", "..\\evil3", "C:\\x"];
-    const CONTAINED: [&str; 5] = ["C:/x", "abs", "evil", "evil2", "evil3"];
+    const CONTAINED: [&str; 6] = ["C:/", "C:/x", "abs", "evil", "evil2", "evil3"];
 
     #[test]
     fn zip_slip_stays_inside() {
@@ -437,14 +494,14 @@ mod tests {
         let (tmp, mut s) = staging(DEFAULT_LIMITS);
         s.add_zip(Cursor::new(make_zip(&files))).unwrap();
         assert_eq!(tree(&s.dir), CONTAINED);
-        assert_eq!(tree(tmp.path()).len(), CONTAINED.len(), "something was written outside");
+        assert_nothing_outside(&tmp, &s);
 
         let names = HOSTILE.map(|n| format!("root/{n}"));
         let files: Vec<_> = names.iter().map(|n| (n.as_str(), &b"bad"[..])).collect();
         let (tmp, mut s) = staging(DEFAULT_LIMITS);
         s.add_tar(&make_tar(&files)[..], "").unwrap();
         assert_eq!(tree(&s.dir), CONTAINED);
-        assert_eq!(tree(tmp.path()).len(), CONTAINED.len(), "something was written outside");
+        assert_nothing_outside(&tmp, &s);
     }
 
     #[test]
@@ -536,6 +593,83 @@ mod tests {
         assert!(tree(&s.dir).is_empty());
     }
 
+    /// A zip whose index has one entry per name, all of them the same empty file.
+    fn raw_zip(names: impl Iterator<Item = String>, declared: u16, extra: &[u8], comment: &[u8]) -> Vec<u8> {
+        let mut zip = b"PK\x03\x04".to_vec();
+        zip.resize(30, 0);
+        for name in names {
+            let mut header = [0; 46];
+            header[..4].copy_from_slice(b"PK\x01\x02");
+            header[28..30].copy_from_slice(&(name.len() as u16).to_le_bytes());
+            header[30..32].copy_from_slice(&(extra.len() as u16).to_le_bytes());
+            zip.extend(header);
+            zip.extend(name.as_bytes());
+            zip.extend(extra);
+        }
+        let index_len = zip.len() as u32 - 30;
+        zip.extend(b"PK\x05\x06\0\0\0\0");
+        zip.extend(declared.to_le_bytes());
+        zip.extend(declared.to_le_bytes());
+        zip.extend(index_len.to_le_bytes());
+        zip.extend(30u32.to_le_bytes());
+        zip.extend((comment.len() as u16).to_le_bytes());
+        zip.extend(comment);
+        zip
+    }
+
+    fn numbered(n: usize) -> impl Iterator<Item = String> {
+        (0..n).map(|i| format!("f{i}"))
+    }
+
+    #[test]
+    fn oversized_zip_index_is_refused() {
+        // Every 5-byte field costs the crate many times that in memory.
+        let tiny_fields = b"\x99\x99\x01\0x".repeat(13_000);
+        let (_tmp, mut s) = staging(small(10, 100));
+        let zip = raw_zip(numbered(5), 5, &tiny_fields, b"");
+        assert_invalid(s.add_zip(Cursor::new(zip)), "not a valid .zip file");
+
+        let (_tmp, mut s) = staging(small(10, 100));
+        let zip = raw_zip(numbered(11), 11, &tiny_fields, b"");
+        assert_invalid(s.add_zip(Cursor::new(zip)), "more than 10 files");
+    }
+
+    #[test]
+    fn ordinary_zip_indexes_fit() {
+        // As many files as allowed, each with the twin macOS adds, and the usual timestamps.
+        let path = |i: usize| format!("site/assets/images/gallery/a-fairly-long-file-name-with-a-hash-0123456789abcdef-{i}.webp");
+        let names = (0..20_000).flat_map(|i| [path(i), format!("__MACOSX/{}", path(i))]);
+        let extra = [&b"\x99\x99\x20\0"[..], &[0; 32]].concat();
+        let (_tmp, mut s) = staging(DEFAULT_LIMITS);
+        s.add_zip(Cursor::new(raw_zip(names, 40_000, &extra, b""))).unwrap();
+        assert_eq!(s.files, 20_000);
+
+        // Neither the data nor the search for the end record behind the longest comment counts.
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let stored = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        zip.start_file("big", stored).unwrap();
+        zip.write_all(&vec![0; 2 << 20]).unwrap();
+        zip.set_comment("c".repeat(u16::MAX.into())).unwrap();
+        let (_tmp, mut s) = staging(small(1, 2 << 20));
+        s.add_zip(zip.finish().unwrap()).unwrap();
+        assert_eq!(s.finish().unwrap(), (1, 2 << 20));
+    }
+
+    #[test]
+    fn zip_that_declares_too_few_entries_is_rejected() {
+        for (entries, declared) in [(10, 4), (10, 0), (65_540, 4)] {
+            let (_tmp, mut s) = staging(DEFAULT_LIMITS);
+            let zip = raw_zip(numbered(entries), declared, b"", b"");
+            assert_invalid(s.add_zip(Cursor::new(zip)), "not a valid .zip file");
+            assert!(tree(&s.dir).is_empty());
+        }
+        // The same archive with an honest count, and an empty one.
+        let (_tmp, mut s) = staging(DEFAULT_LIMITS);
+        s.add_zip(Cursor::new(raw_zip(numbered(10), 10, b"", b""))).unwrap();
+        assert_eq!(s.files, 10);
+        s.add_zip(Cursor::new(make_zip(&[]))).unwrap();
+    }
+
     #[test]
     fn zip_drops_symlinks_and_rejects_garbage() {
         let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
@@ -565,13 +699,23 @@ mod tests {
         let (_tmp, mut s) = staging(DEFAULT_LIMITS);
         s.add_tar(&src[..], "/dist/").unwrap();
         assert_eq!(s.finish().unwrap(), (2, 6));
-        assert_eq!(tree(&s.dir), ["assets/a.js", "index.html"]);
+        assert_eq!(tree(&s.dir), ["assets/", "assets/a.js", "index.html"]);
         assert_eq!(fs::read_to_string(s.dir.join("index.html")).unwrap(), "home");
 
         // With no prefix, everything hanging off the root folder gets in.
         let (_tmp, mut s) = staging(DEFAULT_LIMITS);
         s.add_tar(&src[..], "").unwrap();
-        let all = ["dist/assets/a.js", "dist/index.html", "distractor/x.html", "outside.txt", "src/main.ts"];
+        let all = [
+            "dist/",
+            "dist/assets/",
+            "dist/assets/a.js",
+            "dist/index.html",
+            "distractor/",
+            "distractor/x.html",
+            "outside.txt",
+            "src/",
+            "src/main.ts",
+        ];
         assert_eq!(tree(&s.dir), all);
     }
 
@@ -588,7 +732,6 @@ mod tests {
         let (_tmp, mut s) = staging(DEFAULT_LIMITS);
         s.add_tar(&src[..], "").unwrap();
         assert_eq!(tree(&s.dir), ["a", "b"]);
-        assert!(!s.dir.join("old-dir").exists());
     }
 
     #[test]
@@ -621,6 +764,17 @@ mod tests {
         let mut src = header.as_bytes().to_vec();
         src.resize(src.len() + 1024, 0);
         assert_invalid(s.add_tar(&src[..], ""), "invalid tar: sparse files are not supported");
+    }
+
+    #[test]
+    fn pax_sparse_tar_files_are_rejected() {
+        let mut src = Vec::new();
+        let records = b"22 GNU.sparse.major=1\n22 GNU.sparse.minor=0\n";
+        tar_entry(&mut src, "pax", tar::EntryType::XHeader, "", records);
+        src.extend(make_tar(&[("r/GNUSparseFile.0/a", b"1")]));
+        let (_tmp, mut s) = staging(DEFAULT_LIMITS);
+        assert_invalid(s.add_tar(&src[..], ""), "invalid tar: sparse files are not supported");
+        assert!(tree(&s.dir).is_empty());
     }
 
     #[test]
@@ -698,14 +852,15 @@ mod tests {
         let files = [("dist/index.html", &b"home"[..]), ("dist/dist/app.js", b"js")];
         s.add_zip(Cursor::new(make_zip(&files))).unwrap();
         assert_eq!(s.finish().unwrap(), (2, 6));
-        assert_eq!(tree(&s.dir), ["dist/app.js", "index.html"]);
+        assert_eq!(tree(&s.dir), ["dist/", "dist/app.js", "index.html"]);
         assert!(!s.hoist_dir().exists());
 
-        for name in [".well-known/x", "index.html"] {
+        for (name, expected) in [(".well-known/x", &[".well-known/", ".well-known/x"][..]), ("index.html", &["index.html"])]
+        {
             let (_tmp, mut s) = staging(DEFAULT_LIMITS);
             s.add(name, &mut &b"x"[..]).unwrap();
             s.finish().unwrap();
-            assert_eq!(tree(&s.dir), [name]);
+            assert_eq!(tree(&s.dir), expected);
         }
     }
 
@@ -732,7 +887,7 @@ mod tests {
         let dir = storage.deployment_dir(7, 42);
         assert!(!staged.exists());
         assert_eq!(fs::metadata(&dir).unwrap().ino(), inode);
-        for (path, mode) in [("", 0o755), ("assets", 0o755), ("assets/app.js", 0o644)] {
+        for (path, mode) in [("", 0o700), ("assets", 0o755), ("assets/app.js", 0o644)] {
             assert_eq!(fs::metadata(dir.join(path)).unwrap().permissions().mode() & 0o777, mode, "{path}");
         }
 
@@ -742,6 +897,6 @@ mod tests {
         let staged = s.dir.clone();
         storage.commit(s, 7, 42).unwrap_err();
         assert!(!staged.exists());
-        assert_eq!(tree(&dir), ["assets/app.js"]);
+        assert_eq!(tree(&dir), ["assets/", "assets/app.js"]);
     }
 }

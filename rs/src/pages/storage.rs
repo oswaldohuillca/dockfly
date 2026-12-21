@@ -5,8 +5,6 @@ use std::io;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-use rustix::fs::Mode;
-
 use super::{Limits, Staging};
 
 const STAGING_PREFIX: &str = ".staging-";
@@ -74,7 +72,6 @@ impl Storage {
     /// Publishes the deployment at its final location with a rename, which is atomic. On failure
     /// the staging folder is deleted.
     pub fn commit(&self, staging: Staging, site: i64, deployment: i64) -> io::Result<()> {
-        rustix::fs::fchmod(&staging.root, Mode::from_raw_mode(0o755))?;
         fs::rename(&staging.dir, self.deployment_dir(site, deployment))
     }
 
