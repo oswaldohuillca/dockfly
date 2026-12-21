@@ -66,6 +66,8 @@ Phase 1's differences still apply (see the roadmap). Proxy:
   - `Vary: Accept-Encoding` is added.
   - A chunked body under 1 KiB is compressed. Traefik's 1024-byte minimum is applied only
     when `Content-Length` is present.
+  - `text/event-stream` is never compressed, so events aren't held back. Traefik compresses it and
+    flushes after each event.
 - `X-Forwarded-Server` is not sent.
 - A `%2F` in the path is kept where Go would rebuild the path from its decoded form.
 - A `#` in the query is dropped from what is forwarded. Go keeps it in `RawQuery`.
@@ -73,6 +75,11 @@ Phase 1's differences still apply (see the roadmap). Proxy:
 - A request line that is not UTF-8 gets 400.
 - `OPTIONS *` is forwarded.
 - A redirect whose target equals the request URL still redirects. Traefik passes it on.
+- An upstream's addresses are tried one after the other, sharing the 30 s connect timeout (DNS and
+  TLS included). Go races IPv6 and IPv4, so a first address that never answers costs more time here.
+- Client connections: headers must arrive within 180 s of connecting or of the previous response
+  (Traefik allows 180 s idle plus 60 s of reading). A request body may pause for 60 s; Traefik gives
+  the whole request 60 s. There is no limit on connections per client IP, as in Traefik.
 - The HTTP-01 challenge lookup is by token only. Traefik's is by token and domain.
 
 Kept like Traefik or Go:
@@ -81,6 +88,17 @@ Kept like Traefik or Go:
 - The IP allow list checks the TCP peer, like Traefik. Go sets no `ipStrategy`, so
   `X-Forwarded-For` is not read even from trusted proxies.
 - No HSTS on the proxy's own 401/403, like Traefik.
+- A connect timeout answers 504, any other connect failure 502. A request is sent again only when a
+  reused connection turns out closed, and only GET, HEAD, OPTIONS or TRACE without a body.
+
+ACME:
+
+- A failed set waits 1 h, doubling up to 24 h. Saving its proxy host or redirect tries it at once, at
+  most every 15 minutes; a save before that is honoured when the 15 minutes are over.
+- HTTP-01 certificates are not ordered while the proxy isn't running (e.g. port 80 is taken), and
+  nothing is ordered while `acme.json` can't be written.
+
+Shutdown lets open traffic finish for up to 8 s, within Docker's 10 s stop timeout.
 
 API:
 
