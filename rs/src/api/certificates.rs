@@ -266,14 +266,16 @@ pub async fn delete_custom(State(st): State<AppState>, Path(id): Path<String>) -
 }
 
 /// `GET /api/certificates`: the status of every domain with SSL turned on (enabled proxy
-/// hosts and redirects; sites and apps come in later phases).
+/// hosts and redirects, and sites; apps come in a later phase).
 pub async fn status(State(st): State<AppState>) -> Result<Json<Vec<CertStatus>>, ApiError> {
     let hosts = st.store.list_proxy_hosts().await.map_err(internal)?;
+    let sites = st.store.list_sites().await.map_err(internal)?;
     let redirects = st.store.list_redirects().await.map_err(internal)?;
     let mut domains: Vec<String> = hosts
         .into_iter()
         .filter(|h| h.ssl && h.enabled)
         .flat_map(|h| h.domains)
+        .chain(sites.into_iter().filter(|s| s.ssl).flat_map(|s| s.domains))
         .chain(redirects.into_iter().filter(|r| r.ssl && r.enabled).flat_map(|r| r.domains))
         .collect();
     domains.sort();

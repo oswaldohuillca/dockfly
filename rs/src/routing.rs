@@ -1,13 +1,15 @@
 //! Routing plan builder, ported whole from Go's `internal/routing`: from the configuration
 //! (proxy hosts, sites, apps, redirects, streams, access lists and previews) it computes the
-//! proxy routes. It is pure: the caller gathers a `Snapshot` and applies the `Plan`.
+//! proxy routes and the static server's table. It is pure: the caller gathers a `Snapshot` and applies the `Plan`.
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
+use std::path::PathBuf;
 
 use ipnet::IpNet;
 use serde::Deserialize;
 
+use crate::pages::server::Route as StaticRoute;
 use crate::proxy::route::{
     CustomCert, Dynamic, MW_DENY, Middleware, NO_RESOLVER, Redirect, Route, StreamSpec,
 };
@@ -29,9 +31,11 @@ pub struct Site {
     pub ssl: bool,
     pub force_https: bool,
     pub hsts: bool,
+    pub spa: bool,
     pub previews: bool,
     pub access_list_id: Option<i64>,
     pub locations: Vec<ProxyLocation>,
+    pub active_deployment_id: Option<i64>,
 }
 
 /// An app, as far as routing cares.
@@ -89,18 +93,22 @@ pub struct Snapshot {
     pub custom_certs: Vec<CustomCert>,
     /// The address of the internal static server.
     pub static_url: String,
+    /// Where the deployments live: `<sites_dir>/<site>/<deployment>`.
+    pub sites_dir: PathBuf,
     /// Picks the certificate for a set of domains (see `Route::resolver`).
     #[allow(clippy::type_complexity)]
     pub resolver: Box<dyn Fn(&[String]) -> String + Send + Sync>,
 }
 
-/// What to apply in the proxy.
+/// What to apply in the proxy and in the static server.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Plan {
     /// This server's routes.
     pub dynamic: Dynamic,
     /// The app routes of each remote server (they use the same middlewares as `dynamic`).
     pub remote: BTreeMap<i64, Vec<Route>>,
+    /// The static server's table, by domain.
+    pub static_routes: HashMap<String, StaticRoute>,
 }
 
 /// The preview domain of a site, kept within the 63 characters a DNS label allows.
@@ -301,8 +309,15 @@ pub fn build(s: &Snapshot) -> Plan {
             rt.compress = false;
             routes.extend(b.locations(&rt, &site.locations, site.access_list_id, false));
         }
+        let served = site
+            .active_deployment_id
+            .map(|id| b.static_route(site, id))
+            .unwrap_or_default();
+        for d in &site.domains {
+            plan.static_routes.insert(d.clone(), served.clone());
+        }
     }
-    routes.extend(b.previews());
+    routes.extend(b.previews(&mut plan.static_routes));
 
     // Every SSL route uses the certificate that fits it (user-provided, DNS or HTTP),
     // unless it already comes with one chosen.
@@ -403,9 +418,20 @@ impl Builder<'_> {
             .collect()
     }
 
-    /// The preview routes: the wildcard and, for sites with an access list, a per-host
-    /// router carrying that list (it beats the wildcard on priority).
-    fn previews(&self) -> Vec<Route> {
+    /// What the static server needs to serve a site's deployment.
+    fn static_route(&self, site: &Site, deployment: i64) -> StaticRoute {
+        let site_dir = self.snap.sites_dir.join(site.id.to_string());
+        StaticRoute {
+            dir: Some(site_dir.join(deployment.to_string())),
+            deployment_id: deployment,
+            spa: site.spa,
+        }
+    }
+
+    /// Adds each site's previews to the static table and returns their routes: the wildcard
+    /// and, for sites with an access list, a per-host router carrying that list (it beats
+    /// the wildcard on priority).
+    fn previews(&self, table: &mut HashMap<String, StaticRoute>) -> Vec<Route> {
         let p = &self.snap.previews;
         if p.domain.is_empty() {
             return Vec::new();
@@ -428,14 +454,15 @@ impl Builder<'_> {
         }
         let ssl = wildcard.ssl;
         let mut routes = vec![wildcard];
-        for site in self
-            .snap
-            .sites
-            .iter()
-            .filter(|s| s.previews && s.access_list_id.is_some())
-        {
+        for site in self.snap.sites.iter().filter(|s| s.previews) {
             for d in p.by_site.get(&site.id).into_iter().flatten() {
                 let host = preview_host(&p.domain, &site.name, &d.preview);
+                table
+                    .entry(host.clone())
+                    .or_insert_with(|| self.static_route(site, d.id));
+                if site.access_list_id.is_none() {
+                    continue;
+                }
                 // The per-host router beats the wildcard on priority, so it repeats the
                 // global preview gate on top of the site's one; otherwise the site's
                 // credentials would bypass the global list.
@@ -524,6 +551,7 @@ mod tests {
             previews: Previews::default(),
             custom_certs: vec![],
             static_url: "http://127.0.0.1:8099".into(),
+            sites_dir: "/sites".into(),
             resolver: Box::new(|_| String::new()),
         }
     }
@@ -680,6 +708,7 @@ mod tests {
             p.ssl && p.resolver == NO_RESOLVER && p.middlewares == strs(&["acl-1-ip"]),
             "protected preview: {p:?}"
         );
+        assert_eq!(plan.static_routes["rama--web.pv.test"], served("/sites/1/9", 9));
     }
 
     // With a global preview access list, the per-host router of a site with its own list
@@ -775,6 +804,98 @@ mod tests {
                 && loc.middlewares.is_empty(),
             "location: {loc:?}"
         );
+    }
+
+    fn served(dir: &str, deployment_id: i64) -> StaticRoute {
+        StaticRoute {
+            dir: Some(dir.into()),
+            deployment_id,
+            spa: false,
+        }
+    }
+
+    // Every domain of a site (wildcards included) serves its active deployment; a site
+    // without one is known to the static server, with nothing to serve.
+    #[test]
+    fn static_routes_of_sites() {
+        let mut s = base();
+        s.sites = vec![
+            Site {
+                id: 1,
+                domains: strs(&["web.test", "*.web.test"]),
+                spa: true,
+                active_deployment_id: Some(7),
+                ..Default::default()
+            },
+            Site {
+                id: 2,
+                domains: strs(&["empty.test"]),
+                spa: true,
+                ..Default::default()
+            },
+        ];
+        let web = StaticRoute {
+            spa: true,
+            ..served("/sites/1/7", 7)
+        };
+        assert_eq!(
+            build(&s).static_routes,
+            HashMap::from([
+                ("web.test".into(), web.clone()),
+                ("*.web.test".into(), web),
+                ("empty.test".into(), StaticRoute::default()),
+            ])
+        );
+    }
+
+    // Previews are served from their own deployment with their site's SPA setting, only for
+    // sites that have them on, and never instead of a site's own domain.
+    #[test]
+    fn static_routes_of_previews() {
+        let preview = |id, name: &str| PreviewDeployment {
+            id,
+            preview: name.into(),
+        };
+        let mut s = base();
+        s.sites = vec![
+            Site {
+                id: 1,
+                name: "web".into(),
+                domains: strs(&["web.test"]),
+                spa: true,
+                previews: true,
+                active_deployment_id: Some(7),
+                ..Default::default()
+            },
+            Site {
+                id: 2,
+                name: "other".into(),
+                domains: strs(&["taken--web.pv.test"]),
+                active_deployment_id: Some(8),
+                ..Default::default()
+            },
+        ];
+        s.previews = Previews {
+            domain: "pv.test".into(),
+            by_site: BTreeMap::from([
+                (1, vec![preview(9, "rama"), preview(10, "taken")]),
+                (2, vec![preview(11, "off")]),
+            ]),
+            ..Default::default()
+        };
+        let spa = |r| StaticRoute { spa: true, ..r };
+        let web = ("web.test".to_string(), spa(served("/sites/1/7", 7)));
+        let taken = ("taken--web.pv.test".to_string(), served("/sites/2/8", 8));
+        assert_eq!(
+            build(&s).static_routes,
+            HashMap::from([
+                web.clone(),
+                taken.clone(),
+                ("rama--web.pv.test".into(), spa(served("/sites/1/9", 9))),
+            ])
+        );
+        s.previews.domain.clear();
+        assert_eq!(build(&s).static_routes, HashMap::from([web, taken]));
     }
 
     #[test]

@@ -28,6 +28,7 @@ async fn run() -> Result<()> {
     let listener = tokio::net::TcpListener::bind(listen)
         .await
         .with_context(|| format!("listening on {listen}"))?;
+    let static_listener = state.bind_static().await?;
     if state.config.proxy {
         let http = reqwest::Client::new();
         let dns: DnsFactory = {
@@ -52,10 +53,12 @@ async fn run() -> Result<()> {
     if !token.is_empty() {
         tracing::warn!(also_in = %setup_file.display(), "fresh install: use the setup code {token} to create the administrator");
     }
+    state.start_builds();
     let store = state.store.clone();
     let app = api::router(state.clone());
     tracing::info!(%listen, "dockfly listening");
-    // The panel and the proxy drain at the same time.
+    tracing::info!(listen = %state.config.static_addr, "static site server listening");
+    // The panel, the static server and the proxy drain at the same time.
     let (stop, stopped) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
         shutdown().await;
@@ -68,7 +71,11 @@ async fn run() -> Result<()> {
         wait(stopped.clone()).await;
         state.stop_proxy().await;
     };
-    tokio::join!(serve(listener, app, wait(stopped.clone()), HEADER_TIMEOUT, SHUTDOWN_GRACE), proxy);
+    tokio::join!(
+        serve(listener, app, wait(stopped.clone()), HEADER_TIMEOUT, SHUTDOWN_GRACE),
+        state.serve_static(static_listener, wait(stopped.clone())),
+        proxy,
+    );
     // Checkpoints the WAL, like Go's deferred Close.
     store.db().clone().close().await.context("closing the database")?;
     tracing::info!("dockfly stopped");

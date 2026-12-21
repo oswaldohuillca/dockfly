@@ -62,7 +62,7 @@ pub async fn start_from_dir(src: &Path, f: impl FnOnce(&mut Config)) -> TestApp 
     start_with(seed, axum::Router::new(), axum::Router::new(), false, f).await
 }
 
-fn copy_dir(src: &Path, dst: &Path) {
+pub fn copy_dir(src: &Path, dst: &Path) {
     std::fs::create_dir_all(dst).unwrap();
     for e in std::fs::read_dir(src).unwrap() {
         let e = e.unwrap();
@@ -124,7 +124,9 @@ async fn start_with(
         ..Default::default()
     };
     let (mut http_port, mut https_port) = (free_port(), free_port());
-    cfg.static_addr = format!("127.0.0.1:{}", free_port());
+    // Bound from the start, so no other test can take the port in between.
+    let static_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    cfg.static_addr = static_listener.local_addr().unwrap().to_string();
     cfg.http_addr = format!("127.0.0.1:{http_port}");
     cfg.https_addr = format!("127.0.0.1:{https_port}");
     configure(&mut cfg);
@@ -133,6 +135,9 @@ async fn start_with(
     }
     let state = AppState::open(cfg).await.unwrap();
     state.prepare().await.unwrap();
+    let sites = state.clone();
+    tokio::spawn(async move { sites.serve_static(static_listener, std::future::pending()).await });
+    state.start_builds();
     let issuer = Arc::new(FakeIssuer::default());
     if state.config.proxy {
         state.start_proxy(issuer.clone()).unwrap();

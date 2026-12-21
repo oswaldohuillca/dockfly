@@ -201,7 +201,7 @@ impl<S: Service + 'static> Service for ReportPanic<S> {
 }
 
 /// Go's `:80` means every interface; `[::]` covers IPv4 too where the host has IPv6.
-fn listen_addr(addr: &str) -> String {
+pub(crate) fn listen_addr(addr: &str) -> String {
     match addr.strip_prefix(':') {
         Some(port) if std::net::TcpListener::bind(("::", 0)).is_ok() => format!("[::]:{port}"),
         Some(port) => format!("0.0.0.0:{port}"),
