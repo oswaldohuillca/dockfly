@@ -1,4 +1,5 @@
-//! Publishing deployments (uploads and builds), what else the builder asks of the API, and starting it.
+//! Publishing deployments (uploads and builds), what else the builder and the apps manager ask of
+//! the API, and starting the builder.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -7,6 +8,7 @@ use async_trait::async_trait;
 use sea_orm::DbErr;
 
 use super::{AppState, previews, sites};
+use crate::apps;
 use crate::builder::{self, Hooks};
 use crate::store;
 
@@ -45,6 +47,18 @@ impl Hooks for AppState {
 
     /// Notifications come in a later phase.
     async fn on_finish(&self, _build_id: i64) {}
+}
+
+#[async_trait]
+impl apps::Hooks for AppState {
+    async fn apply(&self) -> anyhow::Result<()> {
+        AppState::apply(self).await
+    }
+
+    /// Notifications come in a later phase.
+    async fn on_finish(&self, _deployment_id: i64) {}
+
+    async fn on_job_failed(&self, _app: &store::App, _job: &store::AppJob, _exit_code: i64) {}
 }
 
 impl AppState {

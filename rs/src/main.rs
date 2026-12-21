@@ -24,6 +24,26 @@ async fn run() -> Result<()> {
     let listen = config.listen;
     let setup_file = config.data_dir.join("setup-token");
     let state = AppState::open(config).await?;
+    if let Some(docker) = &state.docker {
+        let me = docker.self_info().await;
+        // Builds reach the internet only through a proxy that blocks internal addresses (cloud
+        // metadata, the host, the local network).
+        if let Some(build) = &state.build_container
+            && !state.config.build_egress_open
+        {
+            let proxy = match &me {
+                Some(me) => dockfly::egress::start(docker, &me.image).await,
+                None => Err(anyhow::anyhow!("Dockfly is not running in a container")),
+            };
+            match proxy {
+                Ok(url) => build.set_egress(dockfly::egress::NETWORK, url),
+                Err(e) => tracing::warn!(reason = %format!("{e:#}"), "builds will have unrestricted network access"),
+            }
+        }
+        if let Some(me) = me {
+            let _ = state.self_image.set(me.image);
+        }
+    }
     state.prepare().await.context("applying the configuration")?;
     // Before the proxy and ACME: a taken port must end the process with no order started.
     let listener = tokio::net::TcpListener::bind(listen)

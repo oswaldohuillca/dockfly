@@ -27,6 +27,19 @@ pub struct Config {
     pub build_timeout: Duration,
     /// Builds that run at once (`DOCKFLY_BUILD_CONCURRENCY`).
     pub build_concurrency: usize,
+    /// The Docker API: a unix socket path or `tcp://host:port` (`DOCKFLY_DOCKER_SOCKET`).
+    pub docker_socket: String,
+    /// The network where the proxy and the apps meet (`DOCKFLY_NETWORK`).
+    pub docker_network: String,
+    /// Memory and CPUs of a build container (`DOCKFLY_BUILD_MEMORY_MB`, `DOCKFLY_BUILD_CPUS`).
+    pub build_memory_mb: i64,
+    pub build_cpus: f64,
+    /// `DOCKFLY_BUILD_EGRESS=open`: builds reach the network directly, not through the egress proxy.
+    pub build_egress_open: bool,
+    /// `DOCKFLY_COMPOSE_PROXY` is not `0`: the Compose helper talks to the Docker proxy, not the socket.
+    pub compose_proxy: bool,
+    /// The Docker socket's path on the host, which the Compose helper mounts without the proxy.
+    pub host_docker_socket: String,
 }
 
 impl Default for Config {
@@ -47,6 +60,13 @@ impl Default for Config {
             max_upload_mb: 512,
             build_timeout: Duration::from_secs(15 * 60),
             build_concurrency: 1,
+            docker_socket: "/var/run/docker.sock".into(),
+            docker_network: "dockfly".into(),
+            build_memory_mb: 2048,
+            build_cpus: 2.0,
+            build_egress_open: false,
+            compose_proxy: true,
+            host_docker_socket: "/var/run/docker.sock".into(),
         }
     }
 }
@@ -133,6 +153,23 @@ impl Config {
             }
             c.build_concurrency = (n as usize).max(1); // like Go's builder.New: below 1 means 1
         }
+        if let Some(mb) = positive("DOCKFLY_BUILD_MEMORY_MB")? {
+            c.build_memory_mb = mb as i64; // like Go's int64(num(...)): truncated, saturating
+        }
+        if let Some(cpus) = positive("DOCKFLY_BUILD_CPUS")? {
+            c.build_cpus = cpus;
+        }
+        if let Some(v) = var("DOCKFLY_DOCKER_SOCKET") {
+            c.docker_socket = v;
+        }
+        if let Some(v) = var("DOCKFLY_NETWORK") {
+            c.docker_network = v;
+        }
+        if let Some(v) = var("DOCKFLY_HOST_DOCKER_SOCKET") {
+            c.host_docker_socket = v;
+        }
+        c.build_egress_open = var("DOCKFLY_BUILD_EGRESS").as_deref() == Some("open");
+        c.compose_proxy = var("DOCKFLY_COMPOSE_PROXY").as_deref() != Some("0");
         c.acme_email = var("DOCKFLY_ACME_EMAIL").unwrap_or_default();
         c.acme_staging = var("DOCKFLY_ACME_STAGING").as_deref() == Some("true");
         c.proxy = !(off("DOCKFLY_PROXY") || off("DOCKFLY_TRAEFIK"));
@@ -184,6 +221,38 @@ mod tests {
         assert_eq!(with(&[("DOCKFLY_BUILD_CONCURRENCY", "0.5")]).unwrap().build_concurrency, 1);
         let c = with(&[("DOCKFLY_MAX_UPLOAD_MB", "7"), ("DOCKFLY_BUILD_TIMEOUT_MIN", "0.5"), ("DOCKFLY_BUILD_CONCURRENCY", "3")]).unwrap();
         assert_eq!((c.max_upload_mb, c.build_timeout, c.build_concurrency), (7, Duration::from_secs(30), 3));
+    }
+
+    #[test]
+    fn docker_settings() {
+        let c = with(&[]).unwrap();
+        assert_eq!((c.docker_socket.as_str(), c.docker_network.as_str()), ("/var/run/docker.sock", "dockfly"));
+        assert_eq!((c.build_memory_mb, c.build_cpus), (2048, 2.0));
+        assert!(!c.build_egress_open && c.compose_proxy);
+        assert_eq!(c.host_docker_socket, "/var/run/docker.sock");
+        for k in ["DOCKFLY_BUILD_MEMORY_MB", "DOCKFLY_BUILD_CPUS"] {
+            for v in ["0", "-1", "x"] {
+                let vars: &'static [(&str, &str)] = Box::leak(Box::new([(k, v)]));
+                assert_eq!(with(vars).unwrap_err().to_string(), format!("{k} must be a positive number"), "{k}={v}");
+            }
+        }
+        let c = with(&[
+            ("DOCKFLY_BUILD_CPUS", "1.5"),
+            ("DOCKFLY_BUILD_MEMORY_MB", "512"),
+            ("DOCKFLY_DOCKER_SOCKET", "tcp://socket-proxy:2375"),
+            ("DOCKFLY_NETWORK", "net"),
+            ("DOCKFLY_HOST_DOCKER_SOCKET", "/run/docker.sock"),
+            ("DOCKFLY_BUILD_EGRESS", "open"),
+            ("DOCKFLY_COMPOSE_PROXY", "0"),
+        ])
+        .unwrap();
+        assert_eq!((c.build_cpus, c.build_memory_mb), (1.5, 512));
+        assert_eq!((c.docker_socket.as_str(), c.docker_network.as_str()), ("tcp://socket-proxy:2375", "net"));
+        assert_eq!(c.host_docker_socket, "/run/docker.sock");
+        assert!(c.build_egress_open && !c.compose_proxy);
+        // Anything but "open" keeps the filter; anything but "0" keeps the proxy.
+        let c = with(&[("DOCKFLY_BUILD_EGRESS", "filtered"), ("DOCKFLY_COMPOSE_PROXY", "1")]).unwrap();
+        assert!(!c.build_egress_open && c.compose_proxy);
     }
 
     #[test]

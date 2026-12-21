@@ -56,9 +56,9 @@ const BRANCH_UNREACHABLE: ApiError = bad("git_branch_unreachable", "Couldn't acc
 const REPO_LINK_ADMIN: ApiError =
     ApiError::new(StatusCode::FORBIDDEN, "repo_link_admin_only", "Only an administrator can link a new repository");
 
-static IMAGE: LazyLock<Regex> =
+pub(super) static IMAGE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[a-z0-9]+([._/:@-][a-zA-Z0-9]+)*$").expect("valid regex"));
-static ENV_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*$").expect("valid regex"));
+pub(super) static ENV_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*$").expect("valid regex"));
 
 pub fn routes() -> Router<AppState> {
     collection(Router::new(), "/git/connections", get(list_connections).post(create_connection))
@@ -268,7 +268,7 @@ struct SiteGitInput {
 
 /// Normalizes a directory relative to the repository (`""` and `.` are the root); `None` if it
 /// contains `..`.
-fn rel_dir(dir: &str) -> Option<String> {
+pub(super) fn rel_dir(dir: &str) -> Option<String> {
     let parts: Vec<&str> = dir.trim().split('/').filter(|s| !s.is_empty() && *s != ".").collect();
     (!dir.contains("..")).then(|| parts.join("/"))
 }

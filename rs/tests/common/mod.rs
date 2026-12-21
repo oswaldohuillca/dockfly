@@ -1,6 +1,7 @@
 // Shared by the integration tests; each test binary uses a different subset.
 #![allow(dead_code)]
 
+pub mod fake_docker;
 pub mod fake_git;
 
 use std::net::SocketAddr;
@@ -67,6 +68,15 @@ pub async fn while_held<A, B>(git: &fake_git::FakeGit, what: &'static str, first
     (a, b)
 }
 
+/// The Docker socket for a test in `dir`: a missing one, so no test reaches the machine's Docker,
+/// unless `DOCKFLY_DOCKER_TESTS=1`.
+pub fn docker_socket(dir: &Path) -> String {
+    if std::env::var("DOCKFLY_DOCKER_TESTS").is_ok_and(|v| v == "1") {
+        return Config::default().docker_socket;
+    }
+    dir.join("no-docker.sock").display().to_string()
+}
+
 pub fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
@@ -74,6 +84,12 @@ pub fn free_port() -> u16 {
 /// Starts the app on 127.0.0.1:0 over a fresh temp data dir.
 pub async fn start() -> TestApp {
     start_with(|_| {}, axum::Router::new(), axum::Router::new(), false, |_| {}).await
+}
+
+/// Same, with Docker played by `docker`.
+pub async fn start_with_docker(docker: &fake_docker::FakeDocker) -> TestApp {
+    let socket = docker.socket();
+    start_configured(|c| c.docker_socket = socket).await
 }
 
 /// Same, with the config changed by `f`. With `proxy = true` the proxy listens on free ports.
@@ -146,6 +162,8 @@ async fn start_with(
         database_path: dir.path().join("dockfly.db"),
         listen: "127.0.0.1:0".parse().unwrap(),
         proxy: false,
+        // No Docker unless a test brings the fake one or sets DOCKFLY_DOCKER_TESTS=1.
+        docker_socket: docker_socket(dir.path()),
         ..Default::default()
     };
     let (mut http_port, mut https_port) = (free_port(), free_port());

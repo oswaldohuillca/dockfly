@@ -314,8 +314,3 @@ async fn after_change(st: &AppState, h: ProxyHost, status: StatusCode) -> Result
     let warnings = (!warnings.is_empty()).then_some(warnings);
     Ok((status, Json(json!({"proxy_host": h, "warnings": warnings}))))
 }
-
-/// `GET /api/docker/containers`: Docker comes in a later phase.
-pub async fn containers() -> Json<Value> {
-    Json(json!({"available": false, "containers": []}))
-}
