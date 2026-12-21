@@ -2,7 +2,8 @@ use sea_orm::entity::prelude::*;
 
 use crate::store::go_time::GoTime;
 
-#[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
+/// Never prints its secrets.
+#[derive(Clone, PartialEq, DeriveEntityModel)]
 #[sea_orm(table_name = "sites")]
 pub struct Model {
     #[sea_orm(primary_key)]
@@ -32,6 +33,12 @@ pub struct Model {
     pub webhook_id: String,
     pub webhook_secret: String,
     pub deploy_hook: String,
+}
+
+impl std::fmt::Debug for Model {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Model").field("id", &self.id).field("name", &self.name).field("repo", &self.repo).finish_non_exhaustive()
+    }
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

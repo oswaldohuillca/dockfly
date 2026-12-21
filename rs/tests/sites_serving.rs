@@ -142,7 +142,7 @@ async fn only_the_active_deployment_and_the_newest_preview_are_served() {
     }
 
     // Turning previews off stops serving them.
-    st.store.update_site(&Site { previews: false, ..a.clone() }).await.unwrap();
+    st.store.update_site(&mut Site { previews: false, ..a.clone() }).await.unwrap();
     st.apply().await.unwrap();
     assert_eq!(page(port, "x--a.pv.test", "/").await.0, 404);
     st.store.delete_site(a.id).await.unwrap();
@@ -400,7 +400,7 @@ async fn preview_of_a_protected_site_needs_its_list() {
     let mut list = AccessList { name: "blog".into(), users, ..Default::default() };
     st.store.create_access_list(&mut list).await.unwrap();
     let blog = st.store.get_site(4).await.unwrap().unwrap();
-    st.store.update_site(&Site { access_list_id: Some(list.id), ..blog }).await.unwrap();
+    st.store.update_site(&mut Site { access_list_id: Some(list.id), ..blog }).await.unwrap();
     st.apply().await.unwrap();
     assert_eq!(visit(app.http_port, host, "/", false).await.status(), 401);
     let r = visit(app.http_port, host, "/", true).await;

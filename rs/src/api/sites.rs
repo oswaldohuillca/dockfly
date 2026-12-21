@@ -1,9 +1,12 @@
 //! Static sites: CRUD, uploads and deployments (Go's `sites.go`).
 
 use std::fs::File;
-use std::future::Future;
+use std::future::{Future, poll_fn};
 use std::io::{self, BufReader};
+use std::pin::pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, Mutex};
+use std::task::{Poll, ready};
 use std::time::Duration;
 
 use axum::Json;
@@ -12,6 +15,7 @@ use axum::body::{Body, BodyDataStream, Bytes};
 use axum::extract::multipart::{Field, MultipartError};
 use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, Path, Request, State};
 use axum::http::StatusCode;
+use axum::http::request::Parts;
 use axum::routing::{delete, get, post};
 use futures_util::{Stream, StreamExt, stream};
 use regex::Regex;
@@ -26,21 +30,23 @@ use super::auth_layer::{ADMIN, CurrentUser, effective_role};
 use super::domains::normalize_domains;
 use super::errors::{ApiError, internal};
 use super::json::null_default;
+use super::middleware::UPLOAD_HEADER;
 use super::proxy_hosts::{LocationInput, NO_DOCKER, OWNER_SITE, apply, check_domains, check_ssl, normalize_locations};
-use super::repo_hooks::{remove_webhook, site_hook};
+use super::repo_hooks::{lock_link, remove_webhook, site_hook};
 use super::users::path_id;
 use super::{AppState, JsonBody, collection};
 use crate::builder::Hooks;
 use crate::pages::{SpoolFile, Staging, StagingError};
 use crate::store::{Deployment, SOURCE_UPLOAD, Site, TARGET_DOCKER};
 
-/// Has to accompany multipart uploads: an HTML form on another site can't add headers.
-const UPLOAD_HEADER: &str = "X-Dockfly-Upload";
-
 /// How much of a refused upload is still read, and for how long: closing the connection with
 /// unread data would reset it, and the client would lose the answer. (Go waits 500 ms.)
 const DRAIN_BYTES: usize = 16 << 20;
 const DRAIN_TIME: Duration = Duration::from_secs(5);
+
+/// How much may come before the content of a part (the previous boundary and the headers), which
+/// multer holds in memory.
+const MAX_PART_HEAD: usize = 1 << 20;
 
 static NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new("^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$").expect("valid regex"));
 
@@ -153,30 +159,25 @@ async fn update(
     check_routing(&cur, &existing, &site)?;
     (site.id, site.created_at) = (existing.id, existing.created_at);
     site.active_deployment_id = existing.active_deployment_id;
-    st.store.update_site(&site).await.map_err(save_error)?;
-    // The store stamps the date without giving it back.
-    site.updated_at = load_site(&st, &id).await?.updated_at;
+    st.store.update_site(&mut site).await.map_err(save_error)?;
     after_change(&st, site, StatusCode::OK).await
 }
 
-/// Runs in its own task: half of it done would leave the files of a site that no longer exists.
 async fn remove(State(st): State<AppState>, Path(id): Path<String>) -> Result<StatusCode, ApiError> {
+    let _link = lock_link(path_id(&id)?).await;
     let site = load_site(&st, &id).await?;
-    to_the_end(async move {
-        remove_webhook(&st, &site_hook(&site)).await;
-        // Stop serving it first, and only then delete the files.
-        st.store.delete_site(site.id).await.map_err(internal)?;
-        apply(&st).await?;
-        let pages = st.pages.clone();
-        if let Err(e) = blocking(move || pages.remove_site(site.id)).await {
-            tracing::error!(site = site.id, "removing the site's files: {e}");
-        }
-        if let Err(e) = st.builds.clear_cache(site.id).await {
-            tracing::warn!(site = site.id, "clearing the site's build cache: {e:#}");
-        }
-        Ok(StatusCode::NO_CONTENT)
-    })
-    .await
+    remove_webhook(&st, &site_hook(&site)).await;
+    // Stop serving it first, and only then delete the files.
+    st.store.delete_site(site.id).await.map_err(internal)?;
+    apply(&st).await?;
+    let pages = st.pages.clone();
+    if let Err(e) = blocking(move || pages.remove_site(site.id)).await {
+        tracing::error!(site = site.id, "removing the site's files: {e}");
+    }
+    if let Err(e) = st.builds.clear_cache(site.id).await {
+        tracing::warn!(site = site.id, "clearing the site's build cache: {e:#}");
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Takes a new deployment and publishes it: a .zip (the `archive` field) or the files of a
@@ -188,8 +189,7 @@ async fn upload(
 ) -> Result<(StatusCode, Json<Deployment>), ApiError> {
     let (parts, body) = req.into_parts();
     let body = Arc::new(Mutex::new(body.into_data_stream()));
-    let req = Request::from_parts(parts, Body::from_stream(shared(&body)));
-    let result = receive(&st, &id, req).await;
+    let result = receive(&st, &id, parts, &body).await;
     if result.is_err() {
         let mut rest = shared(&body);
         let mut left = DRAIN_BYTES;
@@ -205,14 +205,80 @@ async fn upload(
     Ok((StatusCode::CREATED, Json(result?)))
 }
 
+type SharedBody = Arc<Mutex<BodyDataStream>>;
+
 /// The rest of a body, whoever read its beginning.
-fn shared(body: &Arc<Mutex<BodyDataStream>>) -> impl Stream<Item = Result<Bytes, axum::Error>> + Send + use<> {
+fn shared(body: &SharedBody) -> impl Stream<Item = Result<Bytes, axum::Error>> + Send + use<> {
     let body = body.clone();
     stream::poll_fn(move |cx| body.lock().expect("body lock").poll_next_unpin(cx))
 }
 
-async fn receive(st: &AppState, id: &str, mut req: Request) -> Result<Deployment, ApiError> {
+/// Hands an upload's body to multer, which on every call takes all it can get before it looks at
+/// what it already holds. Here it only gets a chunk when it can't go on without one, so what
+/// it holds stays small however many parts there are.
+struct Feed {
+    /// Whether the next chunk may go through.
+    open: AtomicBool,
+    /// How much may still go through before asking for more is an error.
+    budget: AtomicUsize,
+}
+
+impl Feed {
+    fn stream(self: &Arc<Self>, body: &SharedBody) -> impl Stream<Item = Result<Bytes, axum::Error>> + Send + use<> {
+        let (feed, mut body) = (self.clone(), shared(body));
+        stream::poll_fn(move |cx| {
+            if !feed.open.load(Relaxed) {
+                return Poll::Pending; // `read` polls again
+            }
+            let left = feed.budget.load(Relaxed);
+            if left == 0 {
+                return Poll::Ready(Some(Err(axum::Error::new("the headers of a part are too large"))));
+            }
+            let next = ready!(body.poll_next_unpin(cx));
+            feed.open.store(false, Relaxed);
+            if let Some(Ok(chunk)) = &next {
+                feed.budget.store(left.saturating_sub(chunk.len()), Relaxed);
+            }
+            Poll::Ready(next)
+        })
+    }
+
+    /// Runs one of multer's reads, first with what it holds and then with one more chunk at a time.
+    async fn read<T>(&self, read: impl Future<Output = T>) -> T {
+        let mut read = pin!(read);
+        poll_fn(|cx| {
+            self.open.store(false, Relaxed);
+            if let Poll::Ready(v) = read.as_mut().poll(cx) {
+                return Poll::Ready(v);
+            }
+            self.open.store(true, Relaxed);
+            let result = read.as_mut().poll(cx);
+            // Still open: the body has nothing yet, and will wake the task when it does.
+            if result.is_pending() && !self.open.load(Relaxed) {
+                cx.waker().wake_by_ref();
+            }
+            result
+        })
+        .await
+    }
+
+    /// The next part. What comes before its content has a limit; the content has its own.
+    async fn part<'a>(&self, form: &'a mut Multipart) -> Result<Option<Field<'a>>, MultipartError> {
+        self.budget.store(MAX_PART_HEAD, Relaxed);
+        let part = self.read(form.next_field()).await;
+        self.budget.store(usize::MAX, Relaxed);
+        part
+    }
+
+    async fn chunk(&self, part: &mut Field<'_>) -> Result<Option<Bytes>, MultipartError> {
+        self.read(part.chunk()).await
+    }
+}
+
+async fn receive(st: &AppState, id: &str, parts: Parts, body: &SharedBody) -> Result<Deployment, ApiError> {
     let site = load_site(st, id).await?;
+    let feed = Arc::new(Feed { open: AtomicBool::new(false), budget: AtomicUsize::new(MAX_PART_HEAD) });
+    let mut req = Request::from_parts(parts, Body::from_stream(feed.stream(body)));
     if req.headers().get(UPLOAD_HEADER).is_none_or(|v| v != "1") {
         return Err(HEADER_MISSING.with("header", UPLOAD_HEADER));
     }
@@ -222,26 +288,27 @@ async fn receive(st: &AppState, id: &str, mut req: Request) -> Result<Deployment
 
     let (pages, site_id) = (st.pages.clone(), site.id);
     let mut staging = Upload(Some(blocking(move || pages.new_staging(site_id)).await.map_err(internal)?));
-    while let Some(field) = form.next_field().await.map_err(|e| form_error(st, e))? {
+    while let Some(mut field) = feed.part(&mut form).await.map_err(|e| form_error(st, e))? {
         let name = field.name().unwrap_or_default().to_string();
         if name == "archive" {
-            add_archive(st, site.id, &mut staging, field).await?;
+            add_archive(st, site.id, &mut staging, &feed, field).await?;
         } else if let Some(path) = name.strip_prefix("file:") {
-            add_file(st, &mut staging, path, field).await?;
+            add_file(st, &mut staging, path, &feed, field).await?;
+        } else {
+            while feed.chunk(&mut field).await.map_err(|e| form_error(st, e))?.is_some() {}
         }
     }
     let (file_count, total_bytes) = staging.run(Staging::finish).await?;
 
     let dep = Deployment { site_id: site.id, source: SOURCE_UPLOAD.into(), file_count, total_bytes, ..Default::default() };
-    let st = st.clone();
-    to_the_end(async move { publish_upload(&st, staging, dep).await }).await
+    publish_upload(st, staging, dep).await
 }
 
-async fn add_file(st: &AppState, staging: &mut Upload<Staging>, path: &str, mut field: Field<'_>) -> Result<(), ApiError> {
+async fn add_file(st: &AppState, staging: &mut Upload<Staging>, path: &str, feed: &Feed, mut field: Field<'_>) -> Result<(), ApiError> {
     // shortcut: these writes block the worker for a moment; move them to a blocking task if
     // uploads slow the panel down.
     let mut file = staging.get().create(path).map_err(staging_error)?;
-    while let Some(chunk) = field.chunk().await.map_err(|e| form_error(st, e))? {
+    while let Some(chunk) = feed.chunk(&mut field).await.map_err(|e| form_error(st, e))? {
         if let Some(f) = &mut file {
             f.write(&chunk).map_err(staging_error)?;
         }
@@ -250,11 +317,17 @@ async fn add_file(st: &AppState, staging: &mut Upload<Staging>, path: &str, mut 
 }
 
 /// Saves the .zip to a temporary file, because its index sits at the end, and extracts it.
-async fn add_archive(st: &AppState, site: i64, staging: &mut Upload<Staging>, mut field: Field<'_>) -> Result<(), ApiError> {
+async fn add_archive(
+    st: &AppState,
+    site: i64,
+    staging: &mut Upload<Staging>,
+    feed: &Feed,
+    mut field: Field<'_>,
+) -> Result<(), ApiError> {
     let pages = st.pages.clone();
     let mut spool = Upload(Some(blocking(move || pages.spool(site)).await.map_err(internal)?));
     let mut out = tokio::fs::File::options().write(true).open(spool.get().path()).await.map_err(internal)?;
-    while let Some(chunk) = field.chunk().await.map_err(|e| form_error(st, e))? {
+    while let Some(chunk) = feed.chunk(&mut field).await.map_err(|e| form_error(st, e))? {
         out.write_all(&chunk).await.map_err(internal)?;
     }
     out.flush().await.map_err(internal)?;
@@ -274,8 +347,8 @@ async fn publish_upload(st: &AppState, mut staging: Upload<Staging>, mut dep: De
     Ok(dep)
 }
 
-/// Something of an unfinished upload that deletes its files on drop. Wherever the upload ends
-/// (an error, a client that leaves), that happens on the blocking pool.
+/// Something of an unfinished upload that deletes its files on drop. Wherever the upload fails,
+/// that happens on the blocking pool.
 struct Upload<T: Send + 'static>(Option<T>);
 
 impl<T: Send + 'static> Upload<T> {
@@ -287,7 +360,7 @@ impl<T: Send + 'static> Upload<T> {
         self.0.take().expect("only `take` and a failed `run` empty it")
     }
 
-    /// Runs `f` on the blocking pool. If the client leaves meanwhile, `T` is dropped there.
+    /// Runs `f` on the blocking pool.
     async fn run<R: Send + 'static>(
         &mut self,
         f: impl FnOnce(&mut T) -> Result<R, StagingError> + Send + 'static,
@@ -314,13 +387,6 @@ impl<T: Send + 'static> Drop for Upload<T> {
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> io::Result<T> + Send + 'static) -> io::Result<T> {
     spawn_blocking(f).await?
-}
-
-/// Runs `f` in its own task: a client that disconnects doesn't stop it halfway.
-pub(super) async fn to_the_end<T: Send + 'static>(
-    f: impl Future<Output = Result<T, ApiError>> + Send + 'static,
-) -> Result<T, ApiError> {
-    tokio::spawn(f).await.map_err(internal)?
 }
 
 fn form_error(st: &AppState, e: MultipartError) -> ApiError {
@@ -351,15 +417,12 @@ async fn remove_deployment(
     Path((id, deployment)): Path<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
     let (site, dep) = load_deployment(&st, &id, &deployment).await?;
-    if site.active_deployment_id == Some(dep.id) {
-        return Err(DEPLOYMENT_ACTIVE);
+    if let Err(e) = st.store.delete_deployment(site.id, dep.id).await {
+        let active = load_site(&st, &id).await?.active_deployment_id == Some(dep.id);
+        return Err(if active { DEPLOYMENT_ACTIVE } else { internal(e) });
     }
-    to_the_end(async move {
-        st.store.delete_deployment(site.id, dep.id).await.map_err(internal)?;
-        remove_files(&st, site.id, dep.id).await;
-        Ok(StatusCode::NO_CONTENT)
-    })
-    .await
+    remove_files(&st, site.id, dep.id).await;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Publishes a deployment: moves the pointer and regenerates the static server's table. The
@@ -423,4 +486,85 @@ async fn load_deployment(st: &AppState, id: &str, deployment: &str) -> Result<(S
     let deployment = path_id(deployment).map_err(|_| INVALID_DEPLOYMENT_ID)?;
     let dep = st.store.get_deployment(site.id, deployment).await.map_err(internal)?.ok_or(DEPLOYMENT_NOT_FOUND)?;
     Ok((site, dep))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path as FsPath;
+
+    use super::*;
+    use crate::config::Config;
+
+    /// Uploads `body` to a new site through `receive`.
+    async fn receive_from(
+        dir: &FsPath,
+        body: impl Stream<Item = Result<Bytes, io::Error>> + Send + 'static,
+    ) -> Result<Deployment, ApiError> {
+        let config = Config { data_dir: dir.into(), database_path: dir.join("dockfly.db"), ..Default::default() };
+        let st = AppState::open(config).await.unwrap();
+        st.store.create_site(&mut Site { name: "s".into(), ..Default::default() }).await.unwrap();
+        let req = Request::builder().header(UPLOAD_HEADER, "1").header("Content-Type", "multipart/form-data; boundary=XX");
+        let (parts, body) = req.body(Body::from_stream(body)).unwrap().into_parts();
+        receive(&st, "1", parts, &Arc::new(Mutex::new(body.into_data_stream()))).await
+    }
+
+    /// How many files the upload in progress has written.
+    fn written(dir: &FsPath) -> usize {
+        let Ok(site) = std::fs::read_dir(dir.join("sites/1")) else { return 0 };
+        site.map(|staging| std::fs::read_dir(staging.unwrap().path()).unwrap().count()).sum()
+    }
+
+    #[tokio::test]
+    async fn many_tiny_parts_do_not_pile_up_in_memory() {
+        const CHUNK: usize = 16 << 10;
+        const FILES: usize = 2000;
+        let dir = tempfile::tempdir().unwrap();
+        // Every file comes with a part that is ignored.
+        let part = |name: String| format!("--XX\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\ntiny\r\n");
+        let group = |i| part(format!("ignored{i:04}")) + &part(format!("file:{i:04}"));
+        let mut data = Bytes::from((0..FILES).map(group).collect::<String>() + "--XX--\r\n");
+        let group = group(0).len();
+
+        // Always ready, so nothing but the reader holds it back.
+        let (path, worst) = (dir.path().to_owned(), Arc::new(AtomicUsize::new(0)));
+        let (seen, mut sent) = (worst.clone(), 0);
+        let body = stream::poll_fn(move |_| {
+            if data.is_empty() {
+                return Poll::Ready(None);
+            }
+            seen.fetch_max(sent - written(&path) * group, Relaxed);
+            let chunk = data.split_to(CHUNK.min(data.len()));
+            sent += chunk.len();
+            Poll::Ready(Some(Ok(chunk)))
+        });
+        assert_eq!(receive_from(dir.path(), body).await.unwrap().file_count, FILES as i64);
+        let worst = worst.load(Relaxed);
+        assert!(worst < 2 * CHUNK, "{worst} bytes were read before they were needed");
+    }
+
+    #[tokio::test]
+    async fn an_idle_client_does_not_keep_the_task_busy() {
+        let head = "--XX\r\nContent-Disposition: form-data; name=\"file:a\"\r\n";
+        // Idle in the headers and in the content.
+        for start in [head.to_string(), format!("{head}\r\nhalf")] {
+            let dir = tempfile::tempdir().unwrap();
+            let idle = Arc::new(AtomicBool::new(false));
+            let waiting = idle.clone();
+            let body = stream::iter([Ok(Bytes::from(start))]).chain(stream::poll_fn(move |_| {
+                waiting.store(true, Relaxed);
+                Poll::Pending
+            }));
+            let mut upload = Box::pin(receive_from(dir.path(), body));
+            let mut polls = 0;
+            let mut counted = poll_fn(|cx| {
+                polls += usize::from(idle.load(Relaxed));
+                upload.as_mut().poll(cx)
+            });
+            while !idle.load(Relaxed) {
+                assert!(tokio::time::timeout(Duration::from_millis(100), &mut counted).await.is_err());
+            }
+            assert!(tokio::time::timeout(Duration::from_secs(1), counted).await.is_err());
+            assert!(polls < 10, "{polls} polls with nothing to read");
+        }
+    }
 }

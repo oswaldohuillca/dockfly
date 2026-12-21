@@ -1,5 +1,5 @@
 use dockfly::store::*;
-use sea_orm::{ConnectionTrait, DbBackend, Statement};
+use sea_orm::{ConnectionTrait, EntityTrait, DbBackend, Statement};
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/go-v0.9.0-sites/dockfly.db");
 
@@ -47,9 +47,10 @@ async fn update_site_keeps_git_config() {
 
     let created = text(&s, "SELECT created_at FROM sites").await;
     // Editing the site from the form (no git fields) must not wipe them.
-    let edit = Site { id: st.id, name: "web-2".into(), domains: vec!["web.com".into()], ..Default::default() };
-    s.update_site(&edit).await.unwrap();
+    let mut edit = Site { id: st.id, name: "web-2".into(), domains: vec!["web.com".into()], ..Default::default() };
+    s.update_site(&mut edit).await.unwrap();
     let got = s.get_site(st.id).await.unwrap().unwrap();
+    assert_eq!(got.updated_at, edit.updated_at);
     assert_eq!(got.name, "web-2");
     assert_eq!(text(&s, "SELECT created_at FROM sites").await, created);
     assert_eq!(got.git.repo, "oswa/web");
@@ -208,6 +209,11 @@ async fn deployments_and_previews() {
     assert_eq!(s.preview_deployments(4, "feature-login").await.unwrap().len(), 1);
     assert!(s.get_deployment(1, 4).await.unwrap().is_none());
     assert_eq!(s.get_deployment(4, 4).await.unwrap().unwrap().commit_sha.len(), 40);
+    // Never the active one, even if it was activated a moment ago.
+    s.set_active_deployment(4, Some(5)).await.unwrap();
+    assert!(matches!(s.delete_deployment(4, 5).await, Err(sea_orm::DbErr::RecordNotFound(_))));
+    assert!(s.get_deployment(4, 5).await.unwrap().is_some());
+    s.set_active_deployment(4, Some(4)).await.unwrap();
     s.delete_deployment(4, 5).await.unwrap();
     assert!(s.delete_deployment(4, 5).await.is_err());
 }
@@ -303,4 +309,16 @@ async fn delete_site_removes_builds_and_deployments() {
     assert!(s.list_deployments(a.id).await.unwrap().is_empty() && s.list_builds(a.id, 10).await.unwrap().is_empty());
     assert_eq!((s.list_deployments(b.id).await.unwrap().len(), s.list_builds(b.id, 10).await.unwrap().len()), (1, 1));
     assert!(s.delete_site(a.id).await.is_err());
+}
+
+#[tokio::test]
+async fn a_site_row_prints_no_secrets() {
+    let (s, _d) = fresh().await;
+    s.create_site(&mut site("web")).await.unwrap();
+    s.update_site_git(1, &SiteGit { webhook_secret: "hook-marker".into(), ..Default::default() }).await.unwrap();
+    s.set_site_deploy_hook(1, "deploy-marker").await.unwrap();
+    let row = entities::site::Entity::find_by_id(1).one(s.db()).await.unwrap().unwrap();
+    assert_eq!((row.webhook_secret.as_str(), row.deploy_hook.as_str()), ("hook-marker", "deploy-marker"));
+    let text = format!("{row:?}");
+    assert!(text.contains("web") && !text.contains("marker"), "{text}");
 }

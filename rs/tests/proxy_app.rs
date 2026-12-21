@@ -281,7 +281,16 @@ async fn shutdown_frees_the_ports() {
     let started = std::time::Instant::now();
     app.state.stop_proxy().await;
     assert!(started.elapsed() < Duration::from_secs(10));
-    std::net::TcpListener::bind(("127.0.0.1", app.http_port)).expect("the port is free again");
+    // Retried: another test may pick the freed port for a moment.
+    let mut freed = std::net::TcpListener::bind(("127.0.0.1", app.http_port));
+    for _ in 0..50 {
+        if freed.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        freed = std::net::TcpListener::bind(("127.0.0.1", app.http_port));
+    }
+    freed.expect("the port is free again");
 }
 
 /// Waits until `n` orders were made, then a little longer for one too many.

@@ -5,8 +5,8 @@ mod common;
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 
-use common::TestApp;
 use common::fake_git::{self, FakeGit};
+use common::{TestApp, while_held};
 use dockfly::builder::Hooks;
 use dockfly::gitauth::Providers;
 use dockfly::store::{AUTH_GITHUB_APP, Deployment, GitConnection, GitHubApp, SiteGit};
@@ -348,6 +348,42 @@ async fn linking_warnings() {
     assert_eq!((status, &body["webhook_warning"], &body["site"]["webhook_id"]), (200, &Value::Null, &json!("github-app")));
 }
 
+/// Two changes to the link of one site run one after the other.
+#[tokio::test]
+async fn two_first_links_create_one_webhook() {
+    let (app, git) = start_ready().await;
+    public_url(&app, "https://dockfly.example.com").await;
+    let (a, b) = while_held(&git, "/hooks", put_link(&app, json!({})), put_link(&app, json!({}))).await;
+    assert_eq!((a.0, b.0), (200, 200));
+    assert_eq!(hook_calls(&git), ["POST /repos/oswa/web/hooks"]);
+    let sent = git.requests().into_iter().find(|r| r.method == "POST").unwrap();
+    let sent: Value = serde_json::from_slice(&sent.body).unwrap();
+    assert_eq!(sent["config"]["secret"], stored(&app).await.webhook_secret);
+}
+
+#[tokio::test]
+async fn unlinking_during_a_save_leaves_no_webhook() {
+    let (app, git) = start_ready().await;
+    public_url(&app, "https://dockfly.example.com").await;
+    assert_eq!(put_link(&app, json!({})).await.0, 200);
+    let unlink = send(&app, Method::DELETE, "/sites/1/git", Value::Null);
+    let (a, b) = while_held(&git, "/commits/", put_link(&app, json!({})), unlink).await;
+    assert_eq!((a.0, b.0), (200, 204));
+    let g = stored(&app).await;
+    assert_eq!((g.repo.as_str(), g.webhook_id.as_str()), ("", ""));
+    assert_eq!(hook_calls(&git), ["POST /repos/oswa/web/hooks", "DELETE /repos/oswa/web/hooks/42"]);
+}
+
+#[tokio::test]
+async fn deleting_a_site_during_a_link_leaves_no_webhook() {
+    let (app, git) = start_ready().await;
+    public_url(&app, "https://dockfly.example.com").await;
+    let delete = send(&app, Method::DELETE, "/sites/1", Value::Null);
+    let (a, b) = while_held(&git, "/hooks", put_link(&app, json!({})), delete).await;
+    assert_eq!((a.0, b.0), (200, 204));
+    assert_eq!(hook_calls(&git), ["POST /repos/oswa/web/hooks", "DELETE /repos/oswa/web/hooks/42"]);
+}
+
 #[tokio::test]
 async fn unlinking_keeps_the_deployments() {
     let (app, git) = start_ready().await;
@@ -388,6 +424,12 @@ async fn deployer_cannot_link_repos() {
     }
     let (status, body) = send_as(&dev, &app, Method::PUT, "/sites/1/git", link(json!({"build_command": "echo hello"}))).await;
     assert_eq!((status, &body["site"]["build_command"]), (200, &json!("echo hello")));
+
+    // An administrator's deployer token has the deployer's limits.
+    let (_, token) = send(&app, Method::POST, "/tokens", json!({"name": "ci", "role": "deployer"})).await;
+    let r = Client::new().put(format!("{}/api/sites/2/git", app.base)).bearer_auth(token["token"].as_str().unwrap());
+    let r = r.json(&link(json!({}))).send().await.unwrap();
+    assert_eq!(code(&(r.status().as_u16(), r.json().await.unwrap())), (403, "repo_link_admin_only"));
 }
 
 #[tokio::test]
@@ -465,7 +507,7 @@ async fn settings_partial_update() {
     for bad in ["*.pv.test", "localhost", "a b.test", "https://pv.test"] {
         assert_eq!(code(&put_settings(&app, json!({"preview_domain": bad})).await), (400, "preview_domain_invalid"), "{bad}");
     }
-    for bad in ["dockfly.test", "ftp://x.test", "https://", "https:x.test", "https:///x.test", "https://x.test/panel", "https://x.test/..", "javascript://x"] {
+    for bad in ["dockfly.test", "ftp://x.test", "https://", "https:x.test", "https:///x.test", "https://x.test/panel", "https://x.test/..", "javascript://x", "https:x://y"] {
         assert_eq!(code(&public_url(&app, bad).await), (400, "public_url_invalid"), "{bad}");
     }
     assert_eq!(code(&put_settings(&app, json!({"nope": 1})).await), (400, "invalid_json"));
@@ -474,6 +516,29 @@ async fn settings_partial_update() {
     let (_, body) = put_settings(&app, json!({"preview_domain": "", "public_url": ""})).await;
     assert_eq!(body["settings"], json!({"public_url": "", "preview_domain": "", "preview_access_list_id": null, "preview_ssl": false}));
     assert_eq!(preview(&app, "pv.test").await, 404);
+}
+
+/// Unlike Go, which has already saved the fields before the wrong one.
+#[tokio::test]
+async fn refused_settings_save_nothing() {
+    let (app, _git) = start(false).await;
+    let list = json!({"name": "office", "allow_ips": ["10.0.0.0/8"]});
+    assert_eq!(send(&app, Method::POST, "/access-lists", list).await.0, 201);
+    let before = get(&app, "/settings").await;
+    let mut saved = Vec::new();
+    for (domain, list, url, want) in [
+        ("pv.test", 7, "https://a.test", "access_list_missing"),
+        ("pv.test", 1, "ftp://a.test", "public_url_invalid"),
+        ("*.pv.test", 7, "ftp://a.test", "preview_domain_invalid"),
+        ("pv.test", 7, "ftp://a.test", "access_list_missing"),
+    ] {
+        let r = put_settings(&app, json!({"preview_domain": domain, "preview_access_list_id": list, "public_url": url})).await;
+        assert_eq!(code(&r), (400, want));
+        if get(&app, "/settings").await != before {
+            saved.push((domain, list, url));
+        }
+    }
+    assert!(saved.is_empty(), "refused but saved: {saved:?}");
 }
 
 #[tokio::test]

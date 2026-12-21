@@ -6,7 +6,6 @@
 //! plain and the TLS entrypoints. The bootstrap, the shutdown bridge, the TLS settings and
 //! the bind check come from Temps' `server.rs`.
 
-use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -21,6 +20,7 @@ use pingora::server::{
 use pingora::protocols::TcpKeepalive;
 use pingora::services::Service;
 use pingora::services::listening::Service as ListeningService;
+use rustix::net::sockopt::set_ipv6_v6only;
 use serde::Serialize;
 use tokio::sync::{oneshot, watch};
 
@@ -234,28 +234,9 @@ pub(crate) async fn bind(addr: &str) -> std::io::Result<tokio::net::TcpListener>
     }
     let socket = tokio::net::TcpSocket::new_v6()?;
     socket.set_reuseaddr(true)?;
-    set_only_v6(&socket, false)?;
+    set_ipv6_v6only(&socket, false)?;
     socket.bind(addr.parse().map_err(std::io::Error::other)?)?;
     socket.listen(1024)
-}
-
-fn set_only_v6(socket: &tokio::net::TcpSocket, only: bool) -> std::io::Result<()> {
-    let value = libc::c_int::from(only);
-    // SAFETY: the descriptor is open and `value` outlives the call, which only reads it.
-    let result = unsafe {
-        libc::setsockopt(
-            socket.as_raw_fd(),
-            libc::IPPROTO_IPV6,
-            libc::IPV6_V6ONLY,
-            (&raw const value).cast(),
-            size_of_val(&value) as libc::socklen_t,
-        )
-    };
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
 }
 
 fn bind_or_report(address: &str, env_var: &str) -> anyhow::Result<std::net::TcpListener> {
@@ -321,8 +302,8 @@ mod tests {
         // Where the system defaults to IPv6 only, the option is what lets IPv4 in.
         for (only, ipv4) in [(true, false), (false, true)] {
             let socket = TcpSocket::new_v6().unwrap();
-            set_only_v6(&socket, true).unwrap();
-            set_only_v6(&socket, only).unwrap();
+            set_ipv6_v6only(&socket, true).unwrap();
+            set_ipv6_v6only(&socket, only).unwrap();
             socket.bind("[::]:0".parse().unwrap()).unwrap();
             let l = socket.listen(1).unwrap();
             let port = l.local_addr().unwrap().port();

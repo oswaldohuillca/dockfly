@@ -1,7 +1,10 @@
 mod common;
 
+use std::time::Duration;
+
 use reqwest::{Method, StatusCode};
 use serde_json::Value;
+use tokio::io::AsyncWriteExt;
 
 const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
     img-src 'self' data:; font-src 'self'; connect-src 'self'; \
@@ -255,4 +258,54 @@ async fn handler_cache_headers_win() {
     assert_eq!(own.headers()["pragma"], "no-cache"); // the missing ones still arrive
     let plain = get("/plain").await.unwrap();
     assert!(plain.headers()["cache-control"].to_str().unwrap().contains("no-store"));
+}
+
+/// The change it describes may look complete, so a body cut short must be an error.
+#[tokio::test]
+async fn a_body_cut_by_its_client_is_an_error_for_the_handler() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let read = move |body: axum::body::Body| {
+        let tx = tx.clone();
+        async move {
+            tx.send(None).unwrap();
+            let read = axum::body::to_bytes(body, usize::MAX).await;
+            tx.send(Some(read.map(|b| b.len()).map_err(|e| e.to_string()))).unwrap();
+        }
+    };
+    let app = common::start_with_routes(axum::Router::new().route("/read", axum::routing::post(read))).await;
+    for (framing, body) in [("Content-Length: 100", "{}"), ("Transfer-Encoding: chunked", "2\r\n{}\r\n")] {
+        let mut s = tokio::net::TcpStream::connect(app.base.strip_prefix("http://").unwrap()).await.unwrap();
+        let req = format!("POST /api/read HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n{framing}\r\n\r\n{body}");
+        s.write_all(req.as_bytes()).await.unwrap();
+        assert_eq!(rx.recv().await, Some(None), "{framing}: the handler started");
+        drop(s);
+        let read = tokio::time::timeout(Duration::from_secs(60), rx.recv()).await.expect("the handler never ended");
+        assert!(matches!(read, Some(Some(Err(_)))), "{framing}: {read:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_streamed_answer_ends_when_its_client_leaves() {
+    struct Notify(tokio::sync::mpsc::UnboundedSender<()>);
+    impl Drop for Notify {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let stream = move || {
+        let guard = Notify(tx.clone());
+        async move {
+            axum::body::Body::from_stream(futures_util::stream::unfold(guard, |guard| async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                Some((Ok::<_, std::io::Error>("tick"), guard))
+            }))
+        }
+    };
+    let app = common::start_with_routes(axum::Router::new().route("/ticks", axum::routing::get(stream))).await;
+    let mut r = app.client.get(format!("{}/api/ticks", app.base)).send().await.unwrap();
+    assert!(r.chunk().await.unwrap().is_some());
+    assert!(rx.try_recv().is_err());
+    drop(r);
+    tokio::time::timeout(Duration::from_secs(60), rx.recv()).await.expect("the stream goes on").unwrap();
 }

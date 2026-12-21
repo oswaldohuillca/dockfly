@@ -6,7 +6,9 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use axum::extract::{Path, RawQuery, State};
+use axum::handler::Handler;
 use axum::http::{StatusCode, header};
+use axum::middleware::from_fn_with_state;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
@@ -17,6 +19,7 @@ use url::{Url, form_urlencoded};
 
 use super::errors::{ApiError, UNEXPECTED, internal};
 use super::json::null_default;
+use super::rate_limit::{RateLimit, limit};
 use super::repo_hooks::{random_hex, refuse_if_in_use};
 use super::users::path_id;
 use super::{AppState, JsonBody, middleware};
@@ -246,7 +249,10 @@ async fn github_manifest_callback(State(st): State<AppState>, query: RawQuery) -
 async fn save_github_app(st: &AppState, state: OAuthState, code: &str) -> Response {
     let creds = match github_app::convert_manifest(&state.api_url, code).await {
         Ok(c) => c,
-        Err(e) => return failed(&format!("GitHub didn't return the app: {e}")),
+        Err(e) => {
+            tracing::warn!(error = %e, "converting the GitHub App manifest");
+            return failed(&format!("GitHub didn't return the app: {e}"));
+        }
     };
     let has_webhook = !creds.webhook_secret.is_empty();
     let mut app = GitHubApp {
@@ -375,6 +381,10 @@ async fn list_apps(State(st): State<AppState>) -> Result<Json<Value>, ApiError> 
     Ok(Json(json!({"github": github, "gitlab": gitlab})))
 }
 
+/// Two syncs at once could leave GitHub with one secret and the database with the other. Not in
+/// `AppState`, because a process runs a single panel.
+static WEBHOOK_SYNC: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Points the GitHub Apps' webhooks at a new public URL; returns a warning per failure.
 pub async fn sync_github_webhooks(st: &AppState, public_url: &str) -> Vec<String> {
     if public_url.is_empty() {
@@ -383,6 +393,7 @@ pub async fn sync_github_webhooks(st: &AppState, public_url: &str) -> Vec<String
     let (st, public_url) = (st.clone(), public_url.to_string());
     // In a task of its own: a secret that GitHub has and we did not save would void every push.
     let sync = tokio::spawn(async move {
+        let _sync = WEBHOOK_SYNC.lock().await;
         let apps = match st.store.list_github_apps().await {
             Ok(apps) => apps,
             Err(e) => return vec![e.to_string()],
@@ -486,7 +497,10 @@ async fn connect_gitlab(st: &AppState, state: OAuthState, code: &str) -> Respons
     };
     let tok = match gitlab_oauth::exchange_code(&app.web_url, &app.client_id, &secret, code, &state.redirect_uri).await {
         Ok(t) => t,
-        Err(e) => return failed(&e.to_string()),
+        Err(e) => {
+            tracing::warn!(error = %e, "exchanging the GitLab authorization code");
+            return failed(&e.to_string());
+        }
     };
     let base_url = gitlab_oauth::gitlab_api_url(&app.web_url);
     let user = match new_provider(GITLAB, &base_url, &tok.access_token, Options { oauth: true, ..Default::default() }) {
@@ -495,7 +509,10 @@ async fn connect_gitlab(st: &AppState, state: OAuthState, code: &str) -> Respons
     };
     let username = match user {
         Ok(u) => u,
-        Err(e) => return failed(&format!("Couldn't read your GitLab user: {e}")),
+        Err(e) => {
+            tracing::warn!(error = %e, "reading the GitLab user");
+            return failed(&format!("Couldn't read your GitLab user: {e}"));
+        }
     };
     let mut conn = GitConnection {
         provider: GITLAB.into(),
@@ -531,9 +548,11 @@ pub fn routes() -> Router<AppState> {
 /// Where the browser comes back to from GitHub and GitLab. axum would also run these for a HEAD,
 /// which would spend the state; Go answers 405.
 pub fn public_routes() -> Router<AppState> {
+    // Anyone can call it and each call may ask GitHub. The limit of the other public forms; Go has none.
+    let setup_limit = from_fn_with_state(RateLimit::per_ip(10, Duration::from_secs(60)), limit);
     Router::new()
         .route("/git/github/manifest", get(github_manifest_callback).head(middleware::method_not_allowed))
-        .route("/git/github/setup", get(github_setup).head(middleware::method_not_allowed))
+        .route("/git/github/setup", get(github_setup.layer(setup_limit)).head(middleware::method_not_allowed))
         .route("/git/gitlab/callback", get(gitlab_callback).head(middleware::method_not_allowed))
 }
 

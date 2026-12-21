@@ -448,8 +448,8 @@ impl Store {
     }
 
     /// Cancels the queued builds of the same site and the same preview (or production) that are
-    /// older than `keep_id` (Go also cancels newer ones): when several pushes arrive in a row, only the last is worth
-    /// building. Returns every id it looked at, like Go.
+    /// older than `keep_id` (Go also cancels newer ones): when several pushes arrive in a row, only
+    /// the last is worth building. Returns every id it looked at, like Go.
     pub async fn supersede_queued(&self, site_id: i64, keep_id: i64) -> Result<Vec<i64>, DbErr> {
         let keep = self.get_build(keep_id).await?.ok_or_else(|| DbErr::RecordNotFound(format!("build {keep_id}")))?;
         let ids: Vec<i64> = build::Entity::find()
