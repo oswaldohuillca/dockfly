@@ -8,16 +8,24 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
-use tokio::time::{sleep, timeout, Instant};
+use tokio::time::{sleep, timeout};
 
 use super::route::StreamSpec;
 
 /// Traefik's default UDP session timeout.
 const UDP_IDLE: Duration = Duration::from_secs(3);
 const UDP_MAX_SESSIONS: usize = 1024;
-const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Datagrams a client may have waiting, e.g. while the target is resolved.
+const UDP_QUEUE: usize = 64;
+/// Lookups at a time per stream: each holds a thread of the blocking pool, which spoofed clients
+/// could otherwise fill.
+const UDP_LOOKUPS: usize = 4;
+/// Resolving and connecting to the target.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often a port that could not be bound is tried again.
+pub const BIND_RETRY: Duration = Duration::from_secs(30);
 /// Pause after an accept/recv error so a persistent failure doesn't spin.
 const ERROR_PAUSE: Duration = Duration::from_millis(50);
 
@@ -39,14 +47,22 @@ impl Running {
 
 #[derive(Default)]
 pub struct StreamManager {
-    running: tokio::sync::Mutex<HashMap<(u16, String), Running>>,
+    state: tokio::sync::Mutex<State>,
+}
+
+#[derive(Default)]
+struct State {
+    running: HashMap<(u16, String), Running>,
+    /// The wanted streams whose port could not be bound.
+    failed: Vec<StreamSpec>,
 }
 
 impl StreamManager {
     /// Makes the listeners match `specs`. Returns the specs that failed to bind, with the error.
     /// Removed ports are closed (their connections cut) before this returns, so a port can be re-added at once.
     pub async fn apply(&self, specs: &[StreamSpec]) -> Vec<(StreamSpec, String)> {
-        let mut running = self.running.lock().await;
+        let mut state = self.state.lock().await;
+        let running = &mut state.running;
         let wanted: HashMap<(u16, String), &StreamSpec> =
             specs.iter().map(|s| ((s.port, s.protocol.clone()), s)).collect();
         let gone: Vec<_> = running.keys().filter(|k| !wanted.contains_key(*k)).cloned().collect();
@@ -69,12 +85,35 @@ impl StreamManager {
             }
         }
         failed.sort_by(|a, b| a.0.cmp(&b.0));
+        state.failed = failed.iter().map(|(s, _)| s.clone()).collect();
         failed
+    }
+
+    /// Tries the ports that could not be bound again every `every`, until `stop` turns true: whoever
+    /// held one may have let it go.
+    pub async fn retry_failed(self: Arc<Self>, every: Duration, mut stop: watch::Receiver<bool>) {
+        loop {
+            tokio::select! {
+                _ = sleep(every) => {}
+                _ = stop.wait_for(|s| *s) => return,
+            }
+            let mut state = self.state.lock().await;
+            for spec in std::mem::take(&mut state.failed) {
+                match start(&spec) {
+                    Ok(r) => {
+                        tracing::info!(port = spec.port, protocol = %spec.protocol, "stream {} is listening now", spec.name);
+                        state.running.insert((spec.port, spec.protocol.clone()), r);
+                    }
+                    Err(_) => state.failed.push(spec), // already logged by `apply`
+                }
+            }
+        }
     }
 
     /// Stops accepting, lets in-flight TCP connections finish for up to `grace`, then cuts them.
     pub async fn shutdown(&self, grace: Duration) {
-        let all: Vec<_> = self.running.lock().await.drain().map(|(_, r)| r).collect();
+        let mut state = std::mem::take(&mut *self.state.lock().await);
+        let all: Vec<_> = state.running.drain().map(|(_, r)| r).collect();
         futures_join(all.into_iter().map(|r| r.stop(grace))).await;
     }
 }
@@ -140,15 +179,13 @@ async fn tcp_loop(
 
 async fn forward_tcp(mut client: TcpStream, target: String) {
     // Resolved per connection: container names change address across restarts.
-    if let Ok(Ok(mut up)) = timeout(TCP_CONNECT_TIMEOUT, TcpStream::connect(target)).await {
+    if let Ok(Ok(mut up)) = timeout(CONNECT_TIMEOUT, TcpStream::connect(target)).await {
         let _ = tokio::io::copy_bidirectional(&mut client, &mut up).await;
     }
 }
 
-struct Session {
-    upstream: Arc<UdpSocket>,
-    last: Arc<Mutex<Instant>>,
-}
+/// Each client's datagrams on their way to its session task.
+type Sessions = Arc<Mutex<HashMap<SocketAddr, mpsc::Sender<Vec<u8>>>>>;
 
 async fn udp_loop(
     listener: UdpSocket,
@@ -156,9 +193,10 @@ async fn udp_loop(
     mut stop: watch::Receiver<Option<Duration>>,
 ) {
     let listener = Arc::new(listener);
-    let sessions: Arc<Mutex<HashMap<SocketAddr, Session>>> = Default::default();
-    // Reply tasks live here so they die with the loop and release the socket.
-    let mut replies = JoinSet::new();
+    let sessions = Sessions::default();
+    let lookups = Arc::new(Semaphore::new(UDP_LOOKUPS));
+    // Session tasks live here so they die with the loop and release the socket.
+    let mut tasks = JoinSet::new();
     let mut warned = false;
     let mut buf = vec![0u8; 65535];
     loop {
@@ -172,41 +210,72 @@ async fn udp_loop(
                 }
             },
             _ = stop.changed() => break,
-            Some(_) = replies.join_next(), if !replies.is_empty() => continue,
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => continue,
         };
-        let existing = sessions.lock().unwrap().get(&client).map(|s| {
-            *s.last.lock().unwrap() = Instant::now();
-            s.upstream.clone()
-        });
-        let upstream = match existing {
-            Some(u) => u,
-            None => {
-                if sessions.lock().unwrap().len() >= UDP_MAX_SESSIONS {
-                    if !std::mem::replace(&mut warned, true) {
-                        tracing::warn!("udp stream hit {UDP_MAX_SESSIONS} sessions; dropping new clients");
-                    }
-                    continue;
-                }
-                let target = target.borrow().clone();
-                let Ok(u) = connect_udp(&target).await else { continue };
-                let u = Arc::new(u);
-                let last = Arc::new(Mutex::new(Instant::now()));
-                sessions.lock().unwrap().insert(
-                    client,
-                    Session { upstream: u.clone(), last: last.clone() },
-                );
-                replies.spawn(udp_replies(
-                    listener.clone(), u.clone(), client, last, sessions.clone(),
-                ));
-                u
+        let mut map = sessions.lock().unwrap();
+        if let Some(tx) = map.get(&client) {
+            // A full queue drops the datagram, as a full socket buffer would.
+            let _ = tx.try_send(buf[..n].to_vec());
+            continue;
+        }
+        if map.len() >= UDP_MAX_SESSIONS {
+            if !std::mem::replace(&mut warned, true) {
+                tracing::warn!("udp stream hit {UDP_MAX_SESSIONS} sessions; dropping new clients");
             }
-        };
-        let _ = upstream.send(&buf[..n]).await;
+            continue;
+        }
+        let (tx, rx) = mpsc::channel(UDP_QUEUE);
+        let _ = tx.try_send(buf[..n].to_vec());
+        map.insert(client, tx);
+        drop(map);
+        let (listener, target) = (listener.clone(), target.borrow().clone());
+        let (sessions, lookups) = (sessions.clone(), lookups.clone());
+        tasks.spawn(async move {
+            udp_session(&listener, client, &target, rx, &lookups).await;
+            sessions.lock().unwrap().remove(&client);
+        });
     }
-    replies.shutdown().await;
+    tasks.shutdown().await;
+}
+
+/// Relays one client's datagrams both ways until the session has been idle for `UDP_IDLE`. The
+/// target is resolved here, so a slow DNS server only holds up this client.
+async fn udp_session(
+    listener: &UdpSocket,
+    client: SocketAddr,
+    target: &str,
+    mut rx: mpsc::Receiver<Vec<u8>>,
+    lookups: &Semaphore,
+) {
+    let connect = async {
+        let _slot = lookups.acquire().await.expect("never closed");
+        connect_udp(target).await
+    };
+    let Ok(Ok(upstream)) = timeout(CONNECT_TIMEOUT, connect).await else { return };
+    let mut buf = vec![0u8; 65535];
+    loop {
+        tokio::select! {
+            Some(datagram) = rx.recv() => {
+                let _ = upstream.send(&datagram).await;
+            }
+            // An error (the target's port is closed) is not the end: it may come back.
+            r = upstream.recv(&mut buf) => if let Ok(n) = r {
+                let _ = listener.send_to(&buf[..n], client).await;
+            },
+            _ = sleep(UDP_IDLE) => return,
+        }
+    }
 }
 
 async fn connect_udp(target: &str) -> std::io::Result<UdpSocket> {
+    #[cfg(test)]
+    let target = match target.strip_prefix("slow-dns:") {
+        Some(rest) => {
+            sleep(Duration::from_secs(1)).await;
+            rest
+        }
+        None => target,
+    };
     let addr = tokio::net::lookup_host(target)
         .await?
         .next()
@@ -217,31 +286,10 @@ async fn connect_udp(target: &str) -> std::io::Result<UdpSocket> {
     Ok(s)
 }
 
-/// Relays upstream replies to the client until the session has been idle for `UDP_IDLE`.
-async fn udp_replies(
-    listener: Arc<UdpSocket>,
-    upstream: Arc<UdpSocket>,
-    client: SocketAddr,
-    last: Arc<Mutex<Instant>>,
-    sessions: Arc<Mutex<HashMap<SocketAddr, Session>>>,
-) {
-    let mut buf = vec![0u8; 65535];
-    loop {
-        let left = UDP_IDLE.saturating_sub(last.lock().unwrap().elapsed());
-        if left.is_zero() {
-            break;
-        }
-        if let Ok(Ok(n)) = timeout(left, upstream.recv(&mut buf)).await {
-            *last.lock().unwrap() = Instant::now();
-            let _ = listener.send_to(&buf[..n], client).await;
-        }
-    }
-    sessions.lock().unwrap().remove(&client);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::time::Instant;
 
     fn spec(port: u16, proto: &str, address: &str) -> StreamSpec {
         StreamSpec { port, protocol: proto.into(), name: "t".into(), address: address.into() }
@@ -384,6 +432,49 @@ mod tests {
             assert_eq!(roundtrip(port, b"x").await, b"x");
             m.apply(&[]).await;
         }
+        m.shutdown(Duration::ZERO).await;
+    }
+
+    #[tokio::test]
+    async fn a_slow_lookup_does_not_stall_other_udp_clients() {
+        let (echo, _) = udp_echo().await;
+        let (m, port) = (StreamManager::default(), free_port());
+        m.apply(&[spec(port, "udp", &format!("slow-dns:{echo}"))]).await;
+        let slow = udp_client(port).await;
+        slow.send(b"slow").await.unwrap();
+        sleep(Duration::from_millis(100)).await;
+        // The next client gets another target; the first one is still resolving.
+        m.apply(&[spec(port, "udp", &echo)]).await;
+        let started = Instant::now();
+        assert_eq!(udp_ask(&udp_client(port).await, b"fast").await, b"fast");
+        assert!(started.elapsed() < Duration::from_millis(500), "waited {:?}", started.elapsed());
+        // What the first client sent meanwhile is kept.
+        let mut buf = [0u8; 16];
+        let n = timeout(Duration::from_secs(5), slow.recv(&mut buf)).await.unwrap().unwrap();
+        assert_eq!(&buf[..n], b"slow");
+        m.shutdown(Duration::ZERO).await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_bind_is_retried_until_stopped() {
+        let echo = tcp_echo().await;
+        let busy = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+        let port = busy.local_addr().unwrap().port();
+        let m = Arc::new(StreamManager::default());
+        assert_eq!(m.apply(&[spec(port, "tcp", &echo)]).await.len(), 1);
+        let (stop, stopped) = watch::channel(false);
+        let task = tokio::spawn(m.clone().retry_failed(Duration::from_millis(50), stopped));
+        sleep(Duration::from_millis(200)).await;
+        drop(busy);
+        for _ in 0..100 {
+            if m.state.lock().await.failed.is_empty() {
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(roundtrip(port, b"late").await, b"late");
+        stop.send_replace(true);
+        timeout(Duration::from_secs(5), task).await.unwrap().unwrap();
         m.shutdown(Duration::ZERO).await;
     }
 
