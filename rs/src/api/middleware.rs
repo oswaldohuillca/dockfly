@@ -20,8 +20,8 @@ pub struct RequestId(pub String);
 #[derive(Clone, Copy)]
 pub struct ClientIp(pub IpAddr);
 
-/// Request header a panel upload carries (an HTML form cannot add it).
-const UPLOAD_HEADER: &str = "x-dockfly-upload";
+/// Has to accompany multipart uploads: an HTML form on another site can't add headers.
+pub const UPLOAD_HEADER: &str = "X-Dockfly-Upload";
 
 pub async fn request_id(mut req: Request, next: Next) -> Response {
     static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -94,6 +94,17 @@ pub async fn request_log(req: Request, next: Next) -> Response {
         tracing::info!(%method, %path, status, ?duration, ip, request_id = id, "http");
     }
     res
+}
+
+/// Runs the handler in its own task. As in Go, it goes on when the client disconnects, instead of
+/// stopping between saving a change and applying it. The response body still ends with the client.
+pub async fn run_to_the_end(req: Request, next: Next) -> Response {
+    match tokio::spawn(next.run(req)).await {
+        Ok(res) => res,
+        // For `CatchPanicLayer`, as if the handler had run here.
+        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+        Err(e) => super::errors::internal(e).into_response(),
+    }
 }
 
 /// Handler for `CatchPanicLayer`: a panic becomes a JSON 500.

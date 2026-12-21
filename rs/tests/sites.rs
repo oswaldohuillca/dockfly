@@ -14,6 +14,7 @@ use dockfly::store::{Deployment, GitConnection, SiteGit};
 use futures_util::stream;
 use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE, HOST, SET_COOKIE};
 use reqwest::{Body, Client, Method};
+use sea_orm::{ConnectionTrait, Database, TransactionTrait};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -321,6 +322,47 @@ async fn a_refused_upload_gets_its_answer() {
     assert!(answer.starts_with("HTTP/1.1 413 ") && answer.contains("upload_too_large"), "{answer}");
 }
 
+/// Uploads `start` and 4 MiB more of a body that never ends: only a limit can refuse it.
+async fn refused_before_its_end(start: &str) {
+    let app = started(|_| {}).await;
+    create(&app, "s").await;
+    let mut s = raw_upload(&app, 100 << 20).await;
+    s.write_all(start.as_bytes()).await.unwrap();
+    for _ in 0..64 {
+        s.write_all(&[b'x'; 64 << 10]).await.unwrap();
+    }
+    let mut answer = String::new();
+    let read = tokio::time::timeout(Duration::from_secs(60), s.read_to_string(&mut answer)).await;
+    read.expect("no answer: the body is being held in memory").unwrap();
+    assert!(answer.starts_with("HTTP/1.1 500 ") && answer.contains("internal_error"), "{answer}");
+    eventually("nothing is left behind", || stored(&app, 1).is_empty()).await;
+}
+
+#[tokio::test]
+async fn endless_part_headers_are_refused() {
+    refused_before_its_end("--XX\r\nContent-Disposition: form-data; name=\"").await;
+    // Also after a part.
+    refused_before_its_end(&format!("{}ok\r\n--XX\r\nX: ", part("file:a"))).await;
+}
+
+#[tokio::test]
+async fn an_upload_without_boundary_is_refused() {
+    refused_before_its_end("no boundary").await;
+}
+
+#[tokio::test]
+async fn a_large_ignored_part_does_not_stop_an_upload() {
+    let app = started(|_| {}).await;
+    create(&app, "s").await;
+    let mut body = vec![Ok::<_, std::io::Error>(part("other").into_bytes())];
+    body.extend((0..64).map(|_| Ok(vec![b'x'; 64 << 10])));
+    body.push(Ok(format!("\r\n{}ok\r\n--XX--\r\n", part("file:index.html")).into()));
+    let r = app.client.post(format!("{}/api/sites/1/deployments", app.base));
+    let r = r.header(CONTENT_TYPE, FORM).header("X-Dockfly-Upload", "1").body(Body::wrap_stream(stream::iter(body)));
+    assert_eq!(r.send().await.unwrap().status(), 201);
+    assert_eq!(get(&app.state.config.static_addr, "s.test", "/").await.1, "ok");
+}
+
 #[tokio::test]
 async fn dropped_upload_leaves_nothing_behind() {
     let app = started(|_| {}).await;
@@ -434,6 +476,70 @@ async fn a_client_that_leaves_does_not_stop_a_deletion_halfway() {
     assert!(site_dir(&app, 1).exists());
     drop(lock);
     eventually("the files are deleted", || !site_dir(&app, 1).exists()).await;
+}
+
+/// Sends a change whose client leaves while the database is saving it, until it gets saved.
+async fn leave_while_saving(app: &TestApp, m: Method, path: &str, body: Value, saved: impl AsyncFn() -> bool) {
+    let db = Database::connect(format!("sqlite://{}", app.dir.path().join("dockfly.db").display())).await.unwrap();
+    // Again if the machine was so slow that the client left before the request got going.
+    for _ in 0..20 {
+        // Another writer: the server's own write waits for it.
+        let writer = db.begin().await.unwrap();
+        writer.execute_unprepared("UPDATE settings SET value = value").await.unwrap();
+        let request = app.client.request(m.clone(), format!("{}{path}", app.base)).json(&body).send();
+        let request = tokio::spawn(request);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!request.is_finished(), "the request should be waiting to save");
+        request.abort();
+        let _ = request.await;
+        tokio::time::sleep(Duration::from_millis(300)).await; // for the server to notice
+        writer.rollback().await.unwrap();
+        for _ in 0..50 {
+            if saved().await {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    panic!("the change was never saved");
+}
+
+#[tokio::test]
+async fn a_site_edit_is_applied_after_its_client_leaves() {
+    let app = started(|_| {}).await;
+    create(&app, "s").await;
+    let edit = json!({"name": "s", "domains": ["new.test"]});
+    let st = &app.state;
+    leave_while_saving(&app, Method::PUT, "/api/sites/1", edit, async || st.store.get_site(1).await.unwrap().unwrap().domains == ["new.test"]).await;
+    eventually("the new domain is routed", || st.shared.table.load().web.iter().any(|r| r.hosts == ["new.test"])).await;
+}
+
+#[tokio::test]
+async fn an_activation_is_applied_after_its_client_leaves() {
+    let app = started(|_| {}).await;
+    create(&app, "s").await;
+    upload_index(&app, 1, "v1").await;
+    upload_index(&app, 1, "v2").await;
+    let st = &app.state;
+    let active = async || st.store.get_site(1).await.unwrap().unwrap().active_deployment_id == Some(1);
+    leave_while_saving(&app, Method::POST, "/api/sites/1/deployments/1/activate", json!({}), active).await;
+    let start = Instant::now();
+    while get(&st.config.static_addr, "s.test", "/").await.1 != "v1" {
+        assert!(start.elapsed() < Duration::from_secs(60), "the activation was never applied");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_proxy_host_edit_is_applied_after_its_client_leaves() {
+    let app = started(|_| {}).await;
+    let host = |port: u16| json!({"domains": ["h.test"], "target_type": "external", "forward_host": "10.0.0.1", "forward_port": port});
+    assert_eq!(send(&app, Method::POST, "/api/proxy-hosts", host(80)).await.0, 201);
+    let st = &app.state;
+    let saved = async || st.store.get_proxy_host(1).await.unwrap().unwrap().forward_port == 81;
+    leave_while_saving(&app, Method::PUT, "/api/proxy-hosts/1", host(81), saved).await;
+    let applied = || st.shared.table.load().web.iter().any(|r| r.name == "ph-1" && r.upstream.as_ref().unwrap().port == 81);
+    eventually("the new port is routed", applied).await;
 }
 
 #[tokio::test]

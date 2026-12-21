@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use sea_orm::DbErr;
 
 use super::{AppState, previews, sites};
 use crate::builder::{self, Hooks};
@@ -27,15 +28,12 @@ impl Hooks for AppState {
         {
             self.apply().await?;
             let deps = self.store.preview_deployments(site_id, &dep.preview).await.unwrap_or_default();
-            self.prune(deps.into_iter().skip(KEEP_PREVIEW_DEPLOYMENTS), None).await;
+            self.prune(deps.into_iter().skip(KEEP_PREVIEW_DEPLOYMENTS)).await;
             return Ok(());
         }
         sites::activate(self, site_id, deployment_id).await?;
-        // Without knowing which one is active, nothing can be deleted safely.
-        if let Ok(Some(site)) = self.store.get_site(site_id).await {
-            let deps = self.store.list_deployments(site_id).await.unwrap_or_default();
-            self.prune(deps.into_iter().skip(KEEP_DEPLOYMENTS), site.active_deployment_id).await;
-        }
+        let deps = self.store.list_deployments(site_id).await.unwrap_or_default();
+        self.prune(deps.into_iter().skip(KEEP_DEPLOYMENTS)).await;
         Ok(())
     }
 
@@ -48,11 +46,12 @@ impl Hooks for AppState {
 }
 
 impl AppState {
-    /// Deletes old deployments, except the active one. A failure doesn't undo the publication.
-    async fn prune(&self, old: impl Iterator<Item = store::Deployment>, active: Option<i64>) {
-        for d in old.filter(|d| Some(d.id) != active) {
+    /// Deletes old deployments. A failure doesn't undo the publication.
+    async fn prune(&self, old: impl Iterator<Item = store::Deployment>) {
+        for d in old {
             match self.store.delete_deployment(d.site_id, d.id).await {
                 Ok(()) => sites::remove_files(self, d.site_id, d.id).await,
+                Err(DbErr::RecordNotFound(_)) => {} // the active one: the store keeps it
                 Err(e) => tracing::error!(deployment = d.id, "removing an old deployment: {e}"),
             }
         }

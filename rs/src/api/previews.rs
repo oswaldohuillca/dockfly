@@ -10,8 +10,9 @@ use sea_orm::DbErr;
 use serde_json::{Value, json};
 
 use super::errors::{ApiError, internal};
-use super::sites::{load_site, remove_files, to_the_end};
-use super::{AppState, proxy_hosts};
+use super::sites::{load_site, remove_files};
+use super::proxy_hosts::apply;
+use super::AppState;
 use crate::routing::preview_host;
 use crate::store::{Build, SETTING_PREVIEW_DOMAIN, SETTING_PUBLIC_URL, Site};
 
@@ -70,23 +71,18 @@ pub async fn status_url(st: &AppState, site: &Site, build: &Build, deployment_id
     }
 }
 
-/// Deletes every deployment of a preview and stops serving it. Runs in its own task: files
-/// whose row is gone would never be deleted.
+/// Deletes every deployment of a preview and stops serving it.
 pub async fn remove_preview(st: &AppState, site_id: i64, preview: &str) -> Result<(), ApiError> {
-    let (st, preview) = (st.clone(), preview.to_string());
-    to_the_end(async move {
-        let deps = st.store.preview_deployments(site_id, &preview).await.map_err(internal)?;
-        for d in &deps {
-            st.store.delete_deployment(site_id, d.id).await.map_err(internal)?;
-        }
-        // Stop serving it first, and only then delete the files.
-        proxy_hosts::apply(&st).await?;
-        for d in &deps {
-            remove_files(&st, site_id, d.id).await;
-        }
-        Ok(())
-    })
-    .await
+    let deps = st.store.preview_deployments(site_id, preview).await.map_err(internal)?;
+    for d in &deps {
+        st.store.delete_deployment(site_id, d.id).await.map_err(internal)?;
+    }
+    // Stop serving it first, and only then delete the files.
+    apply(st).await?;
+    for d in &deps {
+        remove_files(st, site_id, d.id).await;
+    }
+    Ok(())
 }
 
 async fn list(State(st): State<AppState>, Path(id): Path<String>) -> Result<Json<Vec<Value>>, ApiError> {
