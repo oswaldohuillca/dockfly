@@ -21,6 +21,10 @@ public_url=https://dockfly.example.com
 main_sha=0123456789abcdef0123456789abcdef01234567
 feature_sha=89abcdef0123456789abcdef0123456789abcdef
 
+for port in 18082 18098 18190; do
+  if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then echo "port $port is already in use; stop what listens there and rerun" >&2; exit 1; fi
+done
+
 rm -rf "$work"
 cp -r "$here/go-v0.9.0-proxy" "$work"
 
@@ -205,7 +209,7 @@ Deployment IDs are global: docs $docs_dep1 and $docs_dep2, app $app_dep, then bl
 |---|---|---|
 | $gh_conn | GitHub token \`fixture-gh-token\` | fixture-user |
 | $app_conn | GitHub App installation 777 (organization) | fixture-org |
-| $gl_conn | GitLab OAuth, access \`fixture-gl-access\`, refresh \`fixture-gl-refresh\`, expired (\`created_at\` 1700000000) | fixture-gl-user |
+| $gl_conn | GitLab OAuth, access \`fixture-gl-access\`, refresh \`fixture-gl-refresh\`, \`token_expires_at\` already past (the fake answers \`created_at\` 1700000000) | fixture-gl-user |
 
 GitHub App (\`github_apps\` 1): app ID 4242, slug \`dockfly-fixture-app\`, client ID \`fixture-gh-client\`,
 client secret \`fixture-gh-client-secret\`, webhook secret \`fixture-gh-webhook-secret\`, private key =

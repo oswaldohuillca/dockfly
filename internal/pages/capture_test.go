@@ -7,8 +7,10 @@ package pages
 //	DOCKFLY_CAPTURE=1 go test ./internal/pages -run TestCapturePagesSpec
 //
 // It rewrites rs/tests/fixtures/pages-spec/ and the output is deterministic.
-// Content-Type for extensions outside Go's built-in table also depends on the
-// host's mime files (/etc/mime.types); those cases are flagged in cases.json.
+// Production runs Go in a scratch image with no mime tables, so the
+// Content-Type of a file whose extension is outside Go's built-in table (or
+// that has none) is the content sniff. The capture records that answer
+// whatever the host has in /etc/mime.types.
 
 import (
 	"encoding/base64"
@@ -17,7 +19,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -129,11 +133,14 @@ type specReq struct {
 }
 
 type specExpect struct {
-	Status   int               `json:"status"`
-	Headers  map[string]string `json:"headers"`
-	Body     string            `json:"body"`
-	BodyB64  string            `json:"body_base64,omitempty"`
-	HostDeps []string          `json:"host_dependent_headers,omitempty"`
+	Status  int               `json:"status"`
+	Headers map[string]string `json:"headers"`
+	Body    string            `json:"body"`
+	BodyB64 string            `json:"body_base64,omitempty"`
+	// Set only for a request with several ranges: Go answers multipart/byteranges
+	// and the Rust server deliberately answers the whole file with 200.
+	ContentTypePrefix string `json:"content_type_prefix,omitempty"`
+	RustDiffers       bool   `json:"rust_differs,omitempty"`
 }
 
 type specCase struct {
@@ -153,6 +160,9 @@ func TestCapturePagesSpec(t *testing.T) {
 		t.Skip("set DOCKFLY_CAPTURE=1 to record the static server's behavior")
 	}
 	out, err := filepath.Abs("../../rs/tests/fixtures/pages-spec")
+	if dir := os.Getenv("DOCKFLY_CAPTURE_OUT"); dir != "" {
+		out, err = filepath.Abs(dir)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -269,6 +279,7 @@ func TestCapturePagesSpec(t *testing.T) {
 	add("range-past-end-clamped", s, "/range.txt", "Range", "bytes=10-999")
 	add("range-unsatisfiable", s, "/range.txt", "Range", "bytes=100-200")
 	add("range-bad-unit", s, "/range.txt", "Range", "items=0-1")
+	add("range-multiple", s, "/range.txt", "Range", "bytes=0-1,4-5")
 	addM("HEAD", "head-range", s, "/range.txt")
 	reqs[len(reqs)-1].Request.Headers["Range"] = "bytes=0-3"
 
@@ -342,8 +353,12 @@ func TestCapturePagesSpec(t *testing.T) {
 			exp.BodyB64 = base64.StdEncoding.EncodeToString(body)
 		}
 		if resp.StatusCode == 200 || resp.StatusCode == 206 {
-			if ext := strings.ToLower(filepath.Ext(c.Request.Path)); !builtinExt[ext] && strings.HasPrefix(c.Name, "type ") {
-				exp.HostDeps = []string{"Content-Type"}
+			exp.Headers["Content-Type"] = tableLessType(srv, c, exp.Headers["Content-Type"])
+		}
+		if c.Name == "range-multiple" {
+			exp = specExpect{Status: resp.StatusCode, Headers: map[string]string{}, ContentTypePrefix: "multipart/byteranges", RustDiffers: true}
+			if !strings.HasPrefix(resp.Header.Get("Content-Type"), "multipart/byteranges") {
+				t.Fatalf("range-multiple: unexpected %d %q", resp.StatusCode, resp.Header.Get("Content-Type"))
 			}
 		}
 		c.Expect = exp
@@ -358,4 +373,35 @@ func TestCapturePagesSpec(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Logf("recorded %d cases", len(cases))
+}
+
+// tableLessType returns the Content-Type a host with no mime tables gives: for
+// a file outside Go's built-in table, the sniff of its first 512 bytes.
+func tableLessType(srv *Server, c specCase, got string) string {
+	route, ok := srv.lookup(c.Request.Host)
+	if !ok || route.Dir == "" {
+		return got
+	}
+	root, err := os.OpenRoot(route.Dir)
+	if err != nil {
+		return got
+	}
+	defer root.Close()
+	raw, _, _ := strings.Cut(c.Request.Path, "?")
+	u, err := url.PathUnescape(raw)
+	if err != nil {
+		return got
+	}
+	name, status := resolve(root, path.Clean("/"+u), route.SPA)
+	if name == "" || status != http.StatusOK || builtinExt[strings.ToLower(path.Ext(name))] {
+		return got
+	}
+	f, err := root.Open(name)
+	if err != nil {
+		return got
+	}
+	defer f.Close()
+	buf := make([]byte, 512)
+	n, _ := io.ReadFull(f, buf)
+	return http.DetectContentType(buf[:n])
 }

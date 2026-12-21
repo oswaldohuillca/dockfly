@@ -1192,10 +1192,7 @@
           "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
           "X-Content-Type-Options": "nosniff"
         },
-        "body": "wOF2\u0000\u0001\u0000\u0000\u0000\u0000\u0000\u0010",
-        "host_dependent_headers": [
-          "Content-Type"
-        ]
+        "body": "wOF2\u0000\u0001\u0000\u0000\u0000\u0000\u0000\u0010"
       }
     },
     {
@@ -1239,10 +1236,7 @@
           "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
           "X-Content-Type-Options": "nosniff"
         },
-        "body": "plain notes\n",
-        "host_dependent_headers": [
-          "Content-Type"
-        ]
+        "body": "plain notes\n"
       }
     },
     {
@@ -1286,10 +1280,7 @@
           "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
           "X-Content-Type-Options": "nosniff"
         },
-        "body": "{\"name\":\"x\"}\n",
-        "host_dependent_headers": [
-          "Content-Type"
-        ]
+        "body": "{\"name\":\"x\"}\n"
       }
     },
     {
@@ -1311,10 +1302,7 @@
           "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
           "X-Content-Type-Options": "nosniff"
         },
-        "body": "unknown extension text\n",
-        "host_dependent_headers": [
-          "Content-Type"
-        ]
+        "body": "unknown extension text\n"
       }
     },
     {
@@ -1336,10 +1324,7 @@
           "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
           "X-Content-Type-Options": "nosniff"
         },
-        "body": "text without extension\n",
-        "host_dependent_headers": [
-          "Content-Type"
-        ]
+        "body": "text without extension\n"
       }
     },
     {
@@ -1362,10 +1347,7 @@
           "X-Content-Type-Options": "nosniff"
         },
         "body": "",
-        "body_base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ",
-        "host_dependent_headers": [
-          "Content-Type"
-        ]
+        "body_base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ"
       }
     },
     {
@@ -1387,10 +1369,7 @@
           "Last-Modified": "Thu, 02 Jan 2020 03:04:05 GMT",
           "X-Content-Type-Options": "nosniff"
         },
-        "body": "\u003c!DOCTYPE html\u003e\u003cp\u003esniffed\u003c/p\u003e\n",
-        "host_dependent_headers": [
-          "Content-Type"
-        ]
+        "body": "\u003c!DOCTYPE html\u003e\u003cp\u003esniffed\u003c/p\u003e\n"
       }
     },
     {
@@ -1557,6 +1536,24 @@
           "X-Content-Type-Options": "nosniff"
         },
         "body": "invalid range\n"
+      }
+    },
+    {
+      "name": "range-multiple",
+      "request": {
+        "method": "GET",
+        "host": "site.example.com",
+        "path": "/range.txt",
+        "headers": {
+          "Range": "bytes=0-1,4-5"
+        }
+      },
+      "expect": {
+        "status": 206,
+        "headers": {},
+        "body": "",
+        "content_type_prefix": "multipart/byteranges",
+        "rust_differs": true
       }
     },
     {

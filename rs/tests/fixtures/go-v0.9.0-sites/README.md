@@ -31,7 +31,7 @@ Deployment IDs are global: docs 1 and 2, app 3, then blog's 4 (production, activ
 |---|---|---|
 | 1 | GitHub token `fixture-gh-token` | fixture-user |
 | 2 | GitHub App installation 777 (organization) | fixture-org |
-| 3 | GitLab OAuth, access `fixture-gl-access`, refresh `fixture-gl-refresh`, expired (`created_at` 1700000000) | fixture-gl-user |
+| 3 | GitLab OAuth, access `fixture-gl-access`, refresh `fixture-gl-refresh`, `token_expires_at` already past (the fake answers `created_at` 1700000000) | fixture-gl-user |
 
 GitHub App (`github_apps` 1): app ID 4242, slug `dockfly-fixture-app`, client ID `fixture-gh-client`,
 client secret `fixture-gh-client-secret`, webhook secret `fixture-gh-webhook-secret`, private key =
