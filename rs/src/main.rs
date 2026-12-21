@@ -4,6 +4,9 @@ use anyhow::{Context, Result};
 use dockfly::acme::{AcmeIssuer, DnsFactory, directory_url};
 use dockfly::api::{self, AppState};
 use dockfly::config::Config;
+use dockfly::docker::client::hostname;
+use dockfly::docker::{Docker, SelfInfo};
+use dockfly::dockerproxy::Proxy;
 use dockfly::serve::{HEADER_TIMEOUT, SHUTDOWN_GRACE, raise_nofile_limit, serve};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio_util::sync::CancellationToken;
@@ -53,6 +56,8 @@ async fn run() -> Result<()> {
                 Err(e) => tracing::warn!(reason = %format!("{e:#}"), "builds will have unrestricted network access"),
             }
         }
+        ensure_network(docker, &state.config.docker_network).await;
+        start_compose_proxy(&state, docker, me.as_ref()).await;
         if let Some(me) = me {
             let _ = state.self_image.set(me.image);
         }
@@ -88,6 +93,20 @@ async fn run() -> Result<()> {
         tracing::warn!(also_in = %setup_file.display(), "fresh install: use the setup code {token} to create the administrator");
     }
     state.start_builds();
+    // `run` sets the hooks too; set here first, so the jobs never run without them.
+    let hooks: Arc<dyn dockfly::apps::Hooks> = Arc::new(state.clone());
+    state.apps.set_hooks(hooks.clone());
+    let mut loops = vec![
+        tokio::spawn(state.apps.clone().run(hooks)),
+        tokio::spawn(state.apps.clone().run_jobs()),
+    ];
+    if let Some(backups) = &state.db_backups {
+        // Before the API serves: a backup it starts must not be taken for an interrupted one.
+        if let Err(e) = state.store.fail_running_db_backups().await {
+            tracing::error!(error = %e, "checking interrupted backups");
+        }
+        loops.push(tokio::spawn(backups.clone().run()));
+    }
     let store = state.store.clone();
     let app = api::router(state.clone());
     tracing::info!(%listen, "dockfly listening");
@@ -126,16 +145,54 @@ async fn run() -> Result<()> {
             tracing::warn!("some builds were still running after {SHUTDOWN_GRACE:?}");
         }
     };
+    // The deploy queue, the scheduled jobs and the backups stop with the rest, as Go's context.
+    let background = async {
+        wait(stopped.clone()).await;
+        loops.iter().for_each(|l| l.abort());
+    };
     tokio::join!(
         serve(listener, app, wait(stopped.clone()), HEADER_TIMEOUT, SHUTDOWN_GRACE),
         sites,
         proxy,
         builds,
+        background,
     );
     // Checkpoints the WAL, like Go's deferred Close.
     store.db().clone().close().await.context("closing the database")?;
     tracing::info!("dockfly stopped");
     Ok(())
+}
+
+/// Creates Dockfly's network if it does not exist and connects Dockfly's own container to it: the
+/// proxy (which runs inside) reaches the apps by their name on that network.
+async fn ensure_network(docker: &Docker, network: &str) {
+    if network.is_empty() {
+        return;
+    }
+    match docker.ensure_self_network(network).await {
+        Err(error) => {
+            tracing::warn!(network, %error, "could not connect Dockfly to its network: the apps will not receive traffic")
+        }
+        Ok(true) => tracing::info!(network, "Dockfly connected to the apps network"),
+        Ok(false) => {}
+    }
+}
+
+/// Starts the Docker socket proxy with minimal permissions for the Compose helper (only if
+/// Dockfly runs in Docker: the helper reaches the proxy over a per-run internal network).
+async fn start_compose_proxy(state: &AppState, docker: &Docker, me: Option<&SelfInfo>) {
+    if !state.config.compose_proxy {
+        tracing::warn!("Docker proxy disabled: Compose apps have full access to Docker");
+        return;
+    }
+    let (Some(me), Some(host)) = (me, hostname()) else {
+        tracing::warn!("Dockfly is not running in Docker: Compose apps will have full access to Docker");
+        return;
+    };
+    let proxy = Proxy::new(docker.clone(), me.mounts.clone(), state.config.docker_network.clone());
+    state.apps.set_compose_proxy(Arc::new(proxy), host);
+    state.apps.cleanup_proxy_networks().await;
+    tracing::info!("Docker proxy for Compose active");
 }
 
 async fn shutdown() {

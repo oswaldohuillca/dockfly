@@ -27,11 +27,12 @@ use tokio::task::spawn_blocking;
 
 use super::access_lists::check_access_list;
 use super::auth_layer::{ADMIN, CurrentUser, effective_role};
+use super::docker::ensure_reachable;
 use super::domains::normalize_domains;
 use super::errors::{ApiError, internal};
 use super::json::null_default;
 use super::middleware::UPLOAD_HEADER;
-use super::proxy_hosts::{LocationInput, NO_DOCKER, OWNER_SITE, apply, check_domains, check_ssl, normalize_locations};
+use super::proxy_hosts::{LocationInput, OWNER_SITE, apply, check_domains, check_ssl, normalize_locations};
 use super::repo_hooks::{lock_link, remove_webhook, site_hook};
 use super::users::path_id;
 use super::{AppState, JsonBody, collection};
@@ -471,10 +472,14 @@ fn save_error(e: DbErr) -> ApiError {
     }
 }
 
-/// Applies the configuration. As in Go, a container that may not be reachable is only logged.
+/// Makes sure the proxy can reach the containers of the site's locations, then applies the
+/// configuration. As in Go, a failure doesn't stop the save (the container may not exist yet): it
+/// is only logged.
 async fn after_change(st: &AppState, site: Site, status: StatusCode) -> Result<(StatusCode, Json<Site>), ApiError> {
     for l in site.locations.iter().filter(|l| l.target_type == TARGET_DOCKER) {
-        tracing::warn!(site = %site.name, path = %l.path, "site location without network: {NO_DOCKER}");
+        if let Err(error) = ensure_reachable(st, &l.forward_host).await {
+            tracing::warn!(site = %site.name, path = %l.path, %error, "site location without network");
+        }
     }
     apply(st).await?;
     Ok((status, Json(site)))

@@ -79,14 +79,22 @@ fn save_error(e: DbErr, s: &Stream) -> ApiError {
     }
 }
 
-/// `GET /api/streams`. `published` is unknown (`null`) without Docker.
+/// `GET /api/streams`. `published` tells whether the port is published on Dockfly's container;
+/// unknown (`null`) without Docker or outside a container.
 pub async fn list(State(st): State<AppState>) -> Result<Json<Vec<Value>>, ApiError> {
     let list = st.store.list_streams().await.map_err(internal)?;
+    let published = match &st.docker {
+        Some(d) => d.self_published_ports().await,
+        None => None,
+    };
     let out = list
         .iter()
         .map(|s| {
             let mut v = serde_json::to_value(s).expect("stream serializes");
-            v["published"] = Value::Null;
+            v["published"] = match &published {
+                Some(p) => Value::Bool(p.contains(&format!("{}/{}", s.listen_port, s.protocol))),
+                None => Value::Null,
+            };
             v
         })
         .collect();
