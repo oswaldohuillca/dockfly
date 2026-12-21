@@ -58,6 +58,14 @@ fn a_taken_panel_port_stops_the_process_before_the_proxy_starts() {
         // Taken too: starting the proxy would report it.
         .env("DOCKFLY_HTTP_ADDR", http.local_addr().unwrap().to_string())
         .env("DOCKFLY_HTTPS_ADDR", "127.0.0.1:0")
+        // Never the machine's Docker, unless DOCKFLY_DOCKER_TESTS=1.
+        .env(
+            "DOCKFLY_DOCKER_SOCKET",
+            match std::env::var("DOCKFLY_DOCKER_TESTS").as_deref() {
+                Ok("1") => "/var/run/docker.sock".into(),
+                _ => dir.path().join("no-docker.sock").display().to_string(),
+            },
+        )
         .output()
         .unwrap();
     let log = String::from_utf8_lossy(&out.stdout);

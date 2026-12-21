@@ -266,6 +266,7 @@ impl Binary {
             .env_clear()
             .env("DOCKFLY_DATA_DIR", data)
             .env("DOCKFLY_LISTEN", "127.0.0.1:0")
+            .env("DOCKFLY_DOCKER_SOCKET", common::docker_socket(data))
             .envs(env.iter().copied())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -344,7 +345,12 @@ async fn sites_answer_while_the_proxy_drains() {
     // An upstream that takes the request and never answers.
     let slow = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let config = Config { data_dir: dir.path().into(), database_path: dir.path().join("dockfly.db"), ..Default::default() };
+    let config = Config {
+        data_dir: dir.path().into(),
+        database_path: dir.path().join("dockfly.db"),
+        docker_socket: common::docker_socket(dir.path()),
+        ..Default::default()
+    };
     let st = AppState::open(config).await.unwrap();
     let mut web = site("web");
     st.store.create_site(&mut web).await.unwrap();

@@ -4,9 +4,17 @@
 //!
 //! - Images must exist to create a container: `add_image`, a pull or a build adds them. Pulling or
 //!   building a reference that contains `fail` ends with an `{"error"}` line.
-//! - `wait` answers at once with `set_exit_code`'s code, which exec inspections also report.
+//! - `wait` answers at once with `set_exit_code`'s code (or the container's, see `set_state`),
+//!   which exec inspections also report.
+//! - `set_state` sets what a container's inspection reports (OOM kill, start time, health,
+//!   restarting, exit code); `fail_start` makes its starts fail with Docker's 500.
 //! - Logs, and the output of every exec, are `set_exec_output`'s bytes (multiplexed frames: see
-//!   `frame`). An exec with stdin reads it to the end first; `exec_stdin` returns what it got.
+//!   `frame`). An exec with stdin reads it to the end first, or after the output with
+//!   `exec_output_before_stdin`; `exec_stdin` returns what it got. A followed log stream stays open
+//!   while the container runs; `hold_streams` keeps every log and exec stream open after its output
+//!   until `release_streams`.
+//! - It refuses what Docker refuses, with its texts: removing a network with containers on it
+//!   (403), a volume a container mounts or an image a container was created from (409).
 //! - `stall(suffix)` holds forever every request whose path ends with `suffix` (after recording it).
 //! - `set_self` plays Dockfly's own container, found by the hostname.
 #![allow(dead_code)]
@@ -14,6 +22,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
@@ -22,6 +31,7 @@ use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use dockfly::docker::SelfInfo;
 use dockfly::docker::client::hostname;
+use futures_util::{StreamExt, stream};
 use hyper_util::rt::TokioIo;
 use percent_encoding::percent_decode_str;
 use serde_json::{Value, json};
@@ -66,6 +76,22 @@ struct Ctr {
     archive: Vec<u8>,
 }
 
+/// What a container's inspection reports beyond running or not; set by name with `set_state`.
+#[derive(Clone, Debug, Default)]
+pub struct CtrState {
+    pub oom_killed: bool,
+    /// RFC 3339; default: a fixed time once started, Docker's zero time before.
+    pub started_at: Option<String>,
+    /// `starting`, `healthy` or `unhealthy`; no `Health` key when unset.
+    pub health: Option<String>,
+    pub restarting: bool,
+    /// Overrides `set_exit_code` for this container.
+    pub exit_code: Option<i64>,
+}
+
+/// Docker's zero time, the `StartedAt` of a container never started.
+pub const ZERO_TIME: &str = "0001-01-01T00:00:00Z";
+
 #[derive(Default)]
 struct Net {
     internal: bool,
@@ -91,6 +117,13 @@ struct Inner {
     exec_output: Vec<u8>,
     stalls: Vec<String>,
     next: u64,
+    /// By container name.
+    states: HashMap<String, CtrState>,
+    /// By container name: the message its starts fail with.
+    start_errors: HashMap<String, String>,
+    /// Log and exec streams stay open after their output.
+    hold: bool,
+    exec_output_first: bool,
 }
 
 impl Inner {
@@ -112,6 +145,20 @@ impl Inner {
 }
 
 type Shared = Arc<Mutex<Inner>>;
+
+/// Until `release_streams`, and while `also` holds.
+async fn held(fake: &Shared, also: impl Fn(&mut Inner) -> bool) {
+    loop {
+        let held = {
+            let mut inner = fake.lock().unwrap();
+            inner.hold || also(&mut *inner)
+        };
+        if !held {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
 
 pub struct FakeDocker {
     dir: tempfile::TempDir,
@@ -156,6 +203,34 @@ impl FakeDocker {
 
     pub fn set_exec_output(&self, multiplexed: Vec<u8>) {
         self.inner.lock().unwrap().exec_output = multiplexed;
+    }
+
+    /// What `name`'s inspection reports; the container may not exist yet.
+    pub fn set_state(&self, name: &str, state: CtrState) {
+        self.inner.lock().unwrap().states.insert(name.into(), state);
+    }
+
+    /// Starting `name` fails with a 500 and `message` (as Docker when the process cannot run).
+    pub fn fail_start(&self, name: &str, message: &str) {
+        self.inner.lock().unwrap().start_errors.insert(name.into(), message.into());
+    }
+
+    pub fn allow_start(&self, name: &str) {
+        self.inner.lock().unwrap().start_errors.remove(name);
+    }
+
+    /// Log and exec streams send their output and then stay open, until `release_streams`.
+    pub fn hold_streams(&self) {
+        self.inner.lock().unwrap().hold = true;
+    }
+
+    pub fn release_streams(&self) {
+        self.inner.lock().unwrap().hold = false;
+    }
+
+    /// Execs send their output before reading their stdin to the end.
+    pub fn exec_output_before_stdin(&self) {
+        self.inner.lock().unwrap().exec_output_first = true;
     }
 
     /// What the execs with stdin received, in order.
@@ -253,10 +328,6 @@ fn json_lines(lines: &[Value]) -> Response {
     ([(header::CONTENT_TYPE, "application/json")], body).into_response()
 }
 
-fn multiplexed(body: Vec<u8>) -> Response {
-    ([(header::CONTENT_TYPE, "application/vnd.docker.multiplexed-stream")], body).into_response()
-}
-
 fn param(query: &str, key: &str) -> Option<String> {
     url::form_urlencoded::parse(query.as_bytes()).find(|(k, _)| k == key).map(|(_, v)| v.into_owned())
 }
@@ -290,23 +361,32 @@ fn state(c: &Ctr) -> &'static str {
     }
 }
 
-fn inspect(c: &Ctr, exit_code: i64) -> Value {
+fn inspect(c: &Ctr, exit_code: i64, st: &CtrState) -> Value {
     let networks: serde_json::Map<String, Value> =
         c.networks.iter().map(|(n, ip)| (n.clone(), json!({"IPAddress": ip, "NetworkID": n}))).collect();
     let ports: serde_json::Map<String, Value> =
         c.published.iter().map(|p| (p.clone(), json!([{"HostIp": "", "HostPort": p.split('/').next()}]))).collect();
+    let started_at = match (&st.started_at, c.running) {
+        (Some(t), _) => t.as_str(),
+        (None, None) => ZERO_TIME,
+        (None, Some(_)) => "2026-12-21T10:00:00.123456789Z",
+    };
+    let mut state = json!({
+        "Status": if st.restarting { "restarting" } else { state(c) },
+        "Running": c.running == Some(true) || st.restarting,
+        "Restarting": st.restarting,
+        "OOMKilled": st.oom_killed,
+        "ExitCode": if c.running == Some(false) || st.restarting { st.exit_code.unwrap_or(exit_code) } else { 0 },
+        "StartedAt": started_at,
+    });
+    if let Some(health) = &st.health {
+        state["Health"] = json!({"Status": health, "FailingStreak": 0, "Log": []});
+    }
     json!({
         "Id": c.id,
         "Name": format!("/{}", c.name),
         "Image": "sha256:0",
-        "State": {
-            "Status": state(c),
-            "Running": c.running == Some(true),
-            "Restarting": false,
-            "OOMKilled": false,
-            "ExitCode": if c.running == Some(false) { exit_code } else { 0 },
-            "StartedAt": "2026-12-21T10:00:00.123456789Z",
-        },
+        "State": state,
         "Config": {"Image": c.image, "Labels": c.labels, "Tty": false},
         "HostConfig": {"PortBindings": ports},
         "Mounts": c.mounts.iter().map(|m| json!({"Type": "volume", "Source": m, "Destination": "/x"})).collect::<Vec<_>>(),
@@ -386,18 +466,32 @@ async fn handle(State(fake): State<Shared>, mut req: Request) -> Response {
             let id = inner.id();
             let networks = nets.into_iter().map(|n| (n, inner.ip())).collect();
             let name = if name.is_empty() { format!("random_{}", &id[60..]) } else { name };
-            inner.containers.push(Ctr { id: id.clone(), name, image, labels: labels(&json_body["Labels"]), networks, ..Default::default() });
+            // The volumes it mounts and the bind sources, as `Mounts[].Source` reports them.
+            let host = &json_body["HostConfig"];
+            let mut mounts: Vec<String> = host["Mounts"].as_array().into_iter().flatten().filter_map(|m| m["Source"].as_str()).map(String::from).collect();
+            mounts.extend(host["Binds"].as_array().into_iter().flatten().filter_map(|b| b.as_str()?.split(':').next()).map(String::from));
+            let labels = labels(&json_body["Labels"]);
+            inner.containers.push(Ctr { id: id.clone(), name, image, labels, networks, mounts, ..Default::default() });
             created(json!({"Id": id, "Warnings": []}))
         }
-        ("GET", ["containers", key, "json"]) => match inner.find(key) {
-            Some(c) => ok(inspect(c, exit_code)),
-            None => error(StatusCode::NOT_FOUND, format!("No such container: {key}")),
-        },
+        ("GET", ["containers", key, "json"]) => {
+            let Some(c) = inner.find(key).cloned() else { return error(StatusCode::NOT_FOUND, format!("No such container: {key}")) };
+            let st = inner.states.get(&c.name).cloned().unwrap_or_default();
+            ok(inspect(&c, exit_code, &st))
+        }
         ("POST", ["containers", key, action @ ("start" | "stop" | "restart" | "update" | "wait")]) => {
-            let Some(c) = inner.find(key) else { return error(StatusCode::NOT_FOUND, format!("No such container: {key}")) };
+            let Some(name) = inner.find(key).map(|c| c.name.clone()) else {
+                return error(StatusCode::NOT_FOUND, format!("No such container: {key}"));
+            };
+            let start_error = inner.start_errors.get(&name).cloned();
+            let exit_code = inner.states.get(&name).and_then(|s| s.exit_code).unwrap_or(exit_code);
+            let c = inner.find(key).expect("found above");
             match *action {
                 "start" if c.running == Some(true) => StatusCode::NOT_MODIFIED.into_response(),
                 "stop" if c.running != Some(true) => StatusCode::NOT_MODIFIED.into_response(),
+                "start" | "restart" if start_error.is_some() => {
+                    error(StatusCode::INTERNAL_SERVER_ERROR, start_error.unwrap_or_default())
+                }
                 "start" | "restart" => {
                     c.running = Some(true);
                     no_content()
@@ -413,10 +507,20 @@ async fn handle(State(fake): State<Shared>, mut req: Request) -> Response {
                 }
             }
         }
-        ("GET", ["containers", key, "logs"]) => match inner.find(key).is_some() {
-            true => multiplexed(inner.exec_output.clone()),
-            false => error(StatusCode::NOT_FOUND, format!("No such container: {key}")),
-        },
+        ("GET", ["containers", key, "logs"]) => {
+            let Some(name) = inner.find(key).map(|c| c.name.clone()) else {
+                return error(StatusCode::NOT_FOUND, format!("No such container: {key}"));
+            };
+            let follow = matches!(param(&query, "follow").as_deref(), Some("1" | "true"));
+            let (output, fake) = (inner.exec_output.clone(), fake.clone());
+            // The output, then an empty chunk once nothing holds the stream open.
+            let rest = async move {
+                held(&fake, |inner| follow && inner.find(&name).is_some_and(|c| c.running == Some(true))).await;
+                Ok::<_, std::io::Error>(Vec::new())
+            };
+            let body = stream::once(async move { Ok::<_, std::io::Error>(output) }).chain(stream::once(rest));
+            ([(header::CONTENT_TYPE, "application/vnd.docker.multiplexed-stream")], Body::from_stream(body)).into_response()
+        }
         ("GET", ["containers", key, "stats"]) => match inner.find(key).is_some() {
             true => ok(json!({
                 "cpu_stats": {"cpu_usage": {"total_usage": 600}, "system_cpu_usage": 3000, "online_cpus": 4},
@@ -458,10 +562,14 @@ async fn handle(State(fake): State<Shared>, mut req: Request) -> Response {
             let Some(attach_stdin) = inner.execs.get(*id).map(|e| e.attach_stdin) else {
                 return error(StatusCode::NOT_FOUND, format!("No such exec instance: {id}"));
             };
-            let (output, id, fake) = (inner.exec_output.clone(), id.to_string(), fake.clone());
+            let (output, id, fake, first) = (inner.exec_output.clone(), id.to_string(), fake.clone(), inner.exec_output_first);
             tokio::spawn(async move {
                 let Ok(upgraded) = upgrade.await else { return };
                 let mut io = TokioIo::new(upgraded);
+                if first {
+                    let _ = io.write_all(&output).await;
+                    let _ = io.flush().await;
+                }
                 if attach_stdin {
                     let mut stdin = Vec::new();
                     let _ = io.read_to_end(&mut stdin).await;
@@ -469,7 +577,11 @@ async fn handle(State(fake): State<Shared>, mut req: Request) -> Response {
                         e.stdin = stdin;
                     }
                 }
-                let _ = io.write_all(&output).await;
+                if !first {
+                    let _ = io.write_all(&output).await;
+                    let _ = io.flush().await;
+                }
+                held(&fake, |_| false).await;
                 let _ = io.shutdown().await;
             });
             Response::builder()
@@ -513,10 +625,18 @@ async fn handle(State(fake): State<Shared>, mut req: Request) -> Response {
         }
         ("DELETE", ["images", ..]) => {
             let reference = path.trim_start_matches("/images/");
-            match inner.images.remove(reference) {
-                true => ok(json!([{"Untagged": reference}])),
-                false => error(StatusCode::NOT_FOUND, format!("No such image: {reference}")),
+            if !inner.images.contains(reference) {
+                return error(StatusCode::NOT_FOUND, format!("No such image: {reference}"));
             }
+            if let Some(c) = inner.containers.iter().find(|c| c.image == reference) {
+                let short: String = c.id.chars().take(12).collect();
+                return error(
+                    StatusCode::CONFLICT,
+                    format!("conflict: unable to remove repository reference \"{reference}\" (must force) - container {short} is using its referenced image 0"),
+                );
+            }
+            inner.images.remove(reference);
+            ok(json!([{"Untagged": reference}]))
         }
         ("POST", ["build"]) => {
             let tag = param(&query, "t").unwrap_or_default();
@@ -570,10 +690,17 @@ async fn handle(State(fake): State<Shared>, mut req: Request) -> Response {
                 (_, false) => error(StatusCode::FORBIDDEN, format!("container {key} is not connected to network {net}")),
             }
         }
-        ("DELETE", ["networks", net]) => match inner.networks.remove(*net) {
-            Some(_) => no_content(),
-            None => error(StatusCode::NOT_FOUND, format!("network {net} not found")),
-        },
+        ("DELETE", ["networks", net]) => {
+            if !inner.networks.contains_key(*net) {
+                return error(StatusCode::NOT_FOUND, format!("network {net} not found"));
+            }
+            if inner.containers.iter().any(|c| c.networks.contains_key(*net)) {
+                // The network's ID is its name here.
+                return error(StatusCode::FORBIDDEN, format!("error while removing network: network {net} id {net} has active endpoints"));
+            }
+            inner.networks.remove(*net);
+            no_content()
+        }
 
         // Volumes.
         ("POST", ["volumes", "create"]) => {
@@ -586,10 +713,17 @@ async fn handle(State(fake): State<Shared>, mut req: Request) -> Response {
             Some(labels) => ok(volume(name, labels)),
             None => error(StatusCode::NOT_FOUND, format!("get {name}: no such volume")),
         },
-        ("DELETE", ["volumes", name]) => match inner.volumes.remove(*name) {
-            Some(_) => no_content(),
-            None => error(StatusCode::NOT_FOUND, format!("get {name}: no such volume")),
-        },
+        ("DELETE", ["volumes", name]) => {
+            if !inner.volumes.contains_key(*name) {
+                return error(StatusCode::NOT_FOUND, format!("get {name}: no such volume"));
+            }
+            let users: Vec<String> = inner.containers.iter().filter(|c| c.mounts.iter().any(|m| m == name)).map(|c| c.id.clone()).collect();
+            if !users.is_empty() {
+                return error(StatusCode::CONFLICT, format!("remove {name}: volume is in use - [{}]", users.join(", ")));
+            }
+            inner.volumes.remove(*name);
+            no_content()
+        }
 
         _ => error(StatusCode::NOT_FOUND, "page not found"),
     }

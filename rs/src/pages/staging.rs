@@ -27,7 +27,7 @@ impl fmt::Display for StagingError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             StagingError::Invalid(m) => f.write_str(m),
-            StagingError::Io(e) => e.fmt(f),
+            StagingError::Io(e) => fmt::Display::fmt(e, f),
         }
     }
 }

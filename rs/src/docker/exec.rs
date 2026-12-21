@@ -109,7 +109,9 @@ impl Docker {
                 },
             }
         };
-        drained?;
+        // Go's order: cancellation, then input cut short, then the output's error. Cancelling is
+        // dropping this future, so it never reaches here; bollard's timeout covers only the
+        // response head, which `start_exec` already returned.
         if !fed {
             match feed.now_or_never() {
                 Some(Ok(())) => {}
@@ -117,6 +119,7 @@ impl Docker {
                 None => return Err(cut_short(std::io::Error::other("the command ended before reading all of it"))),
             }
         }
+        drained?;
         Ok(self.short.inspect_exec(&id).await?.exit_code.unwrap_or(0))
     }
 

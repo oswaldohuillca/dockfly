@@ -47,7 +47,7 @@ impl fmt::Display for Error {
         match self {
             Error::Api { status, message } => write!(f, "docker: {status} {message}"),
             Error::Other(message) => f.write_str(message),
-            Error::Client(e) => e.fmt(f),
+            Error::Client(e) => fmt::Display::fmt(e, f),
         }
     }
 }

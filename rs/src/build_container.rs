@@ -1,7 +1,10 @@
 //! Site builds in Docker containers: phase 3's `ContainerBuild` (Go's `buildInContainer`,
 //! `cache.go`). Skeleton: filled by the container builds task.
 
+use std::sync::Arc;
+
 use anyhow::bail;
+use arc_swap::ArcSwap;
 use async_trait::async_trait;
 
 use crate::builder::{ContainerBuild, ContainerJob};
@@ -21,13 +24,25 @@ pub struct BuildLimits {
 pub struct DockerBuild {
     #[allow(dead_code)] // used by the container builds task
     docker: Docker,
-    #[allow(dead_code)]
-    limits: BuildLimits,
+    /// Swappable: the egress proxy is set at startup, after the state is open.
+    limits: ArcSwap<BuildLimits>,
 }
 
 impl DockerBuild {
     pub fn new(docker: Docker, limits: BuildLimits) -> DockerBuild {
-        DockerBuild { docker, limits }
+        DockerBuild { docker, limits: ArcSwap::from_pointee(limits) }
+    }
+
+    /// The current limits and network.
+    pub fn limits(&self) -> Arc<BuildLimits> {
+        self.limits.load_full()
+    }
+
+    /// Sends the builds through the egress proxy at `proxy`, on `network`.
+    pub fn set_egress(&self, network: &str, proxy: String) {
+        let mut limits = BuildLimits::clone(&self.limits.load());
+        (limits.network, limits.egress_proxy) = (Some(network.to_owned()), Some(proxy));
+        self.limits.store(Arc::new(limits));
     }
 }
 

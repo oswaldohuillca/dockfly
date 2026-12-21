@@ -5,11 +5,12 @@ mod common;
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
-use common::fake_docker::{self, FakeDocker, frame};
+use common::fake_docker::{self, CtrState, FakeDocker, frame};
 use dockfly::docker::{AppSpec, ContainerSpec, ContainerUsage, Docker, SelfInfo};
-use futures_util::{TryStreamExt, stream};
+use futures_util::{StreamExt, TryStreamExt, stream};
 use hyper::body::Bytes;
 use serde_json::json;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 async fn connect() -> (FakeDocker, Docker) {
     let fake = fake_docker::start().await;
@@ -280,4 +281,133 @@ async fn labels_volumes_and_self() {
     let json = serde_json::to_value(&list[1]).unwrap();
     assert_eq!(json["ports"], json!(null), "Go marshals no ports as null");
     assert_eq!(json["self"], json!(false));
+}
+
+#[tokio::test]
+async fn inspect_states_and_failed_starts() {
+    let (fake, docker) = connect().await;
+    let id = container(&fake, &docker, "web").await;
+    let info = docker.inspect_container("web").await.unwrap();
+    assert_eq!((info.status.as_str(), info.started_at), ("created", None), "Docker's zero time is no start");
+
+    fake.fail_start("web", "failed to create task for container: exec: \"nope\": executable file not found in $PATH");
+    let err = docker.start_container(&id).await.unwrap_err();
+    assert_eq!(err.status(), Some(500));
+    assert!(err.to_string().ends_with("executable file not found in $PATH"), "{err}");
+    assert!(!fake.is_running("web"));
+    fake.allow_start("web");
+    docker.start_container(&id).await.unwrap();
+
+    fake.set_state(
+        "web",
+        CtrState {
+            oom_killed: true,
+            started_at: Some("2026-12-21T11:00:00Z".into()),
+            health: Some("unhealthy".into()),
+            restarting: true,
+            exit_code: Some(137),
+        },
+    );
+    let info = docker.inspect_container(&id).await.unwrap();
+    assert!(info.oom_killed && info.restarting && info.running);
+    assert_eq!((info.status.as_str(), info.exit_code, info.health.as_str()), ("restarting", 137, "unhealthy"));
+    assert_eq!(info.started_at.unwrap().to_rfc3339(), "2026-12-21T11:00:00+00:00");
+    assert_eq!(docker.wait(&id).await.unwrap(), 137);
+}
+
+#[tokio::test]
+async fn refuses_what_docker_refuses() {
+    let (fake, docker) = connect().await;
+    fake.add_image("postgres:16");
+    docker.create_network("appnet").await.unwrap();
+    docker.create_volume("pgdata", HashMap::new()).await.unwrap();
+    let spec = ContainerSpec {
+        name: "db".into(),
+        image: "postgres:16".into(),
+        network: "appnet".into(),
+        volumes: BTreeMap::from([("pgdata".to_string(), "/var/lib/postgresql/data".to_string())]),
+        ..Default::default()
+    };
+    let id = docker.create_container(&spec).await.unwrap();
+
+    let err = docker.remove_network("appnet").await.unwrap_err();
+    assert_eq!(err.to_string(), "docker: 403 error while removing network: network appnet id appnet has active endpoints");
+    let err = docker.remove_volume("pgdata").await.unwrap_err();
+    assert_eq!(err.to_string(), format!("docker: 409 remove pgdata: volume is in use - [{id}]"));
+    let err = docker.remove_image("postgres:16").await.unwrap_err();
+    let expected = format!(
+        "docker: 409 conflict: unable to remove repository reference \"postgres:16\" (must force) - container {} is using its referenced image 0",
+        &id[..12]
+    );
+    assert_eq!(err.to_string(), expected);
+
+    docker.remove_container(&id).await.unwrap();
+    docker.remove_network("appnet").await.unwrap();
+    docker.remove_volume("pgdata").await.unwrap();
+    docker.remove_image("postgres:16").await.unwrap();
+    assert!(!fake.network_exists("appnet") && !fake.volume_exists("pgdata") && !fake.has_image("postgres:16"));
+
+    // An unknown restart policy gets Docker's refusal, without a request.
+    fake.add_image("postgres:16");
+    let before = fake.requests().len();
+    let spec = ContainerSpec { name: "x".into(), image: "postgres:16".into(), restart: "sometimes".into(), ..Default::default() };
+    let err = docker.create_container(&spec).await.unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "docker: 400 invalid restart policy: unknown policy 'sometimes'; use one of 'no', 'always', 'on-failure', or 'unless-stopped'"
+    );
+    assert_eq!(fake.requests().len(), before);
+}
+
+#[tokio::test]
+async fn followed_logs_stay_open_while_running() {
+    let (fake, docker) = connect().await;
+    let id = container(&fake, &docker, "api").await;
+    docker.start_container(&id).await.unwrap();
+    fake.set_exec_output(frame(1, b"line\n"));
+    let mut logs = Box::pin(docker.logs(&id));
+    assert_eq!(&logs.next().await.unwrap().unwrap()[..], b"line\n");
+    assert!(tokio::time::timeout(Duration::from_millis(200), logs.next()).await.is_err(), "open while it runs");
+    docker.stop_container(&id, Duration::from_secs(1)).await.unwrap();
+    assert!(collect(logs).await.is_empty());
+}
+
+#[tokio::test]
+async fn exec_streams_that_hold_or_answer_before_stdin() {
+    let (fake, docker) = connect().await;
+    let id = container(&fake, &docker, "db").await;
+    docker.start_container(&id).await.unwrap();
+    let cmd = ["psql".to_string()];
+
+    // Part of the output, then the stream holds until released.
+    fake.set_exec_output(frame(1, b"part"));
+    fake.hold_streams();
+    let (mut out, mut out_r) = tokio::io::duplex(64);
+    let mut stderr = Vec::new();
+    let run = docker.exec_stream("db", &cmd, None::<&[u8]>, &mut out, &mut stderr);
+    let check = async {
+        let mut got = [0u8; 4];
+        out_r.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"part");
+        fake.release_streams();
+    };
+    let (code, ()) = tokio::join!(run, check);
+    assert_eq!(code.unwrap(), 0);
+
+    // The output comes before stdin ends.
+    fake.set_exec_output(frame(1, b"ready\n"));
+    fake.exec_output_before_stdin();
+    let (mut feed, stdin) = tokio::io::duplex(64);
+    let (mut out, mut out_r) = tokio::io::duplex(64);
+    let run = docker.exec_stream("db", &cmd, Some(stdin), &mut out, &mut stderr);
+    let check = async move {
+        let mut got = [0u8; 6];
+        out_r.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"ready\n");
+        feed.write_all(b"input").await.unwrap();
+        drop(feed);
+    };
+    let (code, ()) = tokio::join!(run, check);
+    assert_eq!(code.unwrap(), 0);
+    assert_eq!(fake.exec_stdin(), [b"input".to_vec()]);
 }

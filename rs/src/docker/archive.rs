@@ -29,7 +29,7 @@ pub fn repack(gz: impl Read, w: impl Write, max: u64) -> io::Result<()> {
     let mut seen = HashSet::new();
     mkdir(&mut tw, &mut seen, b"workspace")?;
     let mut total = 0u64;
-    walk(gz, |rest, entry| {
+    walk(gz, true, |rest, entry| {
         total += entry.size();
         if total > max {
             return Err(io::Error::other(format!("the repository is larger than {} MiB", max >> 20)));
@@ -54,7 +54,7 @@ pub fn build_context(gz: impl Read, w: impl Write, root_dir: &str) -> io::Result
     let prefix = clean(root_dir.as_bytes());
     let mut tw = Builder::new(w);
     let mut total = 0u64;
-    walk(gz, |rest, entry| {
+    walk(gz, false, |rest, entry| {
         let Some(name) = under(&rest, &prefix) else { return Ok(()) };
         total += entry.size();
         if total > MAX_CONTEXT_BYTES {
@@ -75,7 +75,7 @@ pub fn project_archive(gz: impl Read, w: impl Write, root_dir: &str, compose_fil
     tw.append_data(&mut h, "project/", io::empty())?;
     let mut total = 0u64;
     let mut compose = Vec::new();
-    walk(gz, |rest, entry| {
+    walk(gz, false, |rest, entry| {
         let Some(name) = under(&rest, &prefix) else { return Ok(()) };
         if name == OVERRIDE_FILE.as_bytes() {
             return Ok(());
@@ -106,15 +106,19 @@ fn too_large() -> io::Error {
 
 /// Calls `f` with every regular file, folder and symlink of a repository `.tar.gz`, named without
 /// the root folder and cleaned as Go's `path.Clean` (no `..` is left). Hardlinks, devices and pax
-/// globals are skipped, as are entries outside the root folder.
-fn walk<R: Read>(gz: R, mut f: impl FnMut(Vec<u8>, &mut Entry<'_, MultiGzDecoder<R>>) -> io::Result<()>) -> io::Result<()> {
+/// globals are skipped, as are entries outside the root folder. With `prefix`, the archive's own
+/// errors start with `reading the code: ` (Go does it only for `repack`).
+fn walk<R: Read>(gz: R, prefix: bool, mut f: impl FnMut(Vec<u8>, &mut Entry<'_, MultiGzDecoder<R>>) -> io::Result<()>) -> io::Result<()> {
     let mut gz = MultiGzDecoder::new(gz);
     if gz.header().is_none()
         && let Err(e) = gz.read(&mut [0])
     {
         return Err(io::Error::new(e.kind(), format!("the downloaded code is not a .tar.gz: {e}")));
     }
-    let reading = |e: io::Error| io::Error::new(e.kind(), format!("reading the code: {e}"));
+    let reading = |e: io::Error| match prefix {
+        true => io::Error::new(e.kind(), format!("reading the code: {e}")),
+        false => e,
+    };
     let mut archive = Archive::new(gz);
     for entry in archive.entries().map_err(reading)? {
         let mut entry = entry.map_err(reading)?;
@@ -378,5 +382,17 @@ mod tests {
         let got = project_archive(&tgz(src)[..], &mut out, "", "docker-compose.yml", b"{}").unwrap();
         assert!(got.is_empty());
         assert_eq!(read(&out)[1].data.len(), 1 << 20);
+    }
+
+    #[test]
+    fn only_repack_says_reading_the_code() {
+        let mut tar = Vec::new();
+        file(&mut tar, "repo-sha/a.txt", "a");
+        tar[0] ^= 1; // the checksum no longer matches
+        let gz = tgz(tar);
+        let err = repack(&gz[..], Vec::new(), 1 << 20).unwrap_err();
+        assert!(err.to_string().starts_with("reading the code: "), "{err}");
+        let err = build_context(&gz[..], Vec::new(), "").unwrap_err();
+        assert!(!err.to_string().contains("reading the code"), "{err}");
     }
 }

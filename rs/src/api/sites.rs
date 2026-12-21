@@ -504,7 +504,12 @@ mod tests {
         dir: &FsPath,
         body: impl Stream<Item = Result<Bytes, io::Error>> + Send + 'static,
     ) -> Result<Deployment, ApiError> {
-        let config = Config { data_dir: dir.into(), database_path: dir.join("dockfly.db"), ..Default::default() };
+        // Never the machine's Docker, unless DOCKFLY_DOCKER_TESTS=1.
+        let docker_socket = match std::env::var("DOCKFLY_DOCKER_TESTS").as_deref() {
+            Ok("1") => Config::default().docker_socket,
+            _ => dir.join("no-docker.sock").display().to_string(),
+        };
+        let config = Config { data_dir: dir.into(), database_path: dir.join("dockfly.db"), docker_socket, ..Default::default() };
         let st = AppState::open(config).await.unwrap();
         st.store.create_site(&mut Site { name: "s".into(), ..Default::default() }).await.unwrap();
         let req = Request::builder().header(UPLOAD_HEADER, "1").header("Content-Type", "multipart/form-data; boundary=XX");

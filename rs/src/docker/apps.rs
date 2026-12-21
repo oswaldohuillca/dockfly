@@ -57,6 +57,9 @@ pub struct ContainerInfo {
 /// The body Go sends to `/containers/create` for an app. No restart policy: while the deploy
 /// checks that it starts up fine, a crash must stay crashed (with its exit code). Once it is
 /// ready, `keep_running` sets unless-stopped.
+/// `0001-01-01T00:00:00Z` in Unix seconds.
+const GO_ZERO_TIME: i64 = -62_135_596_800;
+
 pub(super) fn app_body(spec: &AppSpec) -> ContainerCreateBody {
     let host = HostConfig {
         restart_policy: Some(restart_policy(RestartPolicyNameEnum::NO)),
@@ -106,7 +109,12 @@ impl Docker {
             exit_code: state.exit_code.unwrap_or(0),
             oom_killed: state.oom_killed.unwrap_or(false),
             health: state.health.and_then(|h| h.status).map(|s| s.to_string()).unwrap_or_default(),
-            started_at: state.started_at.and_then(|t| DateTime::parse_from_rfc3339(&t).ok()).map(|t| t.to_utc()),
+            // Docker reports a container never started with Go's zero time.
+            started_at: state
+                .started_at
+                .and_then(|t| DateTime::parse_from_rfc3339(&t).ok())
+                .map(|t| t.to_utc())
+                .filter(|t| t.timestamp() != GO_ZERO_TIME),
             labels: raw.config.and_then(|c| c.labels).unwrap_or_default(),
         })
     }

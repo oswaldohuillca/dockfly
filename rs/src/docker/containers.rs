@@ -70,13 +70,8 @@ pub(super) fn restart_policy(name: RestartPolicyNameEnum) -> RestartPolicy {
 
 /// The body Go sends to `/containers/create` for a build or helper container.
 pub(super) fn container_body(spec: &ContainerSpec) -> ContainerCreateBody {
-    let restart = match spec.restart.as_str() {
-        "" => None,
-        "no" => Some(RestartPolicyNameEnum::NO),
-        "always" => Some(RestartPolicyNameEnum::ALWAYS),
-        "on-failure" => Some(RestartPolicyNameEnum::ON_FAILURE),
-        _ => Some(RestartPolicyNameEnum::UNLESS_STOPPED), // the only other one Dockfly uses
-    };
+    // An unknown name never gets here: `create_container` refuses it first.
+    let restart = non_empty(&spec.restart).and_then(|r| r.parse::<RestartPolicyNameEnum>().ok());
     let host = HostConfig {
         memory: Some(memory_bytes(spec.memory_mb)),
         memory_swap: Some(memory_bytes(spec.memory_mb)), // no extra swap
@@ -128,6 +123,15 @@ fn pull_line(msg: &CreateImageInfo) -> Option<String> {
 impl Docker {
     /// Creates a build or helper container and returns its ID.
     pub async fn create_container(&self, spec: &ContainerSpec) -> Result<String, Error> {
+        // Go passes any name through and Docker refuses an unknown one; bollard's enum cannot carry
+        // it, so the refusal is Docker's, made here.
+        if spec.restart.parse::<RestartPolicyNameEnum>().is_err() {
+            let message = format!(
+                "invalid restart policy: unknown policy '{}'; use one of 'no', 'always', 'on-failure', or 'unless-stopped'",
+                spec.restart
+            );
+            return Err(Error::Api { status: 400, message });
+        }
         let options = CreateContainerOptions { name: non_empty(&spec.name), ..Default::default() };
         Ok(self.short.create_container(Some(options), container_body(spec)).await?.id)
     }

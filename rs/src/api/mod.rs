@@ -35,7 +35,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result};
 use axum::Router;
 use axum::middleware::{from_fn, from_fn_with_state};
 use axum::handler::Handler;
@@ -50,7 +50,6 @@ use crate::auth::Signer;
 use crate::build_container::{BuildLimits, DockerBuild};
 use crate::builder;
 use crate::dbbackup;
-use crate::egress;
 use crate::gitauth;
 use crate::pages;
 use crate::config::Config;
@@ -107,8 +106,10 @@ pub struct AppState {
     pub apps: Arc<crate::apps::Manager>,
     /// Database backups; only with Docker.
     pub db_backups: Option<Arc<dbbackup::Manager>>,
-    /// The image Dockfly's container runs; `None` outside Docker.
-    pub self_image: Option<String>,
+    /// The site builds in containers; only with Docker. Main sets its egress proxy.
+    pub build_container: Option<Arc<DockerBuild>>,
+    /// The image Dockfly's container runs; unset outside Docker. Set by main at startup.
+    pub self_image: Arc<std::sync::OnceLock<String>>,
 }
 
 impl AppState {
@@ -126,26 +127,10 @@ impl AppState {
                 tracing::warn!(socket = %config.docker_socket, "Docker socket not available: containers cannot be listed")
             })
             .ok();
-        let me = match &docker {
-            Some(d) => d.self_info().await,
-            None => None,
-        };
-        // Builds reach the internet only through a proxy that blocks internal addresses (cloud
-        // metadata, the host, the local network). Before the builder, as Go.
-        let mut limits = BuildLimits { memory_mb: config.build_memory_mb, cpus: config.build_cpus, network: None, egress_proxy: None };
-        if let Some(d) = &docker
-            && !config.build_egress_open
-        {
-            let proxy = match &me {
-                Some(me) => egress::start(d, &me.image).await,
-                None => Err(anyhow!("Dockfly is not running in a container")),
-            };
-            match proxy {
-                Ok(url) => (limits.network, limits.egress_proxy) = (Some(egress::NETWORK.into()), Some(url)),
-                Err(e) => tracing::warn!(reason = %format!("{e:#}"), "builds will have unrestricted network access"),
-            }
-        }
-        let container = docker.clone().map(|d| Arc::new(DockerBuild::new(d, limits)) as Arc<dyn builder::ContainerBuild>);
+        // No call to Docker here: the egress proxy and the own container are read in main.
+        let limits = BuildLimits { memory_mb: config.build_memory_mb, cpus: config.build_cpus, network: None, egress_proxy: None };
+        let build_container = docker.clone().map(|d| Arc::new(DockerBuild::new(d, limits)));
+        let container = build_container.clone().map(|b| b as Arc<dyn builder::ContainerBuild>);
         let apps = Arc::new(crate::apps::Manager::new(crate::apps::Config {
             store: store.clone(),
             docker: docker.clone(),
@@ -193,7 +178,8 @@ impl AppState {
             docker,
             apps,
             db_backups,
-            self_image: me.map(|me| me.image),
+            build_container,
+            self_image: Arc::default(),
             shared: ProxyShared {
                 table: Arc::default(),
                 certs: Arc::new(CertStore::new()),
