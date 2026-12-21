@@ -122,7 +122,7 @@ pub async fn setup(
         return Err(INVALID_EMAIL);
     }
     if input.password.len() < MIN_PASSWORD {
-        return Err(PASSWORD_TOO_SHORT.with("min", MIN_PASSWORD));
+        return Err(PASSWORD_TOO_SHORT.with_num("min", MIN_PASSWORD as i64));
     }
 
     // Serializes setup, so that two simultaneous requests can't create two administrators.

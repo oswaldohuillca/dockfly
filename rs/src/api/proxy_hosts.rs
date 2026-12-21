@@ -60,7 +60,7 @@ pub const WILDCARD_SSL_NEEDS_DNS: ApiError = ApiError::new(
 );
 
 /// The warning Go gives a Docker target when Docker isn't available (always, in this phase).
-const NO_DOCKER: &str = "Docker isn't available: couldn't check the container's network";
+pub(super) const NO_DOCKER: &str = "Docker isn't available: couldn't check the container's network";
 
 /// How many locations a proxy host can have; the rest are dropped.
 const MAX_LOCATIONS: usize = 50;
@@ -68,6 +68,7 @@ const MAX_LOCATIONS: usize = 50;
 /// Kinds of resource that use domains (they also appear in `domain_in_use`).
 pub const OWNER_PROXY_HOST: &str = "proxy_host";
 pub const OWNER_REDIRECT: &str = "redirect";
+pub const OWNER_SITE: &str = "site";
 
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields, default)]
@@ -167,7 +168,7 @@ fn check_target(target_type: &str, scheme: &str, host: &str, port: i64) -> Resul
 
 /// Validates the locations and sorts them from the longest path to the shortest
 /// (the order in which they are matched).
-fn normalize_locations(input: Vec<LocationInput>) -> Result<Vec<ProxyLocation>, ApiError> {
+pub(super) fn normalize_locations(input: Vec<LocationInput>) -> Result<Vec<ProxyLocation>, ApiError> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for l in input.into_iter().take(MAX_LOCATIONS) {

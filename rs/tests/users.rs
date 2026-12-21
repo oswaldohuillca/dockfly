@@ -81,7 +81,7 @@ async fn users_and_roles() {
     let (code, b) = send(&dev, &app, Method::GET, &format!("/api/invite/{token}"), "").await;
     assert_eq!((code, &b["email"], &b["new"], &b["name"]), (StatusCode::OK, &json!("dev@test.com"), &json!(true), &json!("Dev")));
     let (code, b) = accept(&app, &dev, link, "short").await;
-    assert_eq!((code, &b["code"], &b["params"]["min"]), (StatusCode::BAD_REQUEST, &json!("password_too_short"), &json!("8")));
+    assert_eq!((code, &b["code"], &b["params"]["min"]), (StatusCode::BAD_REQUEST, &json!("password_too_short"), &json!(8)));
     let (code, b) = accept(&app, &dev, link, "dev-secret").await;
     assert_eq!((code, &b["role"]), (StatusCode::OK, &json!("deployer")));
     let (code, b) = accept(&app, &anon(), link, "other-password").await;

@@ -3,7 +3,9 @@
 pub mod entities;
 pub mod go_time;
 pub mod migrate;
+mod git;
 mod proxy;
+mod sites;
 mod users;
 
 use std::path::Path;
@@ -15,7 +17,9 @@ use sea_orm::sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolO
 
 pub use users::recovery_codes;
 pub use entities::{access_list, api_token, certificate, dns_provider, proxy_host, redirect_host, setting, stream, user};
+pub use git::*;
 pub use proxy::*;
+pub use sites::*;
 
 pub struct Store {
     db: DatabaseConnection,

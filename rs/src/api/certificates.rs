@@ -143,7 +143,7 @@ impl DnsProviderInput {
             return Err(PROVIDER_CODE_INVALID);
         }
         let zones = normalize_domains(&self.zones).map_err(|e| match e.code == INVALID_DOMAIN.code {
-            true => ZONE_INVALID.with("domain", &e.params["domain"]),
+            true => ZONE_INVALID.with("domain", e.params["domain"].as_str().unwrap_or_default()),
             false => NO_ZONES,
         })?;
         if zones.iter().any(|z| z.starts_with("*.")) {

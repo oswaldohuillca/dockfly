@@ -93,7 +93,7 @@ async fn access_lists() {
     assert_eq!(hash(&app), before);
     let (code, body) = send(&app, Method::DELETE, "/api/access-lists/1", "").await;
     assert_eq!((code, body["code"].as_str()), (StatusCode::CONFLICT, Some("access_list_in_use")));
-    assert_eq!(body["params"], json!({"count": "1"}));
+    assert_eq!(body["params"], json!({"count": 1}));
 }
 
 #[tokio::test]
@@ -143,7 +143,7 @@ async fn access_list_rules() {
         send(&app, Method::POST, "/api/access-lists", r#"{"name":"x","users":[{"username":"ana","password":"12345"}]}"#).await;
     assert_eq!(code, StatusCode::BAD_REQUEST);
     assert_eq!(body["code"], "access_list_password_too_short");
-    assert_eq!(body["params"], json!({"username": "ana", "min": "6"}));
+    assert_eq!(body["params"], json!({"username": "ana", "min": 6}));
     assert_eq!(body["error"], "The password for ana must be at least 6 characters long");
 
     let long = json!({"name": "x", "users": [{"username": "ana", "password": "a".repeat(73)}]});

@@ -4,20 +4,28 @@ pub mod access_lists;
 pub mod account;
 pub mod apply;
 pub mod auth_layer;
+pub mod builds;
 pub mod certificates;
 pub mod domains;
 pub mod errors;
+pub mod git;
 pub mod json;
 pub mod middleware;
+pub mod oauth;
+pub mod previews;
 pub mod proxy_hosts;
+pub mod publish;
 pub mod rate_limit;
 pub mod redirects;
+pub mod repo_hooks;
 pub mod session;
 mod setup_token;
+pub mod sites;
 pub mod streams;
 pub mod tokens;
 pub mod two_factor;
 pub mod users;
+pub mod webhooks;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -34,6 +42,9 @@ use tower_http::catch_panic::CatchPanicLayer;
 use rate_limit::{Failures, RateLimit};
 
 use crate::auth::Signer;
+use crate::builder;
+use crate::gitauth;
+use crate::pages;
 use crate::config::Config;
 use crate::proxy::certs::{CertStore, CertTracker};
 use crate::proxy::route::{CertRequest, CustomCert};
@@ -75,6 +86,14 @@ pub struct AppState {
     pub proxy: Arc<Mutex<Option<ProxyHandle>>>,
     /// The DNS providers' opened environment variables, by provider code, as of the last apply.
     dns_envs: Arc<Mutex<BTreeMap<String, BTreeMap<String, String>>>>,
+    /// Deployment storage, `<data>/sites`.
+    pub pages: Arc<pages::Storage>,
+    /// The loopback server for the static sites.
+    pub static_sites: Arc<pages::server::Server>,
+    /// Opens the stored git credentials.
+    pub git: Arc<gitauth::Resolver>,
+    pub builds: Arc<builder::Manager>,
+    pub oauth_states: Arc<oauth::StateStore>,
 }
 
 impl AppState {
@@ -82,12 +101,29 @@ impl AppState {
     pub async fn open(config: Config) -> Result<AppState> {
         std::fs::create_dir_all(&config.data_dir)
             .with_context(|| format!("creating {}", config.data_dir.display()))?;
+        let store = Arc::new(Store::open(&config.database_path).await?);
+        let secrets = Arc::new(secrets::SecretBox::load_or_create(&config.data_dir.join("encryption.key"))?);
+        let pages = Arc::new(pages::Storage::new(config.data_dir.join("sites"), pages::DEFAULT_LIMITS));
+        let git = Arc::new(gitauth::Resolver::new(store.clone(), secrets.clone()));
+        let builds = Arc::new(builder::Manager::new(builder::BuilderConfig {
+            store: store.clone(),
+            secrets: secrets.clone(),
+            providers: git.clone(),
+            pages: pages.clone(),
+            log_dir: config.data_dir.join("builds"),
+            timeout: config.build_timeout,
+            concurrency: config.build_concurrency,
+            container: None,
+        }));
         Ok(AppState {
-            store: Arc::new(Store::open(&config.database_path).await?),
+            store,
             signer: Arc::new(Signer::load_or_create(&config.data_dir.join("secret.key"))?),
-            secrets: Arc::new(secrets::SecretBox::load_or_create(
-                &config.data_dir.join("encryption.key"),
-            )?),
+            secrets,
+            pages,
+            static_sites: Arc::default(),
+            git,
+            builds,
+            oauth_states: Arc::default(),
             shared: ProxyShared {
                 table: Arc::default(),
                 certs: Arc::new(CertStore::new()),
@@ -141,7 +177,9 @@ pub fn router_with_authed(state: AppState, extra: Router<AppState>, authed_extra
         .route("/auth/login/2fa", post(two_factor::login_2fa.layer(mfa_limit)))
         .route("/auth/logout", post(session::logout))
         // Invitations and password changes: authenticated by the signed link.
-        .route("/invite/{token}", get(account::get_invite).post(account::accept_invite.layer(auth_limit)));
+        .route("/invite/{token}", get(account::get_invite).post(account::accept_invite.layer(auth_limit)))
+        .merge(oauth::public_routes())
+        .merge(webhooks::public_routes());
 
     // Routes that require a session or an API token.
     let authed = authed_extra;
@@ -167,6 +205,11 @@ pub fn router_with_authed(state: AppState, extra: Router<AppState>, authed_extra
         .route("/custom-certificates/{id}", delete(certificates::delete_custom))
         .route("/streams/{id}", put(streams::update).delete(streams::remove));
     let authed = authed
+        .merge(sites::routes())
+        .merge(previews::routes())
+        .merge(git::routes())
+        .merge(oauth::routes())
+        .merge(builds::routes())
         .route("/status", get(apply::status))
         .route("/auth/me", get(session::me))
         .route("/auth/password", put(account::change_password.layer(account_limit.clone())))

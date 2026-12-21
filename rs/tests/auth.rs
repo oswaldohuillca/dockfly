@@ -113,7 +113,7 @@ async fn setup_validates_input() {
     }
     let (_, b) = post_json(&app, "/api/setup", r#"{"name":"A","email":"a@b.c","password":"x"}"#).await;
     assert_eq!(b["error"], "The password must be at least 8 characters long");
-    assert_eq!(b["params"]["min"], "8");
+    assert_eq!(b["params"]["min"], 8);
     // Go's bcrypt refuses passwords over 72 bytes, which surfaces as an internal error.
     let long = |n: usize| json!({"name":"A","email":"a@b.c","password":"p".repeat(n)}).to_string();
     let (status, b) = post_json(&app, "/api/setup", &long(73)).await;

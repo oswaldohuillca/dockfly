@@ -223,3 +223,36 @@ async fn handler_panic_is_json_500() {
         .unwrap();
     assert_eq!(r.status(), StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn numeric_params_are_numbers() {
+    let app = common::start().await;
+    let r = app
+        .client
+        .post(format!("{}/api/setup", app.base))
+        .json(&serde_json::json!({"name": "A", "email": "a@b.c", "password": "short"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["code"], "password_too_short");
+    assert_eq!(body["params"]["min"], 8);
+    assert!(body["error"].as_str().unwrap().contains('8'), "{body}");
+}
+
+#[tokio::test]
+async fn handler_cache_headers_win() {
+    let app = common::start_with_routes(
+        axum::Router::new()
+            .route("/own", axum::routing::get(|| async { ([("cache-control", "no-cache")], "x") }))
+            .route("/plain", axum::routing::get(|| async { "x" })),
+    )
+    .await;
+    let get = |p: &str| app.client.get(format!("{}/api{p}", app.base)).send();
+    let own = get("/own").await.unwrap();
+    assert_eq!(own.headers()["cache-control"], "no-cache");
+    assert_eq!(own.headers()["pragma"], "no-cache"); // the missing ones still arrive
+    let plain = get("/plain").await.unwrap();
+    assert!(plain.headers()["cache-control"].to_str().unwrap().contains("no-store"));
+}

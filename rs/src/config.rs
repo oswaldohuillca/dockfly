@@ -1,5 +1,6 @@
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use ipnet::IpNet;
@@ -20,6 +21,12 @@ pub struct Config {
     pub proxy: bool,
     /// Where the proxy reaches the static-site server.
     pub static_addr: String,
+    /// Largest upload the panel accepts (`DOCKFLY_MAX_UPLOAD_MB`).
+    pub max_upload_mb: u64,
+    /// How long a build may run (`DOCKFLY_BUILD_TIMEOUT_MIN`).
+    pub build_timeout: Duration,
+    /// Builds that run at once (`DOCKFLY_BUILD_CONCURRENCY`).
+    pub build_concurrency: usize,
 }
 
 impl Default for Config {
@@ -37,6 +44,9 @@ impl Default for Config {
             acme_staging: false,
             proxy: true,
             static_addr: "127.0.0.1:8099".into(),
+            max_upload_mb: 512,
+            build_timeout: Duration::from_secs(15 * 60),
+            build_concurrency: 1,
         }
     }
 }
@@ -99,6 +109,26 @@ impl Config {
         if let Some(v) = var("DOCKFLY_STATIC_ADDR") {
             c.static_addr = v;
         }
+        c.max_upload_mb = match var("DOCKFLY_MAX_UPLOAD_MB") {
+            Some(v) => v.parse::<u64>().ok().filter(|n| *n >= 1).context("DOCKFLY_MAX_UPLOAD_MB must be a positive number")?,
+            None => c.max_upload_mb,
+        };
+        // Go reads these as floats: 0.5 minutes is a valid timeout.
+        let positive = |key: &str| -> Result<Option<f64>> {
+            match var(key) {
+                Some(v) => match v.parse::<f64>() {
+                    Ok(n) if n.is_finite() && n > 0.0 => Ok(Some(n)),
+                    _ => bail!("{key} must be a positive number"),
+                },
+                None => Ok(None),
+            }
+        };
+        if let Some(m) = positive("DOCKFLY_BUILD_TIMEOUT_MIN")? {
+            c.build_timeout = Duration::from_secs_f64(m * 60.0);
+        }
+        if let Some(n) = positive("DOCKFLY_BUILD_CONCURRENCY")? {
+            c.build_concurrency = (n as usize).max(1); // Go would stall a queue at 0.5; one worker is the sane reading
+        }
         c.acme_email = var("DOCKFLY_ACME_EMAIL").unwrap_or_default();
         c.acme_staging = var("DOCKFLY_ACME_STAGING").as_deref() == Some("true");
         c.proxy = !(off("DOCKFLY_PROXY") || off("DOCKFLY_TRAEFIK"));
@@ -135,6 +165,18 @@ mod tests {
         assert!(!with(&[("DOCKFLY_PROXY", "off")]).unwrap().proxy);
         assert!(!with(&[("DOCKFLY_TRAEFIK", "off")]).unwrap().proxy);
         assert!(with(&[("DOCKFLY_ACME_STAGING", "true")]).unwrap().acme_staging);
+    }
+
+    #[test]
+    fn build_settings_must_be_positive() {
+        let c = with(&[]).unwrap();
+        assert_eq!((c.max_upload_mb, c.build_timeout, c.build_concurrency), (512, Duration::from_secs(900), 1));
+        for (k, v) in [("DOCKFLY_MAX_UPLOAD_MB", "0"), ("DOCKFLY_BUILD_TIMEOUT_MIN", "-1"), ("DOCKFLY_BUILD_CONCURRENCY", "x")] {
+            let vars: &'static [(&str, &str)] = Box::leak(Box::new([(k, v)]));
+            assert_eq!(with(vars).unwrap_err().to_string(), format!("{k} must be a positive number"));
+        }
+        let c = with(&[("DOCKFLY_MAX_UPLOAD_MB", "7"), ("DOCKFLY_BUILD_TIMEOUT_MIN", "0.5"), ("DOCKFLY_BUILD_CONCURRENCY", "3")]).unwrap();
+        assert_eq!((c.max_upload_mb, c.build_timeout, c.build_concurrency), (7, Duration::from_secs(30), 3));
     }
 
     #[test]

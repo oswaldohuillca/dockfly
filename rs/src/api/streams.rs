@@ -36,7 +36,7 @@ pub struct StreamInput {
 }
 
 fn taken(s: &Stream) -> ApiError {
-    PORT_TAKEN.with("protocol", &s.protocol).with("port", s.listen_port)
+    PORT_TAKEN.with("protocol", &s.protocol).with_num("port", s.listen_port)
 }
 
 /// Validates the input; `self_id` is the stream being edited (0 on create).
@@ -62,7 +62,7 @@ async fn read_stream(st: &AppState, input: StreamInput, self_id: i64) -> Result<
     if s.protocol == "tcp"
         && let Some(addr) = st.reserved_ports().get(&(s.listen_port as u16))
     {
-        return Err(PORT_RESERVED.with("port", s.listen_port).with("addr", addr));
+        return Err(PORT_RESERVED.with_num("port", s.listen_port).with("addr", addr));
     }
     let existing = st.store.list_streams().await.map_err(internal)?;
     if existing.iter().any(|o| o.id != self_id && o.protocol == s.protocol && o.listen_port == s.listen_port) {
