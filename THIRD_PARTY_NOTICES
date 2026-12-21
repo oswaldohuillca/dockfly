@@ -44,3 +44,7 @@ The Go standard library (https://go.dev)
     THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
     (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
     OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+Pingora (https://github.com/cloudflare/pingora)
+  License: Apache-2.0 (rs/vendor/pingora-proxy/LICENSE)
+  rs/vendor/pingora-proxy is version 0.9.1 with one fix from its main branch; see rs/vendor/README.md

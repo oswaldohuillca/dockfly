@@ -993,6 +993,40 @@ fn read_head(s: &mut impl Read) -> String {
     String::from_utf8(head).unwrap()
 }
 
+/// The upstream accepts the upgrade before the proxy has sent it the end of the (empty) request
+/// body, which must not be taken for the end of the websocket.
+#[tokio::test]
+async fn a_websocket_survives_an_upstream_that_answers_at_once() {
+    let ln = TcpListener::bind("127.0.0.1:0").unwrap();
+    let up = ln.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for mut conn in ln.incoming().flatten() {
+            std::thread::spawn(move || {
+                conn.write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n").unwrap();
+                read_head(&mut conn);
+                let mut buf = [0u8; 1024];
+                while let Ok(n @ 1..) = conn.read(&mut buf) {
+                    let _ = conn.write_all(&buf[..n]);
+                }
+            });
+        }
+    });
+    let proxy = start_proxy(shared_with(vec![route("plain", "plain.test", up)], Timeouts::default()));
+    let http = proxy.http.clone();
+    let cut = blocking(move || {
+        (0..50)
+            .filter(|_| {
+                let mut ws = open_websocket(&http);
+                let mut got = [0u8; 5];
+                ws.write_all(b"hello").is_err() || ws.read_exact(&mut got).is_err() || &got != b"hello"
+            })
+            .count()
+    })
+    .await;
+    assert_eq!(cut, 0, "websockets cut, out of 50");
+    proxy.handle.shutdown().await;
+}
+
 #[tokio::test]
 async fn an_idle_websocket_outlives_the_read_timeout() {
     let up = free_port();

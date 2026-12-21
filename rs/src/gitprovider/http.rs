@@ -123,7 +123,7 @@ fn check_destination(url: &Url) -> Result<(), Error> {
 }
 
 /// The causes of a network error, without the URL: a redirect's may carry a temporary token.
-fn network_error(e: reqwest::Error) -> Error {
+pub(crate) fn network_error(e: reqwest::Error) -> Error {
     let e = e.without_url();
     let mut text = e.to_string();
     let mut source = std::error::Error::source(&e);
