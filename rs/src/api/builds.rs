@@ -1,6 +1,8 @@
 //! Builds and their log, the site's deploy hook and the build cache (Go's `git.go`).
 
 use std::convert::Infallible;
+use std::io::SeekFrom;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use axum::extract::{Path, State};
@@ -12,7 +14,7 @@ use axum::{Json, Router};
 use futures_util::stream;
 use serde::Serialize;
 use serde_json::{Value, json};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::mpsc;
 
 use super::errors::{ApiError, internal};
@@ -22,7 +24,7 @@ use super::sites::load_site;
 use super::users::path_id;
 use super::{AppState, collection};
 use crate::gitprovider::Commit;
-use crate::store::{Build, TRIGGER_MANUAL};
+use crate::store::{AppDeployment, Build, TRIGGER_MANUAL};
 
 pub(super) const SITE_NOT_LINKED: ApiError =
     ApiError::new(StatusCode::BAD_REQUEST, "site_not_linked", "The site isn't linked to any repository");
@@ -83,28 +85,90 @@ async fn cancel(State(st): State<AppState>, Path(id): Path<String>) -> Result<St
 /// (it finished).
 async fn logs(State(st): State<AppState>, Path(id): Path<String>) -> Result<impl IntoResponse, ApiError> {
     let build = load_build(&st, &id).await?;
+    let (path, id) = (st.builds.log_path(build.id), build.id);
+    Ok(stream_log(path, build, false, move || {
+        let st = st.clone();
+        async move { st.store.get_build(id).await.ok().flatten() }
+    }))
+}
+
+/// What a followed log belongs to: a build or an app deployment.
+pub(super) trait Followed: Serialize + Send + Sync + 'static {
+    /// Nothing more will be written (but an app deployment's last line).
+    fn finished(&self) -> bool;
+    /// Whether the panel has to hear about the new state.
+    fn changed(&self, before: &Self) -> bool;
+}
+
+impl Followed for Build {
+    fn finished(&self) -> bool {
+        Build::finished(self)
+    }
+
+    /// A manual build only knows its commit once it starts.
+    fn changed(&self, before: &Self) -> bool {
+        self.status != before.status || self.commit_sha != before.commit_sha
+    }
+}
+
+impl Followed for AppDeployment {
+    fn finished(&self) -> bool {
+        AppDeployment::finished(self)
+    }
+
+    fn changed(&self, before: &Self) -> bool {
+        self.status != before.status
+    }
+}
+
+/// Streams the log at `path` of `first`, reading its state again with `reload` (`None` stops).
+/// With `last_line`, the end also waits for the log's final `✔`/`✘` line: an app deployment is
+/// final before its cleanup is done.
+pub(super) fn stream_log<T, F, Fut>(path: PathBuf, first: T, last_line: bool, reload: F) -> impl IntoResponse
+where
+    T: Followed,
+    F: FnMut() -> Fut + Send + 'static,
+    Fut: Future<Output = Option<T>> + Send,
+{
+    sse(move |tx| async move { follow(path, first, last_line, reload, &tx).await })
+}
+
+/// An SSE response whose events `work` sends; it stops when the client leaves.
+pub(super) fn sse<Fut>(work: impl FnOnce(mpsc::Sender<Event>) -> Fut) -> impl IntoResponse
+where
+    Fut: Future<Output = Option<()>> + Send + 'static,
+{
     let (tx, mut rx) = mpsc::channel(1);
+    let work = work(tx.clone());
     tokio::spawn(async move {
         tokio::select! {
             () = tx.closed() => {} // the client left
-            _ = follow(&st, build, &tx) => {}
+            _ = work => {}
         }
     });
     let events = stream::poll_fn(move |cx| rx.poll_recv(cx).map(|e| e.map(Ok::<_, Infallible>)));
-    Ok(([("x-accel-buffering", "no")], Sse::new(events)))
+    ([("x-accel-buffering", "no")], Sse::new(events))
 }
 
 /// `None` when it stops early.
-async fn follow(st: &AppState, mut build: Build, tx: &mpsc::Sender<Event>) -> Option<()> {
+async fn follow<T: Followed, Fut: Future<Output = Option<T>>>(
+    path: PathBuf,
+    mut cur: T,
+    last_line: bool,
+    mut reload: impl FnMut() -> Fut,
+    tx: &mpsc::Sender<Event>,
+) -> Option<()> {
     // The client may hold an old state (the one of a list, say).
-    send(tx, "status", &build).await?;
+    send(tx, "status", &cur).await?;
     let mut file = None;
     let mut buf = vec![0; LOG_CHUNK];
     let mut held = 0; // the bytes at the start of `buf` that wait for the rest of their character
     loop {
+        // Decided before reading: if it is over by now, what is read next is everything.
+        let done = cur.finished() && (!last_line || log_done(&path).await);
         // A queued build has no log yet.
         if file.is_none() {
-            file = tokio::fs::File::open(st.builds.log_path(build.id)).await.ok();
+            file = tokio::fs::File::open(&path).await.ok();
         }
         if let Some(f) = &mut file {
             loop {
@@ -121,29 +185,43 @@ async fn follow(st: &AppState, mut build: Build, tx: &mpsc::Sender<Event>) -> Op
                 held = end - text;
             }
         }
-        // The state is older than what was just read: if it had finished, that was everything.
-        if build.finished() {
+        if done {
             if held > 0 {
                 send(tx, "log", &String::from_utf8_lossy(&buf[..held])).await?;
             }
-            return send(tx, "end", &build).await;
+            return send(tx, "end", &cur).await;
         }
         tokio::time::sleep(LOG_POLL).await;
-        let now = st.store.get_build(build.id).await.ok()??;
-        // A manual build only knows its commit once it starts.
-        if now.status != build.status || now.commit_sha != build.commit_sha {
+        let now = reload().await?;
+        if now.changed(&cur) {
             send(tx, "status", &now).await?;
         }
-        build = now;
+        cur = now;
     }
 }
 
-async fn send(tx: &mpsc::Sender<Event>, name: &str, data: &(impl Serialize + ?Sized)) -> Option<()> {
+/// Whether the log already has its final line (`✔` or `✘`) in its last 512 bytes (Go's `logDone`).
+async fn log_done(path: &std::path::Path) -> bool {
+    let Ok(mut f) = tokio::fs::File::open(path).await else { return false };
+    let Ok(len) = f.metadata().await.map(|m| m.len()) else { return false };
+    let n = len.min(512);
+    if n == 0 || f.seek(SeekFrom::Start(len - n)).await.is_err() {
+        return false;
+    }
+    let mut tail = Vec::new();
+    if f.take(n).read_to_end(&mut tail).await.is_err() {
+        return false;
+    }
+    let tail = String::from_utf8_lossy(&tail);
+    tail.contains("\n✔ ") || tail.contains("\n✘ ")
+}
+
+pub(super) async fn send(tx: &mpsc::Sender<Event>, name: &str, data: &(impl Serialize + ?Sized)) -> Option<()> {
     tx.send(Event::default().event(name).json_data(data).ok()?).await.ok()
 }
 
 /// How many bytes at the end of `b` are the beginning of a character whose rest is missing.
-fn incomplete_tail(b: &[u8]) -> usize {
+pub(super) fn incomplete_tail(b: &[u8]) -> usize {
     let cut = |n: &usize| std::str::from_utf8(&b[b.len() - n..]).is_err_and(|e| e.valid_up_to() == 0 && e.error_len().is_none());
     (1..=b.len().min(3)).find(cut).unwrap_or(0)
 }

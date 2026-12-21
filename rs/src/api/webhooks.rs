@@ -1,5 +1,5 @@
 //! The public webhook endpoints (`/hooks/...`): pushes from GitHub and GitLab, the GitHub App's
-//! events and the deploy hooks (Go's `git.go` and `oauth.go`).
+//! events and the deploy hooks (Go's `git.go`, `apps.go` and `oauth.go`).
 
 use std::time::Duration;
 
@@ -25,7 +25,7 @@ use crate::gitprovider::webhook::{
     WebhookError, parse_github, parse_github_installation_deleted, parse_github_push, parse_gitlab, verify_github,
 };
 use crate::gitprovider::{Commit, GITHUB, GITLAB, Push};
-use crate::store::{Site, TRIGGER_HOOK, TRIGGER_PUSH};
+use crate::store::{APP_SOURCE_IMAGE, Site, TRIGGER_HOOK, TRIGGER_PUSH};
 
 const BODY_TOO_LARGE: ApiError =
     ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "webhook_body_too_large", "Body too large");
@@ -105,10 +105,34 @@ async fn site(
     }
 }
 
-/// Apps come in phase 4: until then, every one of them is unknown.
-async fn app(body: Body) -> Answer {
-    read_body(body).await?;
-    Err(BAD_SIGNATURE)
+/// Pushes from the repository of an app with a webhook of its own. Like the sites', every push
+/// that can't be verified gets the same answer.
+async fn app(
+    State(st): State<AppState>,
+    path: Result<Path<(String, String)>, PathRejection>,
+    headers: HeaderMap,
+    body: Body,
+) -> Answer {
+    let body = read_body(body).await?;
+    let Ok(Path((provider, id))) = path else { return Err(BAD_SIGNATURE) };
+    let id = path_id(&id).map_err(|_| BAD_SIGNATURE)?;
+    let app = st.store.get_app(id).await.map_err(internal)?.ok_or(BAD_SIGNATURE)?;
+    let conn = app.git_connection_id.filter(|_| !app.webhook_secret.is_empty() && app.source != APP_SOURCE_IMAGE);
+    let conn = st.store.get_git_connection(conn.ok_or(BAD_SIGNATURE)?).await.map_err(internal)?;
+    if conn.is_none_or(|c| c.provider != provider) {
+        return Err(BAD_SIGNATURE);
+    }
+    let secret = &app.webhook_secret;
+    let push = match provider.as_str() {
+        GITHUB => parse_github(&headers, &body, secret),
+        GITLAB => parse_gitlab(&headers, &body, secret),
+        _ => Err(WebhookError::BadSignature),
+    };
+    let push = push.map_err(webhook_error)?.filter(|p| !p.deleted && p.branch == app.branch);
+    let Some(push) = push else { return done("ignored") };
+    let d = st.apps.enqueue(app.id, TRIGGER_PUSH, push.commit, "").await;
+    let d = d.map_err(|e| unexpected(StatusCode::SERVICE_UNAVAILABLE, format!("{e:#}")))?;
+    Ok((StatusCode::ACCEPTED, Json(json!({"status": "queued", "deployment_id": d.id}))))
 }
 
 /// Decides what to do with a push to one of a site's branches: build production, build (or delete)
@@ -162,6 +186,15 @@ async fn github_app(State(st): State<AppState>, headers: HeaderMap, body: Body) 
     let conns = st.store.connections_by_installation(app.id, push.installation_id).await.map_err(internal)?;
     let ids: Vec<i64> = conns.iter().map(|c| c.id).collect();
     let mut builds = Vec::new();
+    // First the apps of that repository and branch (an image app has none), as Go.
+    for a in st.store.list_apps().await.map_err(internal)? {
+        let linked = a.git_connection_id.is_some_and(|c| ids.contains(&c));
+        if push.deleted || a.source == APP_SOURCE_IMAGE || !linked || a.repo != push.repo || a.branch != push.branch {
+            continue;
+        }
+        let d = st.apps.enqueue(a.id, TRIGGER_PUSH, push.commit.clone(), "").await;
+        builds.push(d.map_err(|e| unexpected(StatusCode::SERVICE_UNAVAILABLE, format!("{e:#}")))?.id);
+    }
     let mut handled = false;
     for site in st.store.sites_using_connections(&ids).await.map_err(internal)? {
         if site.git.repo != push.repo {
