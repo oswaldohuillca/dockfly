@@ -1,8 +1,10 @@
 //! Static sites: CRUD, uploads and deployments (Go's `sites.go`).
 
 use std::fs::File;
+use std::future::{Future, poll_fn};
 use std::io::{self, BufReader};
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::pin::pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::task::{Poll, ready};
 use std::time::Duration;
@@ -210,33 +212,72 @@ fn shared(body: &SharedBody) -> impl Stream<Item = Result<Bytes, axum::Error>> +
     stream::poll_fn(move |cx| body.lock().expect("body lock").poll_next_unpin(cx))
 }
 
-/// A body that fails when more is asked of it after `budget` bytes. Multer reads for as long as
-/// there is something to read and only then looks at it, so it gets a single chunk at a time.
-fn budgeted(body: &SharedBody, budget: Arc<AtomicUsize>) -> impl Stream<Item = Result<Bytes, axum::Error>> + Send + use<> {
-    let mut body = shared(body);
-    let mut pause = false;
-    stream::poll_fn(move |cx| {
-        if std::mem::take(&mut pause) {
-            cx.waker().wake_by_ref();
-            return Poll::Pending;
-        }
-        let left = budget.load(Relaxed);
-        if left == 0 {
-            return Poll::Ready(Some(Err(axum::Error::new("the headers of a part are too large"))));
-        }
-        let next = ready!(body.poll_next_unpin(cx));
-        if let Some(Ok(chunk)) = &next {
-            budget.store(left.saturating_sub(chunk.len()), Relaxed);
-            pause = true;
-        }
-        Poll::Ready(next)
-    })
+/// Hands an upload's body to multer, which on every call takes all it can get before it looks at
+/// what it already holds. Here it only gets a chunk when it can't go on without one, so what
+/// it holds stays small however many parts there are.
+struct Feed {
+    /// Whether the next chunk may go through.
+    open: AtomicBool,
+    /// How much may still go through before asking for more is an error.
+    budget: AtomicUsize,
+}
+
+impl Feed {
+    fn stream(self: &Arc<Self>, body: &SharedBody) -> impl Stream<Item = Result<Bytes, axum::Error>> + Send + use<> {
+        let (feed, mut body) = (self.clone(), shared(body));
+        stream::poll_fn(move |cx| {
+            if !feed.open.load(Relaxed) {
+                return Poll::Pending; // `read` polls again
+            }
+            let left = feed.budget.load(Relaxed);
+            if left == 0 {
+                return Poll::Ready(Some(Err(axum::Error::new("the headers of a part are too large"))));
+            }
+            let next = ready!(body.poll_next_unpin(cx));
+            feed.open.store(false, Relaxed);
+            if let Some(Ok(chunk)) = &next {
+                feed.budget.store(left.saturating_sub(chunk.len()), Relaxed);
+            }
+            Poll::Ready(next)
+        })
+    }
+
+    /// Runs one of multer's reads, first with what it holds and then with one more chunk at a time.
+    async fn read<T>(&self, read: impl Future<Output = T>) -> T {
+        let mut read = pin!(read);
+        poll_fn(|cx| {
+            self.open.store(false, Relaxed);
+            if let Poll::Ready(v) = read.as_mut().poll(cx) {
+                return Poll::Ready(v);
+            }
+            self.open.store(true, Relaxed);
+            let result = read.as_mut().poll(cx);
+            // Still open: the body has nothing yet, and will wake the task when it does.
+            if result.is_pending() && !self.open.load(Relaxed) {
+                cx.waker().wake_by_ref();
+            }
+            result
+        })
+        .await
+    }
+
+    /// The next part. What comes before its content has a limit; the content has its own.
+    async fn part<'a>(&self, form: &'a mut Multipart) -> Result<Option<Field<'a>>, MultipartError> {
+        self.budget.store(MAX_PART_HEAD, Relaxed);
+        let part = self.read(form.next_field()).await;
+        self.budget.store(usize::MAX, Relaxed);
+        part
+    }
+
+    async fn chunk(&self, part: &mut Field<'_>) -> Result<Option<Bytes>, MultipartError> {
+        self.read(part.chunk()).await
+    }
 }
 
 async fn receive(st: &AppState, id: &str, parts: Parts, body: &SharedBody) -> Result<Deployment, ApiError> {
     let site = load_site(st, id).await?;
-    let budget = Arc::new(AtomicUsize::new(MAX_PART_HEAD));
-    let mut req = Request::from_parts(parts, Body::from_stream(budgeted(body, budget.clone())));
+    let feed = Arc::new(Feed { open: AtomicBool::new(false), budget: AtomicUsize::new(MAX_PART_HEAD) });
+    let mut req = Request::from_parts(parts, Body::from_stream(feed.stream(body)));
     if req.headers().get(UPLOAD_HEADER).is_none_or(|v| v != "1") {
         return Err(HEADER_MISSING.with("header", UPLOAD_HEADER));
     }
@@ -246,17 +287,14 @@ async fn receive(st: &AppState, id: &str, parts: Parts, body: &SharedBody) -> Re
 
     let (pages, site_id) = (st.pages.clone(), site.id);
     let mut staging = Upload(Some(blocking(move || pages.new_staging(site_id)).await.map_err(internal)?));
-    loop {
-        budget.store(MAX_PART_HEAD, Relaxed);
-        let Some(mut field) = form.next_field().await.map_err(|e| form_error(st, e))? else { break };
-        budget.store(usize::MAX, Relaxed); // the content has its own limits
+    while let Some(mut field) = feed.part(&mut form).await.map_err(|e| form_error(st, e))? {
         let name = field.name().unwrap_or_default().to_string();
         if name == "archive" {
-            add_archive(st, site.id, &mut staging, field).await?;
+            add_archive(st, site.id, &mut staging, &feed, field).await?;
         } else if let Some(path) = name.strip_prefix("file:") {
-            add_file(st, &mut staging, path, field).await?;
+            add_file(st, &mut staging, path, &feed, field).await?;
         } else {
-            while field.chunk().await.map_err(|e| form_error(st, e))?.is_some() {}
+            while feed.chunk(&mut field).await.map_err(|e| form_error(st, e))?.is_some() {}
         }
     }
     let (file_count, total_bytes) = staging.run(Staging::finish).await?;
@@ -265,11 +303,11 @@ async fn receive(st: &AppState, id: &str, parts: Parts, body: &SharedBody) -> Re
     publish_upload(st, staging, dep).await
 }
 
-async fn add_file(st: &AppState, staging: &mut Upload<Staging>, path: &str, mut field: Field<'_>) -> Result<(), ApiError> {
+async fn add_file(st: &AppState, staging: &mut Upload<Staging>, path: &str, feed: &Feed, mut field: Field<'_>) -> Result<(), ApiError> {
     // shortcut: these writes block the worker for a moment; move them to a blocking task if
     // uploads slow the panel down.
     let mut file = staging.get().create(path).map_err(staging_error)?;
-    while let Some(chunk) = field.chunk().await.map_err(|e| form_error(st, e))? {
+    while let Some(chunk) = feed.chunk(&mut field).await.map_err(|e| form_error(st, e))? {
         if let Some(f) = &mut file {
             f.write(&chunk).map_err(staging_error)?;
         }
@@ -278,11 +316,17 @@ async fn add_file(st: &AppState, staging: &mut Upload<Staging>, path: &str, mut 
 }
 
 /// Saves the .zip to a temporary file, because its index sits at the end, and extracts it.
-async fn add_archive(st: &AppState, site: i64, staging: &mut Upload<Staging>, mut field: Field<'_>) -> Result<(), ApiError> {
+async fn add_archive(
+    st: &AppState,
+    site: i64,
+    staging: &mut Upload<Staging>,
+    feed: &Feed,
+    mut field: Field<'_>,
+) -> Result<(), ApiError> {
     let pages = st.pages.clone();
     let mut spool = Upload(Some(blocking(move || pages.spool(site)).await.map_err(internal)?));
     let mut out = tokio::fs::File::options().write(true).open(spool.get().path()).await.map_err(internal)?;
-    while let Some(chunk) = field.chunk().await.map_err(|e| form_error(st, e))? {
+    while let Some(chunk) = feed.chunk(&mut field).await.map_err(|e| form_error(st, e))? {
         out.write_all(&chunk).await.map_err(internal)?;
     }
     out.flush().await.map_err(internal)?;
@@ -441,4 +485,85 @@ async fn load_deployment(st: &AppState, id: &str, deployment: &str) -> Result<(S
     let deployment = path_id(deployment).map_err(|_| INVALID_DEPLOYMENT_ID)?;
     let dep = st.store.get_deployment(site.id, deployment).await.map_err(internal)?.ok_or(DEPLOYMENT_NOT_FOUND)?;
     Ok((site, dep))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path as FsPath;
+
+    use super::*;
+    use crate::config::Config;
+
+    /// Uploads `body` to a new site through `receive`.
+    async fn receive_from(
+        dir: &FsPath,
+        body: impl Stream<Item = Result<Bytes, io::Error>> + Send + 'static,
+    ) -> Result<Deployment, ApiError> {
+        let config = Config { data_dir: dir.into(), database_path: dir.join("dockfly.db"), ..Default::default() };
+        let st = AppState::open(config).await.unwrap();
+        st.store.create_site(&mut Site { name: "s".into(), ..Default::default() }).await.unwrap();
+        let req = Request::builder().header(UPLOAD_HEADER, "1").header("Content-Type", "multipart/form-data; boundary=XX");
+        let (parts, body) = req.body(Body::from_stream(body)).unwrap().into_parts();
+        receive(&st, "1", parts, &Arc::new(Mutex::new(body.into_data_stream()))).await
+    }
+
+    /// How many files the upload in progress has written.
+    fn written(dir: &FsPath) -> usize {
+        let Ok(site) = std::fs::read_dir(dir.join("sites/1")) else { return 0 };
+        site.map(|staging| std::fs::read_dir(staging.unwrap().path()).unwrap().count()).sum()
+    }
+
+    #[tokio::test]
+    async fn many_tiny_parts_do_not_pile_up_in_memory() {
+        const CHUNK: usize = 16 << 10;
+        const FILES: usize = 2000;
+        let dir = tempfile::tempdir().unwrap();
+        // Every file comes with a part that is ignored.
+        let part = |name: String| format!("--XX\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\ntiny\r\n");
+        let group = |i| part(format!("ignored{i:04}")) + &part(format!("file:{i:04}"));
+        let mut data = Bytes::from((0..FILES).map(group).collect::<String>() + "--XX--\r\n");
+        let group = group(0).len();
+
+        // Always ready, so nothing but the reader holds it back.
+        let (path, worst) = (dir.path().to_owned(), Arc::new(AtomicUsize::new(0)));
+        let (seen, mut sent) = (worst.clone(), 0);
+        let body = stream::poll_fn(move |_| {
+            if data.is_empty() {
+                return Poll::Ready(None);
+            }
+            seen.fetch_max(sent - written(&path) * group, Relaxed);
+            let chunk = data.split_to(CHUNK.min(data.len()));
+            sent += chunk.len();
+            Poll::Ready(Some(Ok(chunk)))
+        });
+        assert_eq!(receive_from(dir.path(), body).await.unwrap().file_count, FILES as i64);
+        let worst = worst.load(Relaxed);
+        assert!(worst < 2 * CHUNK, "{worst} bytes were read before they were needed");
+    }
+
+    #[tokio::test]
+    async fn an_idle_client_does_not_keep_the_task_busy() {
+        let head = "--XX\r\nContent-Disposition: form-data; name=\"file:a\"\r\n";
+        // Idle in the headers and in the content.
+        for start in [head.to_string(), format!("{head}\r\nhalf")] {
+            let dir = tempfile::tempdir().unwrap();
+            let idle = Arc::new(AtomicBool::new(false));
+            let waiting = idle.clone();
+            let body = stream::iter([Ok(Bytes::from(start))]).chain(stream::poll_fn(move |_| {
+                waiting.store(true, Relaxed);
+                Poll::Pending
+            }));
+            let mut upload = Box::pin(receive_from(dir.path(), body));
+            let mut polls = 0;
+            let mut counted = poll_fn(|cx| {
+                polls += usize::from(idle.load(Relaxed));
+                upload.as_mut().poll(cx)
+            });
+            while !idle.load(Relaxed) {
+                assert!(tokio::time::timeout(Duration::from_millis(100), &mut counted).await.is_err());
+            }
+            assert!(tokio::time::timeout(Duration::from_secs(1), counted).await.is_err());
+            assert!(polls < 10, "{polls} polls with nothing to read");
+        }
+    }
 }
