@@ -1,5 +1,6 @@
-//! Push webhooks for the sites linked to a repository. With a GitHub App the pushes arrive through
-//! the app's single webhook; with a token, Dockfly creates a webhook of its own in the repository.
+//! Push webhooks for the sites and apps linked to a repository. With a GitHub App the pushes
+//! arrive through the app's single webhook; with a token, Dockfly creates a webhook of its own in
+//! the repository.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -30,7 +31,7 @@ pub const CONNECTION_IN_USE: ApiError = ApiError::new(
     "These sites and apps use it; disconnect them first: {sites}",
 );
 
-/// What receives a repository's pushes: a site (or an app, in phase 4).
+/// What receives a repository's pushes: a site or an app.
 pub struct HookTarget {
     pub connection_id: Option<i64>,
     pub repo: String,
@@ -60,6 +61,16 @@ pub fn site_hook(site: &store::Site) -> HookTarget {
         repo: site.git.repo.clone(),
         hook: HookState { id: site.git.webhook_id.clone(), secret: site.git.webhook_secret.clone() },
         path: site.id.to_string(),
+    }
+}
+
+/// An image app has no repository: it never gets a webhook.
+pub fn app_hook(app: &store::App) -> HookTarget {
+    HookTarget {
+        connection_id: app.git_connection_id.filter(|_| app.source != store::APP_SOURCE_IMAGE),
+        repo: app.repo.clone(),
+        hook: HookState { id: app.webhook_id.clone(), secret: app.webhook_secret.clone() },
+        path: format!("apps/{}", app.id),
     }
 }
 
