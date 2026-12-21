@@ -1,9 +1,15 @@
 pub mod access_list;
 pub mod api_token;
+pub mod build;
 pub mod certificate;
+pub mod deployment;
 pub mod dns_provider;
+pub mod git_connection;
+pub mod github_app;
+pub mod gitlab_app;
 pub mod proxy_host;
 pub mod redirect_host;
 pub mod setting;
+pub mod site;
 pub mod stream;
 pub mod user;

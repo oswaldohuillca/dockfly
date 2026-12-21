@@ -24,8 +24,11 @@ impl Default for GoTime {
 }
 
 impl GoTime {
+    /// The current time truncated to microseconds, like Go's `now()`: what a create returns
+    /// is exactly what the database reads back.
     pub fn now() -> Self {
-        Utc::now().into()
+        let t = Utc::now();
+        t.with_nanosecond(t.nanosecond() / 1000 * 1000).expect("below one second").into()
     }
 }
 
@@ -84,6 +87,13 @@ impl FromStr for GoTime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn now_has_microsecond_precision() {
+        for _ in 0..100 {
+            assert_eq!(GoTime::now().0.nanosecond() % 1000, 0);
+        }
+    }
 
     #[test]
     fn writes_gos_format() {
