@@ -29,6 +29,8 @@ const PENDING: &str = "restore-pending";
 const STAGING: &str = ".restore-staging";
 /// Records, inside the pending folder, which folder keeps the replaced data.
 const KEEP_MARKER: &str = ".keep";
+/// Written once everything was set aside; from then on, what is in `<data>` is the restored data.
+const ASIDE_DONE: &str = ".aside-done";
 /// A backup that unpacks to more than 10 GiB is taken for a tar bomb.
 const MAX_RESTORE_BYTES: u64 = 10 << 30;
 
@@ -334,31 +336,39 @@ pub fn apply_pending(data_dir: &Path) -> io::Result<Option<PathBuf>> {
         _ => {}
     }
     let marker = pending.join(KEEP_MARKER);
+    // An empty marker (a crash while writing it) counts as absent.
     let keep = match fs::read_to_string(&marker) {
-        Ok(raw) => data_dir.join(raw),
-        Err(_) => {
+        Ok(raw) if !raw.trim().is_empty() => data_dir.join(raw.trim()),
+        _ => {
             let name = format!("before-restore-{}", Utc::now().format("%Y%m%d-%H%M%S"));
-            OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&marker)?.write_all(name.as_bytes())?;
+            let tmp = pending.join(".keep.tmp");
+            OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?.write_all(name.as_bytes())?;
+            fs::rename(&tmp, &marker)?;
             data_dir.join(name)
         }
     };
     DirBuilder::new().recursive(true).mode(0o700).create(keep.join("traefik"))?;
     // The database in use, with its WAL, and everything the backup replaces.
     let current = ["dockfly.db", "dockfly.db-wal", "dockfly.db-shm"].into_iter().chain(FILES).chain(DIRS);
-    for name in current {
-        let (src, dst) = (data_dir.join(name), keep.join(name));
-        if fs::symlink_metadata(&dst).is_ok() {
-            continue; // set aside by an earlier attempt
+    let done = pending.join(ASIDE_DONE);
+    // After an interrupted run, `<data>` already holds restored entries that were absent before.
+    if fs::symlink_metadata(&done).is_err() {
+        for name in current {
+            let (src, dst) = (data_dir.join(name), keep.join(name));
+            if fs::symlink_metadata(&dst).is_ok() {
+                continue; // set aside by an earlier attempt
+            }
+            if fs::symlink_metadata(&src).is_ok() {
+                fs::rename(&src, &dst).map_err(|e| io::Error::new(e.kind(), format!("setting aside {name}: {e}")))?;
+            }
         }
-        if fs::symlink_metadata(&src).is_ok() {
-            fs::rename(&src, &dst).map_err(|e| io::Error::new(e.kind(), format!("setting aside {name}: {e}")))?;
-        }
+        File::create(&done)?;
     }
     for e in fs::read_dir(&pending)? {
         let e = e?;
         let name = e.file_name();
         // The database goes last: while it is still pending, a restart comes back here.
-        if name == KEEP_MARKER || name == "dockfly.db" {
+        if name == KEEP_MARKER || name == ASIDE_DONE || name == ".keep.tmp" || name == "dockfly.db" {
             continue;
         }
         let dst = data_dir.join(&name);
@@ -617,5 +627,33 @@ mod tests {
         }
         assert!(!dir.join(PENDING).exists(), "the pending backup must disappear");
         assert!(apply_pending(dir).unwrap().is_none(), "a backup is applied once");
+    }
+
+    /// After the set-aside finished, a resumed run must not move the restored data aside again,
+    /// and an empty marker counts as absent.
+    #[test]
+    fn apply_pending_resume_keeps_restored_data() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        write(&dir.join("dockfly.db"), "new");
+        write(&dir.join("sites/1/f"), "restored");
+        write(&dir.join(PENDING).join("dockfly.db"), "new");
+        write(&dir.join(PENDING).join(KEEP_MARKER), "before-restore-2");
+        write(&dir.join(PENDING).join(ASIDE_DONE), "");
+        fs::create_dir_all(dir.join("before-restore-2")).unwrap();
+
+        apply_pending(dir).unwrap().expect("applied");
+        assert_eq!(read(&dir.join("sites/1/f")), "restored");
+        assert!(!dir.join("before-restore-2/sites").exists());
+
+        // An empty marker: the old data is still set aside, into a fresh folder.
+        write(&dir.join("secret.key"), "old");
+        write(&dir.join(PENDING).join("dockfly.db"), "newer");
+        write(&dir.join(PENDING).join(KEEP_MARKER), "");
+        let kept = apply_pending(dir).unwrap().expect("applied");
+        assert_ne!(kept, dir);
+        assert!(kept.starts_with(dir) && kept.file_name().unwrap().to_str().unwrap().starts_with("before-restore-"));
+        assert_eq!(read(&kept.join("secret.key")), "old");
+        assert_eq!(read(&dir.join("dockfly.db")), "newer");
     }
 }
