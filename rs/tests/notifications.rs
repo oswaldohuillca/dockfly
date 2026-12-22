@@ -12,6 +12,7 @@ use chrono::Utc;
 use common::{TestApp, capture, fake_docker};
 use dockfly::api::notifications::SECRET_MASK;
 use dockfly::docker::{ContainerSpec, Docker};
+use dockfly::notify::{self, Event, Severity};
 use dockfly::store::{
     APP_SOURCE_IMAGE, App, AppDeployment, AppJob, BUILD_FAILED, BUILD_QUEUED, BUILD_SUCCESS, Build, Certificate,
     DB_BACKUP_FAILED, DB_BACKUP_SUCCESS, DBBackup, DEPLOY_FAILED, DEPLOY_QUEUED, NotificationChannel, ProxyHost,
@@ -220,17 +221,21 @@ async fn channel_secrets_never_leave() {
         ("webhook", json!({"url": format!("{url}/fails/{MARKER}"), "secret": MARKER})),
     ];
     let mut answers = String::new();
+    let mut webhook_id = 0;
     for (kind, config) in kinds {
         let body = json!({"type": kind, "name": kind, "events": ["build_failed"], "config": config});
         let (status, raw) = request(&app.client, &app, Method::POST, "/notifications", body).await;
         assert_eq!(status, StatusCode::CREATED, "{kind}: {raw}");
         answers += &raw;
         let created: Value = serde_json::from_str(&raw).unwrap();
-        for f in dockfly::notify::secret_fields(kind) {
+        for f in notify::secret_fields(kind) {
             assert_eq!(created["config"][*f], SECRET_MASK, "{kind}.{f}");
         }
         // The panel sends the masked settings back.
         let id = created["id"].as_i64().unwrap();
+        if kind == "webhook" {
+            webhook_id = id;
+        }
         let edit = json!({"type": kind, "name": format!("{kind} 2"), "events": ["build_failed"], "config": created["config"]});
         let (status, raw) = request(&app.client, &app, Method::PUT, &format!("/notifications/{id}"), edit).await;
         assert_eq!(status, StatusCode::OK, "{kind}: {raw}");
@@ -244,7 +249,7 @@ async fn channel_secrets_never_leave() {
 
     // A type change has nothing to keep: the masked secret is refused, as Go.
     let to_discord = json!({"type": "discord", "name": "x", "events": ["build_failed"], "config": {"webhook_url": SECRET_MASK}});
-    let (status, raw) = request(&app.client, &app, Method::PUT, "/notifications/5", to_discord).await;
+    let (status, raw) = request(&app.client, &app, Method::PUT, &format!("/notifications/{webhook_id}"), to_discord).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{raw}");
     assert!(raw.contains("channel_config_invalid"), "{raw}");
     answers += &raw;
@@ -255,10 +260,33 @@ async fn channel_secrets_never_leave() {
     answers += &raw;
     assert!(!answers.contains(MARKER), "{answers}");
 
-    let logged = String::from_utf8_lossy(&log.0.lock().unwrap()).into_owned();
-    assert!(!logged.is_empty() && !logged.contains(MARKER), "{logged}");
-    for f in ["dockfly.db", "dockfly.db-wal"] {
-        let bytes = std::fs::read(app.dir.path().join(f)).unwrap_or_default();
+    // The background fan-out is the path that logs delivery errors: all five channels (they all
+    // want build_failed) fail and each logs one line. The subscriber is process-global, so wait
+    // for those lines rather than for any output.
+    const FAILED: &str = "could not send the notification";
+    let logged = || String::from_utf8_lossy(&log.0.lock().unwrap()).into_owned();
+    let before = logged().matches(FAILED).count();
+    app.state.notify.notify(Event {
+        kind: notify::BUILD_FAILED,
+        severity: Severity::Error,
+        title: "Build #1 of web failed".into(),
+        message: "boom".into(),
+        url: String::new(),
+        time: None,
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while logged().matches(FAILED).count() < before + 5 {
+        assert!(std::time::Instant::now() < deadline, "the five failures were never logged: {}", logged());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let logged = logged();
+    assert!(!logged.contains(MARKER), "{logged}");
+
+    let db = std::fs::read(app.dir.path().join("dockfly.db")).unwrap();
+    assert!(!db.is_empty());
+    // Only the WAL may be missing.
+    let wal = std::fs::read(app.dir.path().join("dockfly.db-wal")).unwrap_or_default();
+    for (f, bytes) in [("dockfly.db", db), ("dockfly.db-wal", wal)] {
         assert!(!bytes.windows(MARKER.len()).any(|w| w == MARKER.as_bytes()), "{f} holds a secret in clear");
     }
 }

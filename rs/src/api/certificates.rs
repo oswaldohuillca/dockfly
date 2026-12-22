@@ -268,15 +268,15 @@ pub async fn delete_custom(State(st): State<AppState>, Path(id): Path<String>) -
 /// `GET /api/certificates`: the status of every domain with SSL turned on (enabled proxy
 /// hosts and redirects, sites and apps).
 pub async fn status(State(st): State<AppState>) -> Result<Json<Vec<CertStatus>>, ApiError> {
-    Ok(Json(statuses(&st).await?))
+    Ok(Json(statuses(&st).await.map_err(internal)?))
 }
 
 /// The status of every domain with SSL turned on, now (the API and the expiry monitor).
-pub async fn statuses(st: &AppState) -> Result<Vec<CertStatus>, ApiError> {
-    let hosts = st.store.list_proxy_hosts().await.map_err(internal)?;
-    let sites = st.store.list_sites().await.map_err(internal)?;
-    let apps = st.store.list_apps().await.map_err(internal)?;
-    let redirects = st.store.list_redirects().await.map_err(internal)?;
+pub async fn statuses(st: &AppState) -> anyhow::Result<Vec<CertStatus>> {
+    let hosts = st.store.list_proxy_hosts().await?;
+    let sites = st.store.list_sites().await?;
+    let apps = st.store.list_apps().await?;
+    let redirects = st.store.list_redirects().await?;
     let mut domains: Vec<String> = hosts
         .into_iter()
         .filter(|h| h.ssl && h.enabled)
@@ -289,11 +289,11 @@ pub async fn statuses(st: &AppState) -> Result<Vec<CertStatus>, ApiError> {
     domains.dedup();
 
     let mut custom = HashMap::new();
-    for c in st.store.list_certificates().await.map_err(internal)? {
+    for c in st.store.list_certificates().await? {
         if let Some(p) = parse_cert_pem(&c.cert_pem) {
             custom.extend(c.domains.into_iter().map(|d| (d, p.info.clone())));
         }
     }
-    let acme = AcmeJson::load(&st.acme_json_path()).map_err(internal)?.certificates();
+    let acme = AcmeJson::load(&st.acme_json_path())?.certificates();
     Ok(st.tracker.status(&acme, &domains, chrono::Utc::now(), &custom))
 }

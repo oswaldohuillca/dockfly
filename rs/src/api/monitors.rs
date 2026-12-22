@@ -46,7 +46,26 @@ impl AppState {
             }));
         }
         // `stop_proxy` raises it at shutdown, with or without the proxy.
-        tokio::spawn(self.clone().run_monitors(self.acme_stop.subscribe()));
+        let monitors = tokio::spawn(self.clone().run_monitors(self.acme_stop.subscribe()));
+        // As main's `spawn_loop`: a panic must not stop the alerts silently.
+        tokio::spawn(async move {
+            if let Err(e) = monitors.await {
+                tracing::error!(error = %e, "the monitors stopped");
+            }
+        });
+    }
+
+    /// Sends `events` with a link to `path`; the public URL is read only when there is something
+    /// to send.
+    async fn send_all(&self, events: Vec<Event>, path: &str) {
+        if events.is_empty() {
+            return;
+        }
+        let url = self.panel_link(path).await;
+        for mut ev in events {
+            ev.url = url.clone();
+            self.notify.notify(ev);
+        }
     }
 
     async fn run_monitors(self, mut stop: watch::Receiver<bool>) {
@@ -193,8 +212,15 @@ impl AppState {
 
     /// Reports the certificates that expire soon (automatic renewal is failing) or have expired.
     pub async fn check_certificates(&self) {
-        let Ok(status) = certificates::statuses(self).await else { return };
-        let url = self.panel_link("/proxy-hosts").await;
+        // Go stays silent here; the next check, 12 h later, tries again.
+        let status = match certificates::statuses(self).await {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::debug!(error = %format!("{e:#}"), "checking the certificates");
+                return;
+            }
+        };
+        let mut events = Vec::new();
         for c in status.iter().filter(|c| c.status == CERT_EXPIRING || c.status == CERT_EXPIRED) {
             if !self.notify.once(&format!("cert_expiring:{}", c.domain), DAY) {
                 continue;
@@ -210,8 +236,9 @@ impl AppState {
             if !c.hint.is_empty() {
                 message = format!("{message}\n{}", c.hint);
             }
-            self.notify.notify(event(notify::CERT_EXPIRING, Severity::Warning, title, message, url.clone()));
+            events.push(event(notify::CERT_EXPIRING, Severity::Warning, title, message, String::new()));
         }
+        self.send_all(events, "/proxy-hosts").await;
     }
 
     /// Reports when a container a proxy host or an app uses goes down, and when it comes back.
@@ -246,35 +273,29 @@ impl AppState {
             uses.push(format!("app {}", a.name));
             uses.extend(a.domains);
         }
-        let url = self.panel_link("/proxy-hosts").await;
+        let mut events = Vec::new();
         for (name, uses) in &watched {
             let st = state.get(name.as_str()).copied();
             let affects = uses.join(", ");
             if st != Some("running") && down.insert(name.clone()) {
                 let what = st.map_or("does not exist".to_string(), |s| format!("is \"{s}\""));
                 let message = format!("Container {name} {what}. It affects: {affects}.");
-                self.notify.notify(event(notify::CONTAINER_DOWN, Severity::Error, format!("Container {name} is down"), message, url.clone()));
+                events.push(event(notify::CONTAINER_DOWN, Severity::Error, format!("Container {name} is down"), message, String::new()));
             } else if st == Some("running") && down.remove(name) {
                 let title = format!("Container {name} is working again");
-                self.notify.notify(event(notify::CONTAINER_RECOVERED, Severity::Success, title, format!("It affects: {affects}."), url.clone()));
+                events.push(event(notify::CONTAINER_RECOVERED, Severity::Success, title, format!("It affects: {affects}."), String::new()));
             }
         }
         // Containers nothing watches any more stop counting as down.
         down.retain(|n| watched.contains_key(n));
+        self.send_all(events, "/proxy-hosts").await;
     }
 
     /// Alerts when this server's disk, memory or CPU get close to the limit.
     pub async fn check_resources(&self, w: &mut ResourceWatch) {
         let Ok(st) = sysinfo::read(&self.config.data_dir).await else { return };
         let events = w.observe("this server", &st);
-        if events.is_empty() {
-            return;
-        }
-        let url = self.panel_link("/servers").await;
-        for mut ev in events {
-            ev.url = url.clone();
-            self.notify.notify(ev);
-        }
+        self.send_all(events, "/servers").await;
     }
 }
 
