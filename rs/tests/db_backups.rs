@@ -402,13 +402,12 @@ async fn backup_storage_setting() {
     let app = common::start().await;
     let st = &app.state;
     assert_eq!(st.backup_storage().await.unwrap().describe(), app.dir.path().join("db-backups").display().to_string());
-    // Sealed like Go writes it; S3 waits for phase 5.
+    // Sealed like Go writes it.
     let seal = |json: &str| base64::engine::general_purpose::STANDARD.encode(st.secrets.seal(json.as_bytes()));
     st.store.set_setting("backup_storage", &seal(r#"{"type":"local"}"#)).await.unwrap();
     assert!(st.backup_storage().await.is_ok());
     st.store.set_setting("backup_storage", &seal(r#"{"type":"s3","bucket":"b","secret_key":"hunter2"}"#)).await.unwrap();
-    let err = st.backup_storage().await.err().expect("S3 is not available yet");
-    assert_eq!(err.to_string(), "S3 backup storage is not available yet");
+    assert_eq!(st.backup_storage().await.unwrap().describe(), "s3://b");
     st.store.set_setting("backup_storage", "not base64 !").await.unwrap();
     assert!(st.backup_storage().await.is_err());
 }
