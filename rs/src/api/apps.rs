@@ -274,8 +274,10 @@ async fn state(st: &AppState, app: &App) -> String {
     let Some(container) = app.current.as_ref().map(|c| c.container.as_str()).filter(|c| !c.is_empty()) else {
         return String::new();
     };
-    // Remote servers come in phase 6: until then, none is ever connected.
-    if app.server_id.is_some() {
+    // Its server's agent is not connected: there is no way to tell.
+    if let Some(server) = app.server_id
+        && st.hub.online(server).is_none()
+    {
         return "offline".into();
     }
     let Some(dc) = st.apps.docker_for(app) else { return String::new() };

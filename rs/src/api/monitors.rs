@@ -1,6 +1,7 @@
 //! What raises alerts (Go's `monitors.go`): build, deployment, job and backup results,
-//! certificate errors and expiry, containers that go down and the server's resources. Remote
-//! servers and their apps come with phase 6. Nothing here waits for a send: `notify` spawns it.
+//! certificate errors and expiry, containers that go down and the resources of this server and the
+//! remote ones, and whether their agents are connected. Nothing here waits for a send: `notify`
+//! spawns it.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -90,6 +91,7 @@ impl AppState {
         if let Some(docker) = &self.docker {
             self.check_containers(docker, &mut down).await;
         }
+        self.check_remote(&mut down).await;
         loop {
             tokio::select! {
                 _ = certs.tick() => self.check_certificates().await,
@@ -97,6 +99,7 @@ impl AppState {
                     if let Some(docker) = &self.docker {
                         self.check_containers(docker, &mut down).await;
                     }
+                    self.check_remote(&mut down).await;
                     self.check_resources(&mut resources).await;
                 }
             }
@@ -253,22 +256,9 @@ impl AppState {
         for h in hosts.into_iter().filter(|h| h.enabled && h.target_type == store::TARGET_DOCKER) {
             watched.entry(h.forward_host).or_default().extend(h.domains);
         }
-        // Plus the current container of every running app. Apps mid-deployment are skipped:
-        // with volumes, their container is stopped on purpose for a few seconds.
-        let deploying: HashSet<i64> = self
-            .store
-            .list_app_deployments_by_status(store::DEPLOY_RUNNING)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .map(|d| d.app_id)
-            .collect();
-        for a in self.store.list_apps().await.unwrap_or_default() {
-            // Apps on remote servers are phase 6's.
-            if a.server_id.is_some() || a.stopped || deploying.contains(&a.id) {
-                continue;
-            }
-            let Some(container) = a.current.as_ref().map(|d| d.container.clone()).filter(|c| !c.is_empty()) else { continue };
+        // Plus the current container of every running app on this server.
+        for a in self.watched_apps().await.into_iter().filter(|a| a.server_id.is_none()) {
+            let Some(container) = a.current.as_ref().map(|d| d.container.clone()) else { continue };
             let uses = watched.entry(container).or_default();
             uses.push(format!("app {}", a.name));
             uses.extend(a.domains);
@@ -286,15 +276,92 @@ impl AppState {
                 events.push(event(notify::CONTAINER_RECOVERED, Severity::Success, title, format!("It affects: {affects}."), String::new()));
             }
         }
-        // Containers nothing watches any more stop counting as down.
-        down.retain(|n| watched.contains_key(n));
+        // Containers nothing watches any more stop counting as down (the remote servers' entries
+        // are `check_remote`'s: dropping them here would report the outage every minute).
+        down.retain(|n| watched.contains_key(n) || n.starts_with("server:"));
         self.send_all(events, "/proxy-hosts").await;
     }
 
-    /// Alerts when this server's disk, memory or CPU get close to the limit.
+    /// The apps whose container should be running, with one: not stopped and not mid-deployment
+    /// (with volumes, their container is stopped on purpose for a few seconds).
+    async fn watched_apps(&self) -> Vec<store::App> {
+        let deploying: HashSet<i64> = self
+            .store
+            .list_app_deployments_by_status(store::DEPLOY_RUNNING)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|d| d.app_id)
+            .collect();
+        let has_container = |a: &store::App| a.current.as_ref().is_some_and(|d| !d.container.is_empty());
+        let apps = self.store.list_apps().await.unwrap_or_default();
+        apps.into_iter().filter(|a| !a.stopped && !deploying.contains(&a.id) && has_container(a)).collect()
+    }
+
+    /// Watches the remote servers (is their agent connected?) and the containers of their apps.
+    /// `down` is `check_containers`'s: the servers are `server:<id>`, their containers
+    /// `server:<id>/<container>`.
+    pub async fn check_remote(&self, down: &mut HashSet<String>) {
+        let Ok(servers) = self.store.list_servers().await else { return };
+        let mut online = HashSet::new();
+        for sv in &servers {
+            let connected = self.hub.online(sv.id).is_some();
+            if connected {
+                online.insert(sv.id);
+            }
+            let key = format!("server:{}", sv.id);
+            // A server that never connected is not "down": it isn't installed yet.
+            if !connected && sv.last_seen_at.is_some() && down.insert(key.clone()) {
+                let message = "Its agent is not connected to the panel. Its apps keep serving with their last configuration, but they can't be deployed or monitored.";
+                let title = format!("Server {} is disconnected", sv.name);
+                self.notify_at(event(notify::SERVER_DOWN, Severity::Error, title, message.into(), String::new()), "/servers").await;
+            } else if connected && down.remove(&key) {
+                let title = format!("Server {} is connected again", sv.name);
+                self.notify_at(event(notify::SERVER_UP, Severity::Success, title, String::new(), String::new()), "/servers").await;
+            }
+        }
+        for a in self.watched_apps().await {
+            let (Some(server), Some(container)) = (a.server_id, a.current.as_ref().map(|d| d.container.clone())) else { continue };
+            // With no connection we know nothing about its containers.
+            if !online.contains(&server) {
+                continue;
+            }
+            // The agent dropped since the check above: still nothing known.
+            let Some(docker) = self.apps.docker_for(&a) else { continue };
+            let running = docker.inspect_container(&container).await.is_ok_and(|info| info.running);
+            let key = format!("server:{server}/{container}");
+            let link = format!("/apps/{}", a.id);
+            if !running && down.insert(key) {
+                let message = format!("Its container {container} is not running. It affects: {}.", a.domains.join(", "));
+                let title = format!("App {} is down", a.name);
+                self.notify_at(event(notify::CONTAINER_DOWN, Severity::Error, title, message, String::new()), &link).await;
+            } else if running && down.remove(&key) {
+                let title = format!("App {} is working again", a.name);
+                self.notify_at(event(notify::CONTAINER_RECOVERED, Severity::Success, title, String::new(), String::new()), &link).await;
+            }
+        }
+    }
+
+    /// Sends one event with a link to `path`.
+    async fn notify_at(&self, mut ev: Event, path: &str) {
+        ev.url = self.panel_link(path).await;
+        self.notify.notify(ev);
+    }
+
+    /// Alerts when the disk, memory or CPU of this server and of the connected remote ones get
+    /// close to the limit.
     pub async fn check_resources(&self, w: &mut ResourceWatch) {
-        let Ok(st) = sysinfo::read(&self.config.data_dir).await else { return };
-        let events = w.observe("this server", &st);
+        let mut events = Vec::new();
+        if let Ok(st) = sysinfo::read(&self.config.data_dir).await {
+            events.extend(w.observe("this server", &st));
+        }
+        for sv in self.store.list_servers().await.unwrap_or_default() {
+            // With no connection (or an old agent) there is no reading: nothing is alerted and
+            // nothing is considered resolved.
+            if let Ok(st) = self.remote_stats(sv.id).await {
+                events.extend(w.observe(&sv.name, &st));
+            }
+        }
         self.send_all(events, "/servers").await;
     }
 }

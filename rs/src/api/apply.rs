@@ -114,6 +114,9 @@ impl AppState {
         });
         self.shared.certs.replace(&custom, &acme);
         self.acme_wanted.send_replace((wanted, custom));
+        // Still under the lock, so the pushes are numbered in the order of the applies; the sending
+        // itself is a task of its own.
+        self.push_servers(&plan.remote, &plan.dynamic.middlewares).await;
         Ok(())
     }
 
