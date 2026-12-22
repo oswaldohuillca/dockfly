@@ -153,6 +153,11 @@ pub fn login_key(email: &str) -> String {
 pub struct LoginInput {
     email: String,
     password: String,
+    // The panel's form sends the setup fields too (Go decodes into the same struct): ignored.
+    #[allow(dead_code)]
+    name: String,
+    #[allow(dead_code)]
+    setup_token: String,
 }
 
 pub async fn login(
@@ -210,5 +215,13 @@ mod tests {
         assert_eq!(go_time(t("2026-12-18T10:00:00Z")), "2026-12-18T10:00:00Z");
         assert_eq!(go_time(t("2026-12-18T10:00:00.120000Z")), "2026-12-18T10:00:00.12Z");
         assert_eq!(go_time(t("2026-12-18T10:00:00.123456Z")), "2026-12-18T10:00:00.123456Z");
+    }
+
+    #[test]
+    fn login_accepts_name_and_setup_token() {
+        // The panel sends one form for both; an unknown field would be a 400.
+        let body = r#"{"email":"a@b.c","password":"x","name":"Ana","setup_token":"t"}"#;
+        assert!(serde_json::from_str::<LoginInput>(body).is_ok());
+        assert!(serde_json::from_str::<LoginInput>(r#"{"email":"a@b.c","other":1}"#).is_err());
     }
 }

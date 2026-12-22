@@ -6,6 +6,7 @@ pub mod archive;
 pub mod client;
 pub mod containers;
 pub mod exec;
+mod recreate;
 
 use std::fmt;
 use std::io;
