@@ -94,20 +94,27 @@ async fn proxy_forwards() {
 
 const IMAGE: &str = "ghcr.io/dockfly/dockfly:test";
 
-async fn docker_with_self() -> (fake_docker::FakeDocker, Docker) {
+/// The ID the fake reports for every container's image.
+const IMAGE_ID: &str = "sha256:0";
+
+/// Dockfly's own container runs `IMAGE`, whose ID is `IMAGE_ID`; returns what Dockfly reads of it.
+async fn docker_with_self() -> (fake_docker::FakeDocker, Docker, SelfInfo) {
     let fake = fake_docker::start().await;
     fake.add_image(IMAGE);
-    fake.set_self(SelfInfo { image: IMAGE.into(), ips: BTreeMap::from([("dockfly".into(), "172.18.0.2".into())]), mounts: vec![] });
+    fake.add_image(IMAGE_ID);
+    let ips = BTreeMap::from([("dockfly".into(), "172.18.0.2".into())]);
+    fake.set_self(SelfInfo { image: IMAGE.into(), ips, ..Default::default() });
     let docker = Docker::connect(&fake.socket()).unwrap();
-    (fake, docker)
+    let me = docker.self_info().await.expect("Dockfly's container");
+    (fake, docker, me)
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn build_network_is_internal_and_dockfly_stays_out() {
-    let (fake, docker) = docker_with_self().await;
-    assert_eq!(egress::start(&docker, IMAGE).await.unwrap(), "http://dockfly-egress:3128");
+    let (fake, docker, me) = docker_with_self().await;
+    assert_eq!(egress::start(&docker, &me).await.unwrap(), "http://dockfly-egress:3128");
     // At the next startup the networks exist: the build network's 409 is fine.
-    assert_eq!(egress::start(&docker, IMAGE).await.unwrap(), "http://dockfly-egress:3128");
+    assert_eq!(egress::start(&docker, &me).await.unwrap(), "http://dockfly-egress:3128");
 
     let networks = fake.requests_to("/networks/create");
     let build = networks.iter().find(|r| r.json()["Name"] == "dockfly-build").expect("the build network");
@@ -131,9 +138,9 @@ async fn build_network_is_internal_and_dockfly_stays_out() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn egress_container_is_locked_down() {
-    let (fake, docker) = docker_with_self().await;
-    egress::start(&docker, IMAGE).await.unwrap();
-    egress::start(&docker, IMAGE).await.unwrap();
+    let (fake, docker, me) = docker_with_self().await;
+    egress::start(&docker, &me).await.unwrap();
+    egress::start(&docker, &me).await.unwrap();
 
     let requests = fake.requests();
     let creates: Vec<usize> = (0..requests.len()).filter(|&i| requests[i].path == "/containers/create").collect();
@@ -145,7 +152,9 @@ async fn egress_container_is_locked_down() {
     let create = &requests[creates[1]];
     assert!(create.query.contains("name=dockfly-egress"), "{}", create.query);
     let body = create.json();
-    assert_eq!(body["Image"], IMAGE);
+    // By ID: a project that retags IMAGE does not change what runs.
+    assert_eq!((me.image.as_str(), me.image_id.as_str()), (IMAGE, IMAGE_ID));
+    assert_eq!(body["Image"], IMAGE_ID);
     assert_eq!(body["Cmd"], json!(["egress"]));
     assert_eq!(body["User"], "65534:65534");
     assert_eq!(body["Labels"], json!({"dockfly.role": "egress"}));

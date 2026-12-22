@@ -239,7 +239,7 @@ async fn egress_off_or_missing() {
     for (open, in_docker) in [(true, true), (false, false)] {
         let fake = fake_docker::start().await;
         if in_docker {
-            fake.set_self(SelfInfo { image: "ghcr.io/dockfly/dockfly:1".into(), ips: BTreeMap::from([("bridge".to_string(), "172.17.0.2".to_string())]), mounts: vec![] });
+            fake.set_self(SelfInfo { image: "ghcr.io/dockfly/dockfly:1".into(), ips: BTreeMap::from([("bridge".to_string(), "172.17.0.2".to_string())]), ..Default::default() });
         }
         let (git, data) = (fake_git::start().await, seeded().await);
         let socket = fake.socket();

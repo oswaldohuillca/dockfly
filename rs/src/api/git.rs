@@ -53,7 +53,7 @@ const INVALID_BUILD_IMAGE: ApiError = bad("git_invalid_build_image", "Invalid im
 const INVALID_ENV_NAME: ApiError = bad("git_invalid_env_name", "Invalid variable name: {name}");
 const CONNECTION_MISSING: ApiError = bad("git_connection_missing", "The selected account doesn't exist");
 const BRANCH_UNREACHABLE: ApiError = bad("git_branch_unreachable", "Couldn't access {repo} ({branch}): {detail}");
-const REPO_LINK_ADMIN: ApiError =
+pub(super) const REPO_LINK_ADMIN: ApiError =
     ApiError::new(StatusCode::FORBIDDEN, "repo_link_admin_only", "Only an administrator can link a new repository");
 
 pub(super) static IMAGE: LazyLock<Regex> =

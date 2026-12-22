@@ -74,20 +74,25 @@ impl Manager {
         if app.source == store::APP_SOURCE_COMPOSE {
             return self.remove_compose(app, remove_data).await;
         }
-        let dc = self.docker_or_fail(app)?;
+        // Docker is needed only once there is something to delete: an app that never ran goes
+        // without one.
+        let dc = self.docker_for(app);
+        let need = || dc.as_ref().ok_or_else(|| anyhow!(NO_DOCKER));
         for d in self.cfg.store.list_app_deployments(app.id, 1000).await? {
             if !d.container.is_empty()
-                && let Err(e) = dc.remove_container(&d.container).await
+                && let Err(e) = need()?.remove_container(&d.container).await
             {
                 bail!("deleting {}: {e}", d.container);
             }
-            if d.image.starts_with("dockfly/") {
+            if d.image.starts_with("dockfly/")
+                && let Some(dc) = &dc
+            {
                 let _ = dc.remove_image(&d.image).await;
             }
         }
         if remove_data {
             for v in &app.volumes {
-                if let Err(e) = dc.remove_volume(&volume_name(app, v)).await {
+                if let Err(e) = need()?.remove_volume(&volume_name(app, v)).await {
                     bail!("deleting the volume {}: {e}", v.name);
                 }
             }

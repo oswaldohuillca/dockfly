@@ -308,7 +308,8 @@ impl Manager {
     }
 
     /// Stops the running backups and waits until each is recorded as failed and its temporary
-    /// file deleted. Restores are left to finish: one cut halfway leaves the database half written.
+    /// file deleted. Restores, jobs and lifecycle operations are not waited for: they are cut when
+    /// the process exits, as in Go.
     pub async fn shutdown(&self) {
         self.stopping.cancel();
         let _ = self.active.subscribe().wait_for(|n| *n == 0).await;

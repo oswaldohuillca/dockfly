@@ -21,10 +21,11 @@ use super::auth_layer::{ADMIN, CurrentUser, effective_role};
 use super::builds::{incomplete_tail, send, sse, stream_log};
 use super::domains::normalize_domains;
 use super::errors::{ApiError, internal};
-use super::git::{ENV_NAME, IMAGE, rel_dir, unexpected};
+use super::git::{ENV_NAME, IMAGE, REPO_LINK_ADMIN, rel_dir, unexpected};
 use super::json::null_default;
 use super::proxy_hosts::{OWNER_APP, apply, check_domains, check_ssl};
 use super::repo_hooks::{app_hook, ensure_webhook, problem, remove_webhook};
+use super::sites::{DEPLOYMENT_NOT_FOUND, INVALID_DEPLOYMENT_ID};
 use super::users::path_id;
 use super::{AppState, JsonBody, collection};
 use crate::apps::{self, ExecError, ExecResult};
@@ -81,12 +82,6 @@ const EXEC_TIMEOUT: ApiError = ApiError::new(
 );
 const ACCESS_ADMIN: ApiError =
     ApiError::new(StatusCode::FORBIDDEN, "app_access_admin_only", "Only an administrator can change the access list");
-// The same as the site link's (git.rs).
-const REPO_LINK_ADMIN: ApiError =
-    ApiError::new(StatusCode::FORBIDDEN, "repo_link_admin_only", "Only an administrator can link a new repository");
-const INVALID_DEPLOYMENT_ID: ApiError = bad("invalid_deployment_id", "Invalid deployment ID");
-const DEPLOYMENT_NOT_FOUND: ApiError =
-    ApiError::new(StatusCode::NOT_FOUND, "deployment_not_found", "Deployment not found");
 
 /// Limits of a command run from the panel.
 const EXEC_LIMIT: Duration = Duration::from_secs(2 * 60);
@@ -430,11 +425,7 @@ async fn remove(State(st): State<AppState>, Path(id): Path<String>, RawQuery(que
     let query = query.unwrap_or_default();
     let data = form_urlencoded::parse(query.as_bytes()).find(|(k, _)| k == "data");
     let remove_data = data.is_some_and(|(_, v)| v == "1");
-    // As in Go, an app that was never deployed has nothing in Docker: it goes without one.
-    let deployed = !st.store.list_app_deployments(app.id, 1).await.map_err(internal)?.is_empty();
-    if deployed || st.apps.docker_for(&app).is_some() {
-        st.apps.remove(&app, remove_data).await.map_err(|e| internal(format!("{e:#}")))?;
-    }
+    st.apps.remove(&app, remove_data).await.map_err(|e| internal(format!("{e:#}")))?;
     remove_webhook(&st, &app_hook(&app)).await;
     st.store.delete_app(app.id).await.map_err(internal)?;
     apply(&st).await?;

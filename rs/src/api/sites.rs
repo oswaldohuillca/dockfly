@@ -76,9 +76,9 @@ const DEPLOYMENT_ACTIVE: ApiError = ApiError::new(
     "The published deployment can't be deleted; activate another one first",
 );
 const NOT_FOUND: ApiError = ApiError::new(StatusCode::NOT_FOUND, "site_not_found", "Site not found");
-const INVALID_DEPLOYMENT_ID: ApiError =
+pub(super) const INVALID_DEPLOYMENT_ID: ApiError =
     ApiError::new(StatusCode::BAD_REQUEST, "invalid_deployment_id", "Invalid deployment ID");
-const DEPLOYMENT_NOT_FOUND: ApiError =
+pub(super) const DEPLOYMENT_NOT_FOUND: ApiError =
     ApiError::new(StatusCode::NOT_FOUND, "deployment_not_found", "Deployment not found");
 
 pub fn routes() -> Router<AppState> {

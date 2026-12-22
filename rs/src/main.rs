@@ -49,7 +49,7 @@ async fn run() -> Result<()> {
             && !state.config.build_egress_open
         {
             let proxy = match &me {
-                Some(me) => dockfly::egress::start(docker, &me.image).await,
+                Some(me) => dockfly::egress::start(docker, me).await,
                 None => Err(anyhow::anyhow!("Dockfly is not running in a container")),
             };
             match proxy {

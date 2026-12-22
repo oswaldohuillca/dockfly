@@ -219,7 +219,8 @@ Phase 4 (apps, Docker; written and never run):
   - Top-level `HostConfig` keys that Docker 20.10 reads outside `HostConfig`.
   - Containers, volumes and networks pinned to IDs, and 404s answered by the proxy itself, so a
     request never races the inspect.
-  - `docker:cli` and `dockfly/*` images protected (pull, tag, delete by name).
+  - `docker:cli`, the default site build image (`oven/bun:1`) and `dockfly/*` images protected
+    (build `t=`, pull, import, tag, delete by name).
   - `/images/load` refused.
   - Form bodies and non-ASCII `Content-Type` values refused.
   - `/session`, `/grpc` and `/build?version=2` refused.
@@ -227,7 +228,14 @@ Phase 4 (apps, Docker; written and never run):
   - `no-new-privileges=false` refused.
   - JSON keys compared case-insensitively; duplicate or non-ASCII keys refused (Docker and Go match
     loosely). An exotic Compose file Go accepted may get 403.
-  - Deleting Dockfly's images by ID or digest is not refused yet (roadmap, final verification).
+  - Deleting an image by ID, short ID or digest is refused when Docker reports one of those tags for
+    it, and answered 404 by the proxy when Docker doesn't know it.
+  - Images Dockfly runs can't be swapped by a retag: the egress proxy runs Dockfly's own image by ID,
+    and every site build pulls its image first (a local copy is used, with a warning in the log, only
+    when the pull fails).
+  - A compose project can still tag other public image names (`redis:7`, say) on the host. Image
+    apps pull before each deploy, but another compose project that uses the tag without pulling
+    runs the retagged image.
 - **Compose builds** use the classic builder (`DOCKER_BUILDKIT=0`), because BuildKit needs `/session`
   and `/grpc` and grants `network.host` by default. A Dockerfile with BuildKit-only syntax (`RUN
   --mount`, heredocs) fails in a compose app. This is the current behaviour; the decision is pending
@@ -238,8 +246,8 @@ Phase 4 (apps, Docker; written and never run):
 - A build that ends just as its time limit fires may be reported as over time (Go's deadline has
   the same window).
 - An unknown restart policy is refused before the request, with Docker's text written from memory.
-- The request body of an app's policy refuses unknown fields; Go's decoder matches names
-  case-insensitively and serde doesn't.
+- The DB backup policy body (`PUT /apps/{id}/backups/policy`) refuses unknown fields, as Go
+  does, but its field names are case-sensitive: Go's decoder matches them case-insensitively.
 - **Egress hardening, as in Go:** the proxy still reaches the host's public IP and any CONNECT port;
   all builds share one network (`dockfly-build`); the cache helper runs on the default bridge.
 

@@ -40,7 +40,7 @@ async fn no_docker() -> common::TestApp {
 /// Plays Dockfly's container, on `networks`.
 fn set_self(fake: &FakeDocker, networks: &[&str]) {
     let ips = networks.iter().enumerate().map(|(i, n)| (n.to_string(), format!("172.30.0.{}", i + 2))).collect();
-    fake.set_self(SelfInfo { image: "ghcr.io/dockfly/dockfly:1".into(), ips, mounts: vec![] });
+    fake.set_self(SelfInfo { image: "ghcr.io/dockfly/dockfly:1".into(), ips, ..Default::default() });
 }
 
 /// A container `name` on `network` (bridge when empty).

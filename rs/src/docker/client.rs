@@ -36,8 +36,10 @@ impl<T: AsyncRead + AsyncWrite + Send + Unpin> AsyncReadWrite for T {}
 /// What Dockfly needs to know about its own container.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SelfInfo {
-    /// The image the container was created from.
+    /// The image the container was created from, as named (a tag).
     pub image: String,
+    /// That image's ID (`sha256:…`): what runs, whatever the tag points to now.
+    pub image_id: String,
     /// IPs per network.
     pub ips: BTreeMap<String, String>,
     /// The host sources of its mounts (paths or volumes).
@@ -113,7 +115,8 @@ impl Docker {
             .map(|(n, e)| (n.clone(), e.ip_address.clone().unwrap_or_default()))
             .collect();
         let mounts = raw.mounts.unwrap_or_default().into_iter().filter_map(|m| m.source.filter(|s| !s.is_empty())).collect();
-        Some(SelfInfo { image: raw.config.and_then(|c| c.image).unwrap_or_default(), ips, mounts })
+        let image = raw.config.and_then(|c| c.image).unwrap_or_default();
+        Some(SelfInfo { image, image_id: raw.image.unwrap_or_default(), ips, mounts })
     }
 
     /// The networks of Dockfly's container, sorted.

@@ -457,6 +457,32 @@ async fn recover_after_restart() {
 }
 
 #[tokio::test]
+async fn remove_needs_docker_only_for_what_it_deletes() {
+    let e = setup().await;
+    let dir = tempfile::tempdir().unwrap();
+    let no_docker = manager(&e.st, &e.secrets, None, dir.path(), NETWORK);
+    const NO_DOCKER: &str = "Docker is not available: mount /var/run/docker.sock";
+    let vol = vec![AppVolume { name: "data".into(), path: "/data".into() }];
+    let app = e.create(App { volumes: vol, ..image_app("web") }).await;
+
+    // Never deployed: nothing to delete but its data.
+    no_docker.remove(&app, false).await.unwrap();
+    assert_eq!(no_docker.remove(&app, true).await.unwrap_err().to_string(), NO_DOCKER);
+
+    // A deployment that never got a container leaves only its image, which is skipped.
+    let mut d = AppDeployment { app_id: app.id, status: store::DEPLOY_FAILED.into(), trigger: "manual".into(), ..Default::default() };
+    e.st.create_app_deployment(&mut d).await.unwrap();
+    d.image = format!("dockfly/web:{}", d.id);
+    e.st.update_app_deployment(&d).await.unwrap();
+    no_docker.remove(&app, false).await.unwrap();
+
+    // A container to delete needs Docker.
+    d.container = apps::container_name(&app, d.id);
+    e.st.update_app_deployment(&d).await.unwrap();
+    assert_eq!(no_docker.remove(&app, false).await.unwrap_err().to_string(), NO_DOCKER);
+}
+
+#[tokio::test]
 async fn enqueue_rules() {
     // Without Docker nothing is queued.
     let e = setup().await;

@@ -570,7 +570,7 @@ async fn app_env_is_sealed_and_never_returned() {
     let writer = log.clone();
     let sub = tracing_subscriber::fmt()
         .with_ansi(false)
-        .with_max_level(tracing::Level::DEBUG)
+        .with_max_level(tracing::Level::TRACE)
         .with_writer(move || writer.clone())
         .finish();
     tracing::subscriber::set_global_default(sub).unwrap();

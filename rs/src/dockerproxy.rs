@@ -30,6 +30,8 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
+use crate::apps::compose::COMPOSE_IMAGE;
+use crate::build_container::DEFAULT_IMAGE;
 use crate::docker::Docker;
 
 /// The label Compose stamps on everything it creates.
@@ -240,6 +242,16 @@ impl Proxy {
             } else {
                 return Err(format!("{method} {route} is not allowed").into());
             }
+        } else if let Some(name) = rest.strip_prefix("images/").filter(|_| method == Method::DELETE) {
+            // An ID, short ID or digest does not say which image it is (check_images checked the
+            // name): ask Docker for the image's tags. Deleting by an ID removes every one of them.
+            let Some(info) = self.inspect(&format!("/images/{name}/json")).await? else {
+                return Err(Denied::Missing(format!("No such image: {name}")));
+            };
+            let tags = info["RepoTags"].as_array().map(Vec::as_slice).unwrap_or_default();
+            if let Some(tag) = tags.iter().filter_map(Value::as_str).find(|t| dockfly_image(t, "")) {
+                return Err(format!("{name} is {tag}, one of Dockfly's images: it cannot be deleted").into());
+            }
         }
         Ok(())
     }
@@ -314,8 +326,8 @@ fn deny(status: StatusCode, message: String) -> Response<ProxyBody> {
         .expect("a valid response")
 }
 
-/// Why a request is not forwarded: refused (403), or a container or network Docker does not know
-/// (404, answered by the proxy so the name is never forwarded).
+/// Why a request is not forwarded: refused (403), or a container, network or image Docker does not
+/// know (404, answered by the proxy so the name is never forwarded).
 enum Denied {
     Refused(String),
     /// Docker's 404 message.
@@ -509,9 +521,18 @@ pub fn check_route(method: &str, route: &str, query: &str) -> Result<(), String>
     Ok(())
 }
 
-/// Images are shared by every app: a project must not replace Dockfly's (`dockfly/*`, which other
-/// apps run, and the Compose helper's `docker:cli`). Exports stay allowed: `FROM` and `/archive`
-/// read the same content.
+/// Images are shared by every app: a project must not replace or delete the ones Dockfly runs by
+/// name. Those are `dockfly/*` (the apps built from a Dockerfile; any tag) and `RUN_BY_NAME` (the
+/// Compose helper's `docker:cli` and the default site build image; that exact tag). A reference is
+/// compared lowercased, without `docker.io/`, `index.docker.io/` or `library/`, and with the `tag`
+/// parameter replacing its own tag when not empty, as Docker does.
+///
+/// Refused: a build tagging one (`t=`), a pull or import naming one (`fromImage`, `repo`) or pulling
+/// every tag of a protected repository, a tag naming one (`repo`), `/images/load` (it names its
+/// images inside the tar) and a delete by one of those names. A delete by ID, short ID or digest is
+/// checked in `Proxy::check` against the tags Docker reports for the image. Dockfly's own image runs
+/// by ID, and other site build images are pulled before each build, so retagging them changes
+/// nothing. Exports stay allowed: `FROM` and `/archive` read the same content.
 pub fn check_images(method: &str, route: &str, query: &str) -> Result<(), String> {
     if route != "/build" && !route.starts_with("/images/") {
         return Ok(());
@@ -542,8 +563,10 @@ pub fn check_images(method: &str, route: &str, query: &str) -> Result<(), String
             // Docker trims one trailing ":" before pulling.
             let from = first("fromImage");
             let from = from.strip_suffix(':').unwrap_or(from);
-            // A pull with no tag anywhere fetches every tag of the repository, "cli" among them.
-            if tag.is_empty() && !from.contains('@') && split_image(from) == ("docker".into(), String::new()) {
+            // A pull with no tag anywhere fetches every tag of the repository, the protected one
+            // among them.
+            let (repo, own_tag) = split_image(from);
+            if tag.is_empty() && !from.contains('@') && own_tag.is_empty() && RUN_BY_NAME.iter().any(|r| split_image(r).0 == repo) {
                 return refused(from);
             }
             if let Some(name) = [from, first("repo")].into_iter().find(|n| dockfly_image(n, tag)) {
@@ -579,11 +602,14 @@ fn split_image(reference: &str) -> (String, String) {
     }
 }
 
+/// The images Dockfly runs by repository and tag (beyond `dockfly/*`).
+const RUN_BY_NAME: [&str; 2] = [COMPOSE_IMAGE, DEFAULT_IMAGE];
+
 /// Whether `reference`, with `tag` replacing its own when not empty, names Dockfly's images.
 fn dockfly_image(reference: &str, tag: &str) -> bool {
     let (repo, own_tag) = split_image(reference);
-    let tag = if tag.is_empty() { own_tag.as_str() } else { tag };
-    repo.starts_with("dockfly/") || (repo == "docker" && tag == "cli")
+    let tag = if tag.is_empty() { own_tag } else { tag.to_ascii_lowercase() };
+    repo.starts_with("dockfly/") || RUN_BY_NAME.iter().any(|r| split_image(r) == (repo.clone(), tag.clone()))
 }
 
 /// A JSON object read as Go's decoder reads a struct: keys match whatever their ASCII case. Keys are
@@ -1353,6 +1379,41 @@ mod tests {
         // Every networkmode value counts.
         assert!(check_route("POST", "/build", "networkmode=bridge&networkmode=host").is_err());
         assert!(check_route("POST", "/build", "networkmode=a&networkmode=b").is_ok());
+    }
+
+    #[test]
+    fn default_build_image_stays_dockfly() {
+        assert_eq!(DEFAULT_IMAGE, "oven/bun:1", "the cases below name it");
+        let refused = [
+            ("POST", "/build", "t=oven/bun:1"),
+            ("POST", "/build", "t=mine&t=docker.io/oven/bun:1"),
+            ("POST", "/images/create", "fromImage=oven/bun&tag=1"),
+            ("POST", "/images/create", "fromImage=index.docker.io/OVEN/BUN:1"),
+            ("POST", "/images/create", "fromImage=oven/bun:latest&tag=1"),
+            ("POST", "/images/create", "fromImage=oven/bun"),
+            ("POST", "/images/create", "fromImage=oven/bun:"),
+            ("POST", "/images/create", "fromSrc=-&repo=oven/bun&tag=1"),
+            ("POST", "/images/redis/tag", "repo=oven/bun&tag=1"),
+            ("POST", "/images/redis/tag", "repo=oven/bun:1&tag="),
+            ("DELETE", "/images/oven/bun:1", ""),
+            ("DELETE", "/images/docker.io/oven/bun:1", ""),
+        ];
+        for (method, route, query) in refused {
+            assert!(check_images(method, route, query).is_err(), "{method} {route}?{query}");
+        }
+        let allowed = [
+            ("POST", "/build", "t=oven/bun:2"),
+            ("POST", "/images/create", "fromImage=oven/bun&tag=1.1"),
+            ("POST", "/images/create", "fromImage=oven/bun:1-alpine"),
+            ("POST", "/images/create", "fromImage=oven/bunny"),
+            ("POST", "/images/redis/tag", "repo=oven/bun&tag=canary"),
+            ("DELETE", "/images/oven/bun:latest", ""),
+            ("GET", "/images/oven/bun:1/json", ""),
+        ];
+        for (method, route, query) in allowed {
+            assert!(check_images(method, route, query).is_ok(), "{method} {route}?{query}");
+        }
+        assert_eq!(check_images("POST", "/build", "t=oven/bun:1").unwrap_err(), "oven/bun:1 is one of Dockfly's images: it cannot be replaced");
     }
 
     #[test]

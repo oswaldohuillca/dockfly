@@ -209,6 +209,43 @@ async fn build_limits_reach_docker() {
     assert!(!log.contains("api.example.com"), "{log}");
 }
 
+/// The build image is pulled before every build, as image apps': a tag replaced on the host (by a
+/// Compose project, say) is not what runs. A local copy only stands in when the pull fails.
+#[tokio::test(flavor = "multi_thread")]
+async fn build_image_is_pulled_every_time() {
+    let (fake, docker) = fake().await;
+    // The fake fails every pull of a reference containing "fail".
+    fake.add_image("local/fail:1");
+    let e = setup(docker, commands(), None, &[("package.json", "{}")]).await;
+
+    // The default image is pulled even though it is there.
+    let id = e.enqueue().await;
+    let (got, log) = e.wait(id).await;
+    assert!(got.finished() && got.error.is_empty(), "{log}");
+    assert!(log.contains("▶ Pulling image oven/bun:1…\n"), "{log}");
+    let pulls = fake.requests_to("/images/create");
+    assert_eq!(pulls.len(), 1);
+    assert!(pulls[0].query.starts_with("fromImage=oven/bun:1"), "{}", pulls[0].query);
+
+    // A failed pull with a local copy: a warning, and the build goes on with it.
+    let local = SiteGit { build_image: "local/fail:1".into(), ..e.site.git.clone() };
+    e.st.update_site_git(e.site.id, &local).await.unwrap();
+    let id = e.enqueue().await;
+    let (got, log) = e.wait(id).await;
+    assert!(got.error.is_empty(), "{log}");
+    assert!(log.contains("⚠ could not pull it (") && log.contains("): the local copy is used\n"), "{log}");
+    assert_eq!(created(&fake, &format!("dockfly-build-{id}"))["Image"], "local/fail:1");
+
+    // With no local copy the build fails, as before.
+    let missing = SiteGit { build_image: "remote/fail:1".into(), ..e.site.git.clone() };
+    e.st.update_site_git(e.site.id, &missing).await.unwrap();
+    let id = e.enqueue().await;
+    let (got, log) = e.wait(id).await;
+    assert_eq!(got.status, "failed", "{log}");
+    assert!(got.error.starts_with("pulling image remote/fail:1"), "{}", got.error);
+    assert!(!log.contains("the local copy is used"), "{log}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn build_containers_get_no_socket() {
     let (fake, docker) = fake().await;

@@ -22,7 +22,7 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use ipnet::IpNet;
 use tokio::net::{TcpListener, TcpStream};
 
-use crate::docker::{ContainerSpec, Docker};
+use crate::docker::{ContainerSpec, Docker, SelfInfo};
 
 /// The internal network of the builds.
 pub const NETWORK: &str = "dockfly-build";
@@ -283,7 +283,13 @@ pub async fn serve(addr: &str) -> anyhow::Result<()> {
 /// Prepares the build network and (re)creates the proxy container, with Dockfly's image,
 /// straddling that network and one with internet access. Dockfly does not join the build network:
 /// that way builds cannot reach the panel or the proxy over a private IP. Returns the proxy URL.
-pub async fn start(docker: &Docker, image: &str) -> anyhow::Result<String> {
+///
+/// The image is taken by ID, not by tag: a tag can be replaced on this host (a Compose project's
+/// build, say), the ID of the image Dockfly runs cannot.
+pub async fn start(docker: &Docker, me: &SelfInfo) -> anyhow::Result<String> {
+    if me.image_id.is_empty() {
+        anyhow::bail!("Docker gave no image ID for Dockfly's container");
+    }
     let labels = HashMap::from([("dockfly.role".to_string(), "build".to_string())]);
     match docker.create_internal_network(NETWORK, labels).await {
         Err(e) if e.status() != Some(409) => return Err(e).with_context(|| format!("creating the {NETWORK} network")),
@@ -294,7 +300,7 @@ pub async fn start(docker: &Docker, image: &str) -> anyhow::Result<String> {
     docker.remove_container(CONTAINER).await?;
     let spec = ContainerSpec {
         name: CONTAINER.into(),
-        image: image.into(),
+        image: me.image_id.clone(),
         cmd: vec!["egress".into()],
         user: "65534:65534".into(),
         labels: HashMap::from([("dockfly.role".to_string(), "egress".to_string())]),
