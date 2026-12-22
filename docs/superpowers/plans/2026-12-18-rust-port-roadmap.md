@@ -26,13 +26,22 @@ Each phase is its own plan, written when the previous one is done, and ends with
 
 The former phase 7 (the proxy) was merged into phase 2.
 
-After phase 6: switch the Dockerfile to the Rust binary (static musl on `scratch`, amd64 + arm64), release, and delete the Go code.
+Phase 6 is written (`rs/`, never compiled). After phase 6: switch the Dockerfile to the Rust binary (static musl on `scratch`, amd64 + arm64), release, and delete the Go code.
+
+## Carried from phase 6
+
+Phase 6's code is written (`rs/`) and was never compiled or run; everything waits for the final verification below. Needs the user's approval before each step:
+
+- **Release:** switch the root `Dockerfile` to the Rust build (static musl on `scratch`, amd64 and arm64); publish `:latest` (self-update assumes `oswaldohuillca/dockfly:latest`); CI passes `--build-arg DOCKFLY_VERSION=…` (Go's was `VERSION`); delete the Go code; rename the panel's "Traefik" wording.
+- **Rulings:** route pushes are JSON `PUT /routes` (mixed Go/Rust fleets lose route updates during the cutover: upgrade the panel, then the agents); no new dependencies (MCP and its JSON-RPC are hand-written); agent certificates are HTTP-01 only; self-update keeps Go's helper contract; the agent keeps `traefik_running` in `/info` and ignores `DOCKFLY_TRAEFIK_*` with a warning.
+- **Notes for the final review:** `Info` has no `Serialize` (chrono lacks the serde feature); `serve_control` 200 flush; `agent_call` errors over 1 MiB (Go truncated) and lacks `ready()`; a push counts as success on any 2xx (Go: 204); agent routes sit under `json_only`/`cross_origin`; the agent refuses more pushes than Go (duplicate names, unknown resolver or middleware); `docker_for` returns None for a `server_id` app with no remote; `Retry-After` 900 vs Go's 60; the MCP gate does not record a token's last use and ignores `Accept`/`Content-Type`; `/system/update` has no `update_unavailable` and has its own limiter; the helper restarts the old container if `stop` fails; the `agent` command needs the Docker socket.
+- **Known differences:** listed in `rs/README.md`.
 
 ## Carried from phase 5
 
 Phase 5's code is written (`rs/`) and was never compiled or run; everything waits for the final verification below.
 
-- **Phase 6:** remote servers in the monitors (`checkRemote`, remote resources, `server_down`/`server_up`); `/servers/{id}/stats` on `sysinfo::read`.
+- **Phase 6:** done in phase 6 (remote monitors, `server_down`/`server_up`, `/servers/{id}/stats`).
 - **Before release:** the meter's single lock under load (measure requests per second against phase 4).
 - **Rulings:** no S3 crate (SigV4 on hmac/sha2/reqwest); SMTP hand-written over tokio-rustls; traffic from in-process counters; S3 redirects not followed; reqwest keeps the env proxy (the link-local filter does not apply behind `HTTP(S)_PROXY`); webhook URLs unrestricted as in Go; a viewer can read `GET /backup-storage` (masked), as in Go.
 - **Known differences:** listed in `rs/README.md`.
@@ -47,7 +56,7 @@ Phase 3's code is written (`rs/`; 446 tests passed at one point, but the tests a
 - **Phase 4:** shutdown does not wait for running builds; give the build manager a cancel token and await it in `main` within the grace period.
 - **Phase 4/5:** `Hooks::{publish, status_url, on_finish}` have no time limit, and with one worker a hung one stops the queue: bound every network call made there.
 - **Phase 5:** `Hooks::on_finish` (build notifications, `TestBuildFailureIsNotified`); `acme-account.json` in the backup.
-- **Phase 6:** the CLI and MCP deploy paths over the upload API; the `healthcheck` subcommand.
+- **Phase 6:** done in phase 6 (`dockfly deploy`, MCP deploy, `healthcheck`).
 - **Before release:** HTTP/2 request bodies have no read limit (needs a cap per IP); Pebble and arm64 are still untested; drop `rs/vendor/pingora-proxy` when a release after 0.9.1 has the fix.
 - **Known differences:** listed in `rs/README.md` (git providers, OAuth, webhooks, uploads, builds, static server).
 - **User decisions still open:**
@@ -61,7 +70,7 @@ Phase 3's code is written (`rs/`; 446 tests passed at one point, but the tests a
 Phase 4's code is written (`rs/`) and was never compiled or run (no cargo, tests, Docker or Go while writing); everything waits for the final verification below.
 
 - **Phase 5:** S3 in `objstore`, `/backup-storage` and the storage half of `TestBackupStorageSettings` (until then a Go install set to S3 gets failing database backups); notifications for app deploys, failed jobs and failed backups (the hooks exist as no-ops); `sysinfo` and `TestResourceWatch`; builder `on_finish`.
-- **Phase 6:** remote servers behind `Manager::docker_for` (Docker over the tunnel through `connect_with_custom_transport`, the remote network and probe); `recreate.go` for self-update; MCP app tools.
+- **Phase 6:** done in phase 6 (remote Docker over the tunnel, self-update, MCP tools).
 - **Before release:** binary and image size with bollard (glibc and musl); `serde_yaml` is deprecated upstream.
 - **Parked, same as Go:** the egress proxy reaches the host's public IP and any CONNECT port; builds share the `dockfly-build` network; the cache helper runs on the default bridge; a volume cut mid-chown is reused; the dial budget is serial; trailers are dropped; a restore's stderr (up to 4 KiB) can quote dump rows to the admin; Go's JSON decoder matches field names case-insensitively and serde does not.
 - **Known differences:** listed in `rs/README.md`.
@@ -108,6 +117,17 @@ Postponed on 2026-12-21: no compiling or testing until every phase of the port i
    5. Traffic: a load run (`oha` or `hey`) against a proxy host, a site and an app; the panel's charts and lists show the counts exactly and plausible p50/p95; requests per second against phase 4's number (the meter's lock).
    6. Panel walk: settings (backup download and restore, with password), notifications page (create each kind, test, edit with masked secrets), backup storage page, traffic charts.
    7. Measurements: the "Rust phase 5" column (binary, image, idle RSS).
+8. **Phase 6 part** (multi-server, self-update, CLI, MCP; needs a second host or VM, a real Docker and Let's Encrypt staging), then the full suite, clippy, and the image from `rs/Dockerfile`:
+   1. Build, `cargo test`, clippy with phases 1–5; commit the updated `Cargo.lock`. Fix wave first, from the phase 6 review (the notes in "Carried from phase 6").
+   2. Tunnel parity: a **Go agent** (v0.9.0, Traefik inside) against the Rust panel on a second host or VM: it connects, `GET /servers` shows it online, an image app deploys on it, stats and probe work, route pushes warn once, the app keeps serving with the agent's last Traefik config; then the Rust agent against the Rust panel: the same plus routes with a real certificate over HTTP-01 (Let's Encrypt staging), a `dns-*` route, a panel restart and an agent restart with the panel down (routes persist).
+   3. Mixed: Rust agent against a Go panel (connects, Docker works, `PUT /dynamic` refused with the 501 text).
+   4. Remote monitors: stop the agent container, then `server_down`; start it, then `server_up`; stop an app container on the remote, then `container_down`.
+   5. Self-update: a Go panel updates itself to the Rust image from the panel (backup, pull, helper, health); the reverse (Rust to a Go tag); a forced unhealthy image rolls back; `docker run <rust image> healthcheck` and the image's `HEALTHCHECK` report healthy.
+   6. CLI: `dockfly deploy` of a real `dist/` against the Rust panel (also over HTTPS through the proxy); `dockfly reset-2fa` on a user with 2FA; `DOCKFLY_LOG_LEVEL=debug`.
+   7. MCP: a real MCP client (Claude Code or the inspector) connects with an API token, lists the 11 tools, creates an app, deploys, reads the log, sets a variable.
+   8. Panel walk: Servers page (add, command, token rotation, delete, stats, disconnected state), the update banner, an app on a remote server (deploy, logs, console through the tunnel, stats, stop/start).
+   9. Measurements: the "Rust phase 6" column (binary, image, idle RSS of the panel and of the agent), RSS of the agent proxying a 1 GiB download, a Docker log stream over the tunnel.
+   10. Then the pre-release list below, **each step with the user's approval:** the arm64 image, Pebble, the Dockerfile switch to the Rust binary, the release (`:latest`, CI's `DOCKFLY_VERSION`), and deleting the Go code.
 
 ## Carried from phase 2
 
@@ -116,7 +136,7 @@ Phase 2 is done (`rs/`, 244 tests; Go v0.9.0 and Rust answer the same JSON on th
 - **Phase 3:** sites, apps and previews in the routing snapshot (filled empty today); `check_domains`, `/certificates` and access-list usage must also look at sites; the static table.
 - **Phase 4:** the same for apps; Docker reachability for `docker` targets, `/docker/containers` (a stub today), stream `published` (`null` today), `docker_available` (`false` today).
 - **Phase 5:** traffic metrics (in-process counters replace Traefik's Prometheus entrypoint), certificate-error notifications, `acme-account.json` in the backup (Go's backup has no such file).
-- **Phase 6:** remote route pushes and the agent's proxy; the `healthcheck` subcommand, which the Dockerfile's `HEALTHCHECK` runs.
+- **Phase 6:** done in phase 6 (route pushes, the agent's proxy, `healthcheck`).
 - **Frontend wording:** the panel header still says "Traefik".
 - **Before release:** a limit on connections per client IP (an open HTTP/2 request body has no read limit); try `panic = "abort"` and `cargo bloat` for size; release note that DNS providers outside the nine in the catalog can't renew.
 - **Pending from phase 2:** the ACME end-to-end run against Pebble and the arm64 image build. The browser walk of the proxy pages joins phase 3's panel check.
@@ -126,6 +146,6 @@ Phase 2 is done (`rs/`, 244 tests; Go v0.9.0 and Rust answer the same JSON on th
 Phase 1 is done (`rs/`, 69 tests). Items left for later phases:
 
 - **Phase 2:** the session cookie name and `Secure` flag must follow the Traefik supervisor as in Go (`sessionCookieName`/`cookieSecure`); today they follow `X-Forwarded-Proto` (`shortcut:` comment in `rs/src/api/session.rs`). Rename `secrets::Box` before it spreads. Decide trailing-slash routes once (chi accepts `/x/`; likely a NormalizePath layer). Every new time column uses `GoTime`.
-- **Phase 6:** `reset-2fa` CLI subcommand (`two_factor::reset_2fa` exists); `DOCKFLY_LOG_LEVEL`; `LoginInput` should accept `name`/`setup_token` like Go if the CLI or MCP sends them.
+- **Phase 6:** `reset-2fa` and `DOCKFLY_LOG_LEVEL` done in phase 6. `LoginInput` should accept `name`/`setup_token` like Go if the CLI or MCP sends them (check).
 - **Before the Dockerfile switch:** run Go v0.9.0 once against a fixture copy that Rust has written to (downgrade check); build and test the arm64 image; CI must build `web/dist` before `cargo test`.
 - **Known differences kept:** idle keep-alive connections close after 10 s (Go: 2 min); DB errors on session lookup answer 500 (Go: 401); `JsonBody` is stricter than Go's decoder (case-sensitive names, no trailing data, no `null` strings); no `X-RateLimit-*` headers.

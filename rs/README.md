@@ -1,7 +1,6 @@
 # Dockfly (Rust port)
 
-Phases 1 to 5 of the Rust port. The binary reads the same data directory as the Go server.
-Routes of later phases answer with a JSON 404.
+Phases 1 to 6 of the Rust port. The binary reads the same data directory as the Go server.
 
 - **Phase 1:** setup, login + 2FA, logout, sessions, users, invites, password change, API tokens
   and the embedded panel.
@@ -23,6 +22,29 @@ Routes of later phases answer with a JSON 404.
   backups (`/backup-storage`), notification channels (webhook, Discord, Slack, Telegram, email) with
   their events and monitors (certificate expiry, stopped containers, disk, memory and CPU), and the
   traffic charts, fed by counters inside the proxy.
+- **Phase 6:** remote servers (the panel's tunnel hub, the `dockfly agent` subcommand with its own
+  small proxy, route pushes, remote monitors), self-update from the panel, the CLI (`deploy`,
+  `healthcheck`, `reset-2fa`) and the MCP endpoint for AI agents.
+
+## Commands
+
+| Command | |
+|---|---|
+| `dockfly` | The server (panel, proxy, API) |
+| `dockfly agent --join URL --token dfa_…` | Agent for a remote server. Also `DOCKFLY_PANEL_URL`, `DOCKFLY_AGENT_TOKEN`, `DOCKFLY_AGENT_INSECURE=1` (`--insecure`). The full command is in the panel: Servers, Add server |
+| `dockfly deploy <dir> --site <name> [--url URL] [--token TOKEN]` | Publishes a directory as a new deployment of a site. `DOCKFLY_URL` and `DOCKFLY_TOKEN` are read when the flags are missing (create a token in My account, API tokens) |
+| `dockfly healthcheck` | Asks `DOCKFLY_LISTEN` for its health; exit 0 when healthy. The image's `HEALTHCHECK` runs it |
+| `dockfly reset-2fa <email>` | Turns off two-factor for a user; reads `DOCKFLY_DATA_DIR` and `DOCKFLY_DATABASE_URL` |
+| `dockfly self-update <container> <image>` | The helper that the panel's update runs (backup, pull, recreate, health check, rollback). Not for hand use |
+| `dockfly backup`, `dockfly restore` | See below |
+| `dockfly egress` | The build egress proxy's container command |
+
+`DOCKFLY_LOG_LEVEL` (`debug`, `info`, `warn`, `error`; default `info`) sets the log level of the server and of
+the agent.
+
+The agent reads `DOCKFLY_DATA_DIR` (`/data`), `DOCKFLY_DOCKER_SOCKET`, `DOCKFLY_NETWORK` (`dockfly`),
+`DOCKFLY_HTTP_ADDR` (`:80`), `DOCKFLY_HTTPS_ADDR` (`:443`) and `DOCKFLY_ACME_EMAIL`;
+`DOCKFLY_TRAEFIK=off` turns its proxy off.
 
 ## Backup and restore from the command line
 
@@ -53,7 +75,7 @@ The build needs `cmake` (zlib-ng, through Pingora) and a C toolchain. Without th
 
 Image (build from the repo root):
 
-    docker build -f rs/Dockerfile -t dockfly-rs .
+    docker build -f rs/Dockerfile --build-arg DOCKFLY_VERSION=dev -t dockfly-rs .
     docker run -v dockfly-data:/data -p 80:80 -p 443:443 -p 81:81 dockfly-rs
 
 ## Environment
@@ -100,7 +122,7 @@ Apps run as containers on Dockfly's Docker network, deployed from an image, a gi
 in a container with the egress proxy in front) or a Compose project. Compose helpers talk to a
 filtering Docker proxy, not to the host's socket, unless `DOCKFLY_COMPOSE_PROXY=0` or Dockfly runs
 outside Docker. `dockfly egress` is the subcommand the egress container runs (it starts on
-`scratch`). The free-disk check looks at `/data` only, as in Go. Remote servers wait for phase 6.
+`scratch`). The free-disk check looks at `/data` only, as in Go.
 
 ## Test
 
@@ -112,7 +134,38 @@ outside Docker. `dockfly egress` is the subcommand the egress container runs (it
 
 ## Known differences from Go v0.9.0 + Traefik v3.7
 
-Phase 1's differences still apply (see the roadmap). Proxy:
+Phase 1's differences still apply (see the roadmap). Phase 6 (written and never run):
+
+- **Route pushes** to remote servers are JSON `PUT /routes`, not Traefik YAML on `PUT /dynamic`: the
+  Rust agent has no Traefik. Mixed fleets work only during the cutover:
+  - A Go agent on a Rust panel connects and runs Docker, stats, probes and deploys, but answers 404 to
+    route pushes. The panel logs one warning per connection and the server keeps its last Traefik
+    config. Upgrade the panel first, then each agent (`docker pull` and recreate, same command).
+  - A Rust agent on a Go panel connects and runs Docker, but answers 501 to `PUT /dynamic`
+    (`this agent takes routes as JSON: update the panel`), so its routes don't change.
+- **Agents issue certificates by HTTP-01 only.** A `dns-*` route on a remote server falls back (Go's
+  agent issued none for them either); wildcards are unsupported there.
+- **Agents** ignore `DOCKFLY_TRAEFIK_BIN` and `DOCKFLY_TRAEFIK_LOG_LEVEL` with a warning. `GET /info`
+  keeps the `traefik_running` key. The agent needs the Docker socket to start (Go's did not check).
+- **The agent refuses more route pushes than Go:** duplicate route names, an unknown resolver, an
+  unknown middleware, a non-http(s) URL and a bad domain answer 400. A push counts as done on any 2xx
+  (Go: 204). A response from the agent over 1 MiB is an error (Go truncated it).
+- **Compose** apps stay on the main server, as in Go.
+- **Self-update** keeps Go's helper contract (`dockfly-updater`, labels, command), so Go and Rust
+  images can replace each other, assuming the Rust image is published as
+  `oswaldohuillca/dockfly:latest`. There is no `update_unavailable` 404 on `/system/update` (the updater
+  always exists), its POST has its own limit of 10 a minute, backup errors read `backup: …`, and the
+  helper starts the old container again if `stop` fails.
+- **Dockerfile build arg:** `DOCKFLY_VERSION` instead of Go's `VERSION`. CI must pass
+  `--build-arg DOCKFLY_VERSION=…`.
+- **MCP** is hand-written (no SDK): it answers the protocol versions it knows, takes bodies up to
+  1 MiB, and its tool schemas are written by hand. Bad arguments are JSON-RPC `-32602` errors. After
+  too many bad tokens it answers `Retry-After: 900` (Go: 60; the lockout here lasts 15 minutes). The
+  gate does not record a token's last use and does not check the client's `Accept` or `Content-Type`.
+- **Agent tokens and the CLI** work as in Go (`dfa_…` tokens shown once, only their SHA-256 stored).
+  The CLI turns CR/LF in multipart file names into `_`.
+
+Proxy:
 
 - **Compression:**
   - Pingora compresses only an allow-list of content types (`text/*`, `application/*`,
@@ -326,7 +379,7 @@ Not carried from Go's Traefik setup:
 
 ## Measurements (amd64)
 
-Phase 4's and phase 5's columns (binary glibc and musl, image, idle RSS with Docker present) are
+Phase 4's, phase 5's and phase 6's columns (the panel's and the agent's idle RSS, and the agent's RSS proxying a 1 GiB download, are new) (binary glibc and musl, image, idle RSS with Docker present) are
 measured in the final verification, not here yet.
 
 | | Rust phase 3 | Rust phase 2 | Rust phase 1 | Go `ghcr.io/oswaldohuillca/dockfly:latest` |
