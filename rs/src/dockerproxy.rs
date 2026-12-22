@@ -98,7 +98,7 @@ impl Proxy {
                 tracing::warn!(project = %project, method = %parts.method, path = %parts.uri.path(), reason = %reason, "docker proxy: request refused");
                 return deny(StatusCode::FORBIDDEN, format!("Dockfly: {reason}"));
             }
-            // Docker's own answer: forwarding the name could reach a container created since.
+            // Docker's own answer: forwarding the name could reach a container or network created since.
             Err(Denied::Missing(message)) => return deny(StatusCode::NOT_FOUND, message),
         }
         match self.forward(Request::from_parts(parts, body), stop).await {
@@ -314,8 +314,8 @@ fn deny(status: StatusCode, message: String) -> Response<ProxyBody> {
         .expect("a valid response")
 }
 
-/// Why a request is not forwarded: refused (403), or a container Docker does not know (404, answered
-/// by the proxy so the name is never forwarded).
+/// Why a request is not forwarded: refused (403), or a container or network Docker does not know
+/// (404, answered by the proxy so the name is never forwarded).
 enum Denied {
     Refused(String),
     /// Docker's 404 message.
@@ -517,11 +517,14 @@ pub fn check_images(method: &str, route: &str, query: &str) -> Result<(), String
         return Ok(());
     }
     let pairs: Vec<(String, String)> = url::form_urlencoded::parse(query.as_bytes()).map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
-    // Docker reads the first value of a parameter, so no client sends two; `t` on /build is the
-    // exception (every one is a tag, and every one is checked).
-    for (i, (k, _)) in pairs.iter().enumerate() {
-        if pairs[..i].iter().any(|(p, _)| p == k) && !(route == "/build" && k == "t") {
-            return Err(format!("the query parameter {k} is repeated"));
+    // On POST /images/*, Docker reads these with `Form.Get` (the first value only), so no client
+    // sends two. /build reads lists (`t`, `extrahosts`…) and checks every value of `t` and
+    // `networkmode`; the GET routes check nothing here.
+    if method == "POST" && route.starts_with("/images/") {
+        for (i, (k, _)) in pairs.iter().enumerate() {
+            if ["tag", "fromImage", "repo", "fromSrc"].contains(&k.as_str()) && pairs[..i].iter().any(|(p, _)| p == k) {
+                return Err(format!("the query parameter {k} is repeated"));
+            }
         }
     }
     let first = |key: &str| pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str()).unwrap_or_default();
@@ -536,7 +539,9 @@ pub fn check_images(method: &str, route: &str, query: &str) -> Result<(), String
         }
         "POST" if route == "/images/load" => return Err("/images/load is not allowed".into()),
         "POST" if route == "/images/create" => {
+            // Docker trims one trailing ":" before pulling.
             let from = first("fromImage");
+            let from = from.strip_suffix(':').unwrap_or(from);
             // A pull with no tag anywhere fetches every tag of the repository, "cli" among them.
             if tag.is_empty() && !from.contains('@') && split_image(from) == ("docker".into(), String::new()) {
                 return refused(from);
@@ -549,6 +554,12 @@ pub fn check_images(method: &str, route: &str, query: &str) -> Result<(), String
             let repo = first("repo");
             if dockfly_image(repo, tag) {
                 return refused(repo);
+            }
+        }
+        "DELETE" => {
+            let name = route.strip_prefix("/images/").unwrap_or_default();
+            if !name.is_empty() && dockfly_image(name, "") {
+                return Err(format!("{name} is one of Dockfly's images: it cannot be deleted"));
             }
         }
         _ => {}
@@ -1300,7 +1311,14 @@ mod tests {
             ("POST", "/images/redis/tag", "repo=docker&tag=&tag=cli"),
             ("POST", "/images/create", "fromImage=docker&tag="),
             ("POST", "/images/create", "fromImage=docker:cli&tag="),
-            ("POST", "/build", "t=x&networkmode=a&networkmode=b"),
+            ("POST", "/images/create", "fromImage=docker&fromImage=redis"),
+            // Fix round 4: Docker trims one trailing ":"; Dockfly's images are not deleted.
+            ("POST", "/images/create", "fromImage=docker:cli:"),
+            ("POST", "/images/create", "fromImage=docker:"),
+            ("DELETE", "/images/docker:cli", ""),
+            ("DELETE", "/images/docker.io/library/docker:cli", ""),
+            ("DELETE", "/images/dockfly/web:3", ""),
+            ("DELETE", "/images/DOCKFLY/web", ""),
         ];
         for (method, route, query) in refused {
             assert!(check_images(method, route, query).is_err(), "{method} {route}?{query}");
@@ -1316,6 +1334,10 @@ mod tests {
             ("POST", "/images/redis/tag", "repo=docker:cli&tag=27"),
             ("POST", "/images/create", "fromSrc=-&repo=docker&tag="),
             ("GET", "/images/json", "filters=a"),
+            ("POST", "/build", "t=x&t=y&extrahosts=a:1.2.3.4&extrahosts=b:1.2.3.5&securityopt=x&securityopt=y"),
+            ("POST", "/build", "t=x&networkmode=a&networkmode=b"),
+            ("DELETE", "/images/redis:7", ""),
+            ("DELETE", "/images/docker:27-cli", ""),
             // Exports stay allowed (ruling): FROM and /archive read the same content.
             ("GET", "/images/dockfly/web:3/get", ""),
             ("GET", "/images/get", "names=redis&names=dockfly/web:3"),
@@ -1328,6 +1350,9 @@ mod tests {
         // BuildKit through /build.
         assert_eq!(check_route("POST", "/build", "t=x&version=2").unwrap_err(), "BuildKit builds (version=2) are not allowed");
         assert!(check_route("POST", "/build", "version=1").is_ok() && check_route("POST", "/build", "t=x").is_ok());
+        // Every networkmode value counts.
+        assert!(check_route("POST", "/build", "networkmode=bridge&networkmode=host").is_err());
+        assert!(check_route("POST", "/build", "networkmode=a&networkmode=b").is_ok());
     }
 
     #[test]
