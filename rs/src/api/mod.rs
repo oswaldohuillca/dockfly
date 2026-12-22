@@ -6,6 +6,7 @@ pub mod app_jobs;
 pub mod apply;
 pub mod apps;
 pub mod auth_layer;
+pub mod backup;
 pub mod builds;
 pub mod certificates;
 pub mod db_backups;
@@ -15,6 +16,8 @@ pub mod errors;
 pub mod git;
 pub mod json;
 pub mod middleware;
+pub mod monitors;
+pub mod notifications;
 pub mod oauth;
 pub mod previews;
 pub mod proxy_hosts;
@@ -27,6 +30,7 @@ mod setup_token;
 pub mod sites;
 pub mod streams;
 pub mod tokens;
+pub mod traffic;
 pub mod two_factor;
 pub mod users;
 pub mod webhooks;
@@ -42,6 +46,7 @@ use axum::handler::Handler;
 use axum::routing::{MethodRouter, any, delete, get, post, put};
 use futures_util::FutureExt;
 use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 use tower_http::catch_panic::CatchPanicLayer;
 
 use rate_limit::{Failures, RateLimit};
@@ -110,6 +115,12 @@ pub struct AppState {
     pub build_container: Option<Arc<DockerBuild>>,
     /// The image Dockfly's container runs; unset outside Docker. Set by main at startup.
     pub self_image: Arc<std::sync::OnceLock<String>>,
+    /// Sends alerts to the notification channels.
+    pub notify: Arc<crate::notify::Dispatcher>,
+    /// What the proxy counts per router; the collector stores it every minute.
+    pub meter: Arc<crate::traffic::Meter>,
+    /// Cancelled by a restore: main drains like on SIGTERM and exits so Docker restarts it.
+    pub restart: CancellationToken,
 }
 
 impl AppState {
@@ -166,7 +177,11 @@ impl AppState {
             concurrency: config.build_concurrency,
             container,
         }));
+        let notify = Arc::new(crate::notify::Dispatcher::new(store.clone(), secrets.clone()));
+        let meter: Arc<crate::traffic::Meter> = Arc::default();
         Ok(AppState {
+            notify,
+            restart: CancellationToken::new(),
             store,
             signer: Arc::new(Signer::load_or_create(&config.data_dir.join("secret.key"))?),
             secrets,
@@ -187,7 +202,9 @@ impl AppState {
                 trusted: Arc::new(config.trusted_proxies.clone()),
                 timeouts: Default::default(),
                 resolves_to: None,
+                meter: meter.clone(),
             },
+            meter,
             config: Arc::new(config),
             streams: Arc::default(),
             tracker: Arc::default(),
@@ -237,7 +254,8 @@ pub fn router_with_authed(state: AppState, extra: Router<AppState>, authed_extra
         // Invitations and password changes: authenticated by the signed link.
         .route("/invite/{token}", get(account::get_invite).post(account::accept_invite.layer(auth_limit)))
         .merge(oauth::public_routes())
-        .merge(webhooks::public_routes());
+        .merge(webhooks::public_routes())
+        .merge(backup::public_routes());
 
     // Routes that require a session or an API token.
     let authed = authed_extra;
@@ -270,6 +288,9 @@ pub fn router_with_authed(state: AppState, extra: Router<AppState>, authed_extra
         .merge(apps::routes())
         .merge(app_jobs::routes())
         .merge(db_backups::routes())
+        .merge(backup::routes())
+        .merge(notifications::routes())
+        .merge(traffic::routes())
         .merge(docker::routes())
         .route("/status", get(apply::status))
         .route("/auth/me", get(session::me))

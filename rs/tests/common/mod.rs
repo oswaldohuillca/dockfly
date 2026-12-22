@@ -1,6 +1,7 @@
 // Shared by the integration tests; each test binary uses a different subset.
 #![allow(dead_code)]
 
+pub mod capture;
 pub mod fake_docker;
 pub mod fake_git;
 
