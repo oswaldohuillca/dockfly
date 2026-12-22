@@ -77,7 +77,7 @@ pub(super) fn parse_http_url(raw: &str) -> Option<Url> {
 /// The addresses that must not be reached even when an admin configures the destination: the cloud
 /// metadata endpoint (169.254.169.254, fe80::/10) and the unspecified address. Loopback and private
 /// ones are allowed, for a self-hosted GitLab.
-fn link_local_or_unspecified(ip: IpAddr) -> bool {
+pub(crate) fn link_local_or_unspecified(ip: IpAddr) -> bool {
     match ip.to_canonical() {
         IpAddr::V4(v4) => v4.is_link_local() || v4.is_unspecified() || v4.octets()[..3] == [224, 0, 0],
         IpAddr::V6(v6) => v6.is_unicast_link_local() || v6.is_unspecified() || v6.segments()[0] & 0xff0f == 0xff02,
@@ -98,7 +98,7 @@ fn filter_answer(addrs: impl Iterator<Item = SocketAddr>) -> Result<Vec<SocketAd
 }
 
 /// Filters what the connection will really use, so a DNS answer that changes gains nothing.
-struct SafeResolver;
+pub(crate) struct SafeResolver;
 
 impl reqwest::dns::Resolve for SafeResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
