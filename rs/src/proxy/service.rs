@@ -116,6 +116,10 @@ impl Drop for InFlight {
 
 pub struct RequestCtx {
     router: Option<Arc<Router>>,
+    /// The router that matched, even when it answered itself (a redirect, a refusal): what the
+    /// traffic counters need, while `router` stays for the requests that reach an upstream.
+    matched: Option<Arc<Router>>,
+    started: std::time::Instant,
     secure: bool,
     /// The TCP peer.
     peer: Option<IpAddr>,
@@ -144,6 +148,8 @@ impl ProxyHttp for DockflyProxy {
         self.in_flight.fetch_add(1, Ordering::SeqCst);
         RequestCtx {
             router: None,
+            matched: None,
+            started: std::time::Instant::now(),
             secure: false,
             peer: None,
             path: String::new(),
@@ -213,6 +219,7 @@ impl ProxyHttp for DockflyProxy {
             return respond(session, 404, &headers, "404 page not found\n".into()).await;
         };
 
+        ctx.matched = Some(router.clone());
         for step in &router.steps {
             match step {
                 Step::IpAllow(nets) => {
@@ -457,6 +464,14 @@ impl ProxyHttp for DockflyProxy {
         }
         upstream.set_raw_path(&target)?;
         Ok(())
+    }
+
+    /// Runs once per request, whatever answered it (also after a `request_filter` that wrote the
+    /// response). No I/O: the meter's lock is held for the update only.
+    async fn logging(&self, session: &mut Session, _e: Option<&Error>, ctx: &mut RequestCtx) {
+        let Some(owner) = ctx.matched.as_ref().and_then(|r| crate::traffic::owner(&r.name)) else { return };
+        let status = session.response_written().map(|h| h.status.as_u16());
+        self.shared.meter.record(owner, status, ctx.started.elapsed().as_secs_f64());
     }
 
     async fn response_filter(
