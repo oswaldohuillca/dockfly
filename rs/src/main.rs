@@ -94,6 +94,10 @@ async fn run() -> Result<()> {
         tracing::warn!(also_in = %setup_file.display(), "fresh install: use the setup code {token} to create the administrator");
     }
     state.start_builds();
+    state.start_monitors();
+    if state.config.proxy {
+        state.start_traffic();
+    }
     // `run` sets the hooks too; set here first, so the jobs never run without them.
     let hooks: Arc<dyn dockfly::apps::Hooks> = Arc::new(state.clone());
     state.apps.set_hooks(hooks.clone());

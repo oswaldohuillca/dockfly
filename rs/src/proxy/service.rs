@@ -64,6 +64,8 @@ pub struct ProxyShared {
     /// Test seam only: the addresses every upstream host resolves to.
     #[doc(hidden)]
     pub resolves_to: Option<Vec<SocketAddr>>,
+    /// Counts each routed request, for the traffic charts.
+    pub meter: Arc<crate::traffic::Meter>,
 }
 
 /// The proxy's time limits; only tests change them.

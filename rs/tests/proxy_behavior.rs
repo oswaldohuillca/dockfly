@@ -363,6 +363,7 @@ fn shared(table: RouteTable) -> ProxyShared {
         trusted: Arc::new(Vec::new()),
         timeouts: Timeouts::default(),
         resolves_to: None,
+        meter: Arc::default(),
     }
 }
 
@@ -1200,6 +1201,7 @@ fn dual_address(port: u16) -> ProxyShared {
     };
     ProxyShared {
         resolves_to: Some(vec![([127, 0, 0, 2], port).into(), ([127, 0, 0, 1], port).into()]),
+        meter: Arc::default(),
         ..shared(table(vec![dual]))
     }
 }

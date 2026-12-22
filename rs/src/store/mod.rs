@@ -7,8 +7,10 @@ mod app_jobs;
 mod apps;
 mod db_backups;
 mod git;
+mod notifications;
 mod proxy;
 mod sites;
+mod traffic;
 mod users;
 
 use std::path::Path;
@@ -20,15 +22,17 @@ use sea_orm::sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolO
 
 pub use users::recovery_codes;
 pub use entities::{
-    access_list, api_token, app, app_deployment, app_job, build, certificate, db_backup, db_backup_policy, deployment, dns_provider, git_connection, github_app, gitlab_app, proxy_host,
-    redirect_host, setting, site, stream, user,
+    access_list, api_token, app, app_deployment, app_job, build, certificate, db_backup, db_backup_policy, deployment, dns_provider, git_connection, github_app, gitlab_app, notification_channel,
+    proxy_host, redirect_host, setting, site, stream, traffic_minute, user,
 };
 pub use app_jobs::*;
 pub use apps::*;
 pub use db_backups::*;
 pub use git::*;
+pub use notifications::*;
 pub use proxy::*;
 pub use sites::*;
+pub use traffic::*;
 
 pub struct Store {
     db: DatabaseConnection,
