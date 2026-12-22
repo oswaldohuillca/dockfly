@@ -20,9 +20,9 @@ Each phase is its own plan, written when the previous one is done, and ends with
 | 1 | Foundation: store, migrations, secrets, auth, setup, login, 2FA, users, invites, API tokens, frontend serving | `store` (core), `secrets`, `auth`, `api` (server, middleware, errors, users, two_factor, tokens) | ~2,000 / ~900 |
 | 2 | Proxy hosts, redirects, streams, access lists, certificates, served by an in-process Pingora proxy with ACME (replaces Traefik) | `routing`, `traefik`, `api` (proxy_hosts, access_lists, certificates, locations) | ~2,500 / ~900 |
 | 3 | Static sites, git providers, OAuth, webhooks, previews | `pages`, `gitprovider`, `gitauth`, `api` (sites, git, oauth, webhooks, previews) | ~3,500 / ~1,700 |
-| 4 | Apps: Docker, builder, egress, console, jobs, usage, database backups | `docker`, `apps`, `builder`, `egress`, `dbbackup`, `probe`, `sysinfo`, `api` (apps, db_backups) | ~5,500 / ~1,400 |
-| 5 | Backups, object storage, notifications, traffic, monitors | `backup`, `objstore`, `notify`, `traffic`, `api` (backup, notifications, monitors) | ~2,500 / ~1,000 |
-| 6 | Multi-server, self-update, CLI, MCP | `tunnel`, `agent`, `dockerproxy`, `selfupdate`, `cli`, `cmd/dockfly`, `api` (servers, mcp) | ~3,500 / ~800 |
+| 4 | Apps: Docker, builder, egress, console, jobs, usage, database backups | `docker`, `dockerproxy`, `apps`, `builder`, `egress`, `dbbackup`, `probe`, `api` (apps, db_backups) | ~5,500 / ~1,400 |
+| 5 | Backups, object storage, notifications, traffic, monitors | `backup`, `objstore`, `notify`, `traffic`, `sysinfo`, `api` (backup, notifications, monitors) | ~2,500 / ~1,000 |
+| 6 | Multi-server, self-update, CLI, MCP | `tunnel`, `agent`, `selfupdate`, `cli`, `cmd/dockfly`, `api` (servers, mcp) | ~3,500 / ~800 |
 
 The former phase 7 (the proxy) was merged into phase 2.
 
@@ -47,6 +47,23 @@ Phase 3's code is written (`rs/`; 446 tests passed at one point, but the tests a
   - Changing the public URL does not move the webhooks already created in repositories; only unlink and link does.
   - A cancel or timeout during publishing leaves the site live while the build shows as canceled or failed (as in Go).
 
+## Carried from phase 4
+
+Phase 4's code is written (`rs/`) and was never compiled or run (no cargo, tests, Docker or Go while writing); everything waits for the final verification below.
+
+- **Phase 5:** S3 in `objstore`, `/backup-storage` and the storage half of `TestBackupStorageSettings` (until then a Go install set to S3 gets failing database backups); notifications for app deploys, failed jobs and failed backups (the hooks exist as no-ops); `sysinfo` and `TestResourceWatch`; builder `on_finish`.
+- **Phase 6:** remote servers behind `Manager::docker_for` (Docker over the tunnel through `connect_with_custom_transport`, the remote network and probe); `recreate.go` for self-update; MCP app tools.
+- **Before release:** binary and image size with bollard (glibc and musl); `serde_yaml` is deprecated upstream.
+- **Parked, same as Go:** the egress proxy reaches the host's public IP and any CONNECT port; builds share the `dockfly-build` network; the cache helper runs on the default bridge; a volume cut mid-chown is reused; the dial budget is serial; trailers are dropped; a restore's stderr (up to 4 KiB) can quote dump rows to the admin; Go's JSON decoder matches field names case-insensitively and serde does not.
+- **Known differences:** listed in `rs/README.md`.
+
+## User decisions pending (phase 4)
+
+- **Bind mounts and symlinks in compose apps.** The Docker proxy checks binds by path, and a symlink or an absolute bind can still reach the host. A: refuse absolute binds. B: allow only listed roots. C: as Go (open). Go v0.9.0 has the hole.
+- **BuildKit in compose builds.** Compose helpers build with `DOCKER_BUILDKIT=0` so `/session` and `/grpc` stay refused (BuildKit grants `network.host` by default). Dockerfiles with BuildKit-only syntax (`RUN --mount`, heredocs) fail in compose apps. Keep, or allow BuildKit with a narrower proxy?
+- **Go v0.9.x proxy holes in production.** The Docker proxy escapes closed in the port (see the README) are open in Go v0.9.0 (names with `/`, volume driver options, top-level HostConfig keys, and the rest). Patch the Go proxy before the Rust release, or wait for it.
+- **Compose without the proxy.** `DOCKFLY_COMPOSE_PROXY=0` (or Dockerfly outside Docker) mounts the host's Docker socket into compose helpers, with a log warning, as in Go: full root for them.
+
 ## Final verification (after all phases are written)
 
 Postponed on 2026-12-21: no compiling or testing until every phase of the port is written. Then, in this order:
@@ -57,7 +74,17 @@ Postponed on 2026-12-21: no compiling or testing until every phase of the port i
 4. **Panel walk** with the real frontend: the proxy pages left from phase 2 (hosts, redirects, streams, access lists, certificates), then create a site, upload a folder, roll back, link a repository from the fake server, watch a build log, open a preview; note what the OAuth popup does under the CSP.
 5. **Measurements:** the "Rust phase 3" column of `rs/README.md` (binary glibc and musl, image, idle RSS), RSS after a 100 MiB zip upload, requests per second for one small file through the proxy against Go. Builds one at a time, at most 4 cargo jobs, watching free memory and disk.
 6. **Phase 3 leftovers to check on the first build:** `a_failed_read_never_publishes_a_preview_as_production` also passes on the old code (activation fails on the renamed table too); make only the read fail. A possible unused `public_url` in `sync_github_webhooks`. If `apply` fails in `remove_deployment`, the files of a preview deployment stay.
-7. The same checks for phases 4–6, then the full suite, clippy, and the image from `rs/Dockerfile`.
+   **Phase 4 part** (apps on Docker; needs a real Docker):
+   1. Build, `cargo test`, clippy; fix everything; commit the updated `Cargo.lock`. Fix wave first (last item, before the build): refuse deleting Dockfly's images by ID, short ID or digest (inspect `/images/{name}/json` and refuse if any RepoTag is Dockfly's), plus the `check_images` wording and the missing ownership check on `DELETE /images`.
+   2. `DOCKFLY_DOCKER_TESTS=1 cargo test` on a host with Docker: the gated builder, apps, compose and database tests. Run `store_apps` first.
+   3. Parity against Go with a real Docker, one binary at a time (both would fight over the same container names): on copies of one data directory, Go creates an image app with a volume, a git app from `fake-git-server.py`, a compose app, jobs and a backup policy; then compare as admin, deployer and viewer every apps GET, each error case of Task 7, and the deploy log lines of one deploy of each kind.
+   4. Upgrade with running containers: Go deploys the three apps, Rust starts on that directory; they keep serving through Rust's proxy, stop/start/restart/logs/exec/stats/backup work, and a Rust deploy replaces the Go container with no failed request (a load loop during the switch). Downgrade: Go on the directory Rust wrote lists and manages the same apps.
+   5. Egress from a real build: `curl` to `169.254.169.254`, the host's IP and a LAN address fails with 403; a public HTTPS URL works; `docker run <rust image> egress` starts on `scratch`.
+   6. Compose through the proxy: a project with `privileged: true`, `/var/run/docker.sock` mounted, or another app's volume fails with the proxy's message in the deploy log; a normal one deploys.
+   7. Panel walk: apps (create each kind, deploy log, logs, stats, console, jobs, backups, rollback, delete with data) and the container picker of proxy hosts.
+   8. Measurements: the "Rust phase 4" column (binary glibc and musl, image, idle RSS with Docker present), RSS during a deploy log stream and a 1 GiB backup download.
+   9. Parked checks: tests that don't discriminate (`cancel_while_copying_the_output`: the fake stalls before the body, so nothing covers a cancel mid-extraction; check the rest of the gated tests the same way); `deploy_times_out_waiting_for_health` on a paused clock (bollard's 15 s timeout and sqlx timers could fire; `tokio` needs the `test-util` feature); bollard's missing `Warning` key (check what a response without it does); Docker bodies on the short handle have no overall timeout (Go bounds the whole request) and a `RequestTimeoutError` shows bollard's own text; and every behaviour recalled from moby's source and not checked (restart-policy text, tag semantics, form and `HostConfig` handling on Docker 20.10) against a real Docker.
+7. The same checks for phases 5–6, then the full suite, clippy, and the image from `rs/Dockerfile`.
 
 ## Carried from phase 2
 
