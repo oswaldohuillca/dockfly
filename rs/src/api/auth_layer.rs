@@ -158,7 +158,7 @@ pub(super) fn hash_token(token: &str) -> String {
 }
 
 /// Authenticates a request with an API token.
-async fn bearer_user(st: &AppState, headers: &HeaderMap) -> Result<Option<(user::Model, api_token::Model)>, ApiError> {
+pub(super) async fn bearer_user(st: &AppState, headers: &HeaderMap) -> Result<Option<(user::Model, api_token::Model)>, ApiError> {
     let raw = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
     let Some(raw) = raw.filter(|r| r.starts_with(TOKEN_PREFIX)) else { return Ok(None) };
     let Some(t) = st.store.api_token_by_hash(&hash_token(raw.trim())).await.map_err(internal)? else {
