@@ -230,9 +230,11 @@ Phase 4 (apps, Docker; written and never run):
     loosely). An exotic Compose file Go accepted may get 403.
   - Deleting an image by ID, short ID or digest is refused when Docker reports one of those tags for
     it, and answered 404 by the proxy when Docker doesn't know it.
-  - Images Dockfly runs can't be swapped by a retag: the egress proxy runs Dockfly's own image by ID,
-    and every site build pulls its image first (a local copy is used, with a warning in the log, only
-    when the pull fails).
+  - The egress proxy runs Dockfly's own image by ID, and `docker:cli` and the default build image
+    (`oven/bun:1`) can't be retagged by a compose project. Every site build pulls its image first; when
+    the pull fails, a local copy is used with a warning in the log, so a site whose own build image a
+    compose project retagged (`node:20`, say) can run that copy if the pull fails. Go pulls only when
+    the image is missing.
   - A compose project can still tag other public image names (`redis:7`, say) on the host. Image
     apps pull before each deploy, but another compose project that uses the tag without pulling
     runs the retagged image.
