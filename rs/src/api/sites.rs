@@ -1,23 +1,17 @@
 //! Static sites: CRUD, uploads and deployments (Go's `sites.go`).
 
 use std::fs::File;
-use std::future::{Future, poll_fn};
 use std::io::{self, BufReader};
-use std::pin::pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::task::{Poll, ready};
-use std::time::Duration;
 
 use axum::Json;
 use axum::Router;
-use axum::body::{Body, BodyDataStream, Bytes};
+use axum::body::Body;
 use axum::extract::multipart::{Field, MultipartError};
 use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, Path, Request, State};
 use axum::http::StatusCode;
 use axum::http::request::Parts;
 use axum::routing::{delete, get, post};
-use futures_util::{Stream, StreamExt, stream};
 use regex::Regex;
 use sea_orm::{DbErr, SqlErr};
 use serde::Deserialize;
@@ -34,20 +28,12 @@ use super::json::null_default;
 use super::middleware::UPLOAD_HEADER;
 use super::proxy_hosts::{LocationInput, OWNER_SITE, apply, check_domains, check_ssl, normalize_locations};
 use super::repo_hooks::{lock_link, remove_webhook, site_hook};
+use super::upload::{Feed, SharedBody, drain};
 use super::users::path_id;
 use super::{AppState, JsonBody, collection};
 use crate::builder::Hooks;
 use crate::pages::{SpoolFile, Staging, StagingError};
 use crate::store::{Deployment, SOURCE_UPLOAD, Site, TARGET_DOCKER};
-
-/// How much of a refused upload is still read, and for how long: closing the connection with
-/// unread data would reset it, and the client would lose the answer. (Go waits 500 ms.)
-const DRAIN_BYTES: usize = 16 << 20;
-const DRAIN_TIME: Duration = Duration::from_secs(5);
-
-/// How much may come before the content of a part (the previous boundary and the headers), which
-/// multer holds in memory.
-const MAX_PART_HEAD: usize = 1 << 20;
 
 static NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new("^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$").expect("valid regex"));
 
@@ -192,93 +178,14 @@ async fn upload(
     let body = Arc::new(Mutex::new(body.into_data_stream()));
     let result = receive(&st, &id, parts, &body).await;
     if result.is_err() {
-        let mut rest = shared(&body);
-        let mut left = DRAIN_BYTES;
-        let drain = async {
-            while let Some(Ok(chunk)) = rest.next().await
-                && chunk.len() < left
-            {
-                left -= chunk.len();
-            }
-        };
-        let _ = tokio::time::timeout(DRAIN_TIME, drain).await;
+        drain(&body).await;
     }
     Ok((StatusCode::CREATED, Json(result?)))
 }
 
-type SharedBody = Arc<Mutex<BodyDataStream>>;
-
-/// The rest of a body, whoever read its beginning.
-fn shared(body: &SharedBody) -> impl Stream<Item = Result<Bytes, axum::Error>> + Send + use<> {
-    let body = body.clone();
-    stream::poll_fn(move |cx| body.lock().expect("body lock").poll_next_unpin(cx))
-}
-
-/// Hands an upload's body to multer, which on every call takes all it can get before it looks at
-/// what it already holds. Here it only gets a chunk when it can't go on without one, so what
-/// it holds stays small however many parts there are.
-struct Feed {
-    /// Whether the next chunk may go through.
-    open: AtomicBool,
-    /// How much may still go through before asking for more is an error.
-    budget: AtomicUsize,
-}
-
-impl Feed {
-    fn stream(self: &Arc<Self>, body: &SharedBody) -> impl Stream<Item = Result<Bytes, axum::Error>> + Send + use<> {
-        let (feed, mut body) = (self.clone(), shared(body));
-        stream::poll_fn(move |cx| {
-            if !feed.open.load(Relaxed) {
-                return Poll::Pending; // `read` polls again
-            }
-            let left = feed.budget.load(Relaxed);
-            if left == 0 {
-                return Poll::Ready(Some(Err(axum::Error::new("the headers of a part are too large"))));
-            }
-            let next = ready!(body.poll_next_unpin(cx));
-            feed.open.store(false, Relaxed);
-            if let Some(Ok(chunk)) = &next {
-                feed.budget.store(left.saturating_sub(chunk.len()), Relaxed);
-            }
-            Poll::Ready(next)
-        })
-    }
-
-    /// Runs one of multer's reads, first with what it holds and then with one more chunk at a time.
-    async fn read<T>(&self, read: impl Future<Output = T>) -> T {
-        let mut read = pin!(read);
-        poll_fn(|cx| {
-            self.open.store(false, Relaxed);
-            if let Poll::Ready(v) = read.as_mut().poll(cx) {
-                return Poll::Ready(v);
-            }
-            self.open.store(true, Relaxed);
-            let result = read.as_mut().poll(cx);
-            // Still open: the body has nothing yet, and will wake the task when it does.
-            if result.is_pending() && !self.open.load(Relaxed) {
-                cx.waker().wake_by_ref();
-            }
-            result
-        })
-        .await
-    }
-
-    /// The next part. What comes before its content has a limit; the content has its own.
-    async fn part<'a>(&self, form: &'a mut Multipart) -> Result<Option<Field<'a>>, MultipartError> {
-        self.budget.store(MAX_PART_HEAD, Relaxed);
-        let part = self.read(form.next_field()).await;
-        self.budget.store(usize::MAX, Relaxed);
-        part
-    }
-
-    async fn chunk(&self, part: &mut Field<'_>) -> Result<Option<Bytes>, MultipartError> {
-        self.read(part.chunk()).await
-    }
-}
-
 async fn receive(st: &AppState, id: &str, parts: Parts, body: &SharedBody) -> Result<Deployment, ApiError> {
     let site = load_site(st, id).await?;
-    let feed = Arc::new(Feed { open: AtomicBool::new(false), budget: AtomicUsize::new(MAX_PART_HEAD) });
+    let feed = Feed::new();
     let mut req = Request::from_parts(parts, Body::from_stream(feed.stream(body)));
     if req.headers().get(UPLOAD_HEADER).is_none_or(|v| v != "1") {
         return Err(HEADER_MISSING.with("header", UPLOAD_HEADER));
@@ -499,7 +406,14 @@ async fn load_deployment(st: &AppState, id: &str, deployment: &str) -> Result<(S
 
 #[cfg(test)]
 mod tests {
+    use std::future::poll_fn;
     use std::path::Path as FsPath;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+    use std::task::Poll;
+    use std::time::Duration;
+
+    use axum::body::Bytes;
+    use futures_util::{Stream, StreamExt, stream};
 
     use super::*;
     use crate::config::Config;
