@@ -1,6 +1,6 @@
 # Dockfly (Rust port)
 
-Phases 1 to 3 of the Rust port. The binary reads the same data directory as the Go server.
+Phases 1 to 4 of the Rust port. The binary reads the same data directory as the Go server.
 Routes of later phases answer with a JSON 404.
 
 - **Phase 1:** setup, login + 2FA, logout, sessions, users, invites, password change, API tokens
@@ -15,6 +15,9 @@ Routes of later phases answer with a JSON 404.
   fallback), previews, git accounts (token, GitHub App, GitLab OAuth), repository links, push
   webhooks, deploy hooks, the build queue and build logs. Sites are served by a separate loopback
   HTTP server (`DOCKFLY_STATIC_ADDR`) that the proxy forwards their domains to, as in Go.
+- **Phase 4:** apps on Docker (image, git and compose apps), container builds, the egress proxy for
+  builds (`dockfly egress`), the console, jobs, resource usage, database backups and a filtering
+  Docker proxy for compose helpers. Docker is reached through bollard.
 
 ## Build and run
 
@@ -47,6 +50,13 @@ Image (build from the repo root):
 | `DOCKFLY_MAX_UPLOAD_MB` | `512` | Largest site upload |
 | `DOCKFLY_BUILD_TIMEOUT_MIN` | `15` | How long a build may run (fractions allowed, e.g. `0.5`) |
 | `DOCKFLY_BUILD_CONCURRENCY` | `1` | Builds that run at once |
+| `DOCKFLY_DOCKER_SOCKET` | `/var/run/docker.sock` | Docker socket Dockfly uses |
+| `DOCKFLY_HOST_DOCKER_SOCKET` | `/var/run/docker.sock` | The socket's path on the host, for the fallback that mounts it into compose helpers |
+| `DOCKFLY_NETWORK` | `dockfly` | Docker network app containers join |
+| `DOCKFLY_BUILD_MEMORY_MB` | `2048` | Memory limit of a build container |
+| `DOCKFLY_BUILD_CPUS` | `2` | CPU limit of a build container |
+| `DOCKFLY_BUILD_EGRESS` | filtered | `open` = builds reach the network without the egress proxy |
+| `DOCKFLY_COMPOSE_PROXY` | on | `0` = compose helpers get the host's Docker socket (as Go, with a warning) instead of the filtering proxy |
 | `DOCKFLY_PROXY` | `on` | `off` = development: no listeners, no ACME. `DOCKFLY_TRAEFIK=off` is accepted as an alias |
 | `DOCKFLY_TRUSTED_PROXIES` | empty | IPs/CIDRs whose `X-Forwarded-*` headers are trusted |
 
@@ -62,6 +72,15 @@ published straight from the repository's tarball (downloaded through the provide
 /var/run/docker.sock to be able to run builds`, which is what Go answers without a Docker socket.
 `DELETE /api/sites/{id}/cache` answers 204. Build logs live in `<data>/builds/<id>.log` (5 MiB at
 most, deleted after 30 days).
+
+## Apps and builds with Docker
+
+Apps run as containers on Dockfly's Docker network, deployed from an image, a git repository (built
+in a container with the egress proxy in front) or a Compose project. Compose helpers talk to a
+filtering Docker proxy, not to the host's socket, unless `DOCKFLY_COMPOSE_PROXY=0` or Dockfly runs
+outside Docker. `dockfly egress` is the subcommand the egress container runs (it starts on
+`scratch`). The free-disk check looks at `/data` only, as in Go. S3 backup storage waits for phase 5
+(a database backup set to S3 fails until then); remote servers wait for phase 6.
 
 ## Test
 
@@ -186,6 +205,44 @@ gets 415; a cancel or timeout during publishing leaves the site live while the b
 canceled or failed; the OAuth result page's inline script is blocked by the panel's CSP (the popup
 neither closes itself nor notifies the panel; open question in the roadmap).
 
+Phase 4 (apps, Docker; written and never run):
+
+- **Docker errors and logs:**
+  - Error texts that don't come from Dockfly come from bollard, not Go's Docker client.
+  - Container logs keep UTF-8 characters whole across chunks.
+  - Docker bodies on the short handle have no overall time limit (Go bounds the whole request), and a
+    request timeout shows bollard's own text.
+- **Docker proxy** (compose helpers). It refuses more than Go v0.9.0, each a closed escape:
+  - Names with `/` (links, container and network names).
+  - Volume driver options that bind a host path.
+  - `/var/spool/cron` and other paths added to the sensitive list of binds.
+  - Top-level `HostConfig` keys that Docker 20.10 reads outside `HostConfig`.
+  - Containers, volumes and networks pinned to IDs, and 404s answered by the proxy itself, so a
+    request never races the inspect.
+  - `docker:cli` and `dockfly/*` images protected (pull, tag, delete by name).
+  - `/images/load` refused.
+  - Form bodies and non-ASCII `Content-Type` values refused.
+  - `/session`, `/grpc` and `/build?version=2` refused.
+  - `label=type:` and inline seccomp profiles refused.
+  - `no-new-privileges=false` refused.
+  - JSON keys compared case-insensitively; duplicate or non-ASCII keys refused (Docker and Go match
+    loosely). An exotic Compose file Go accepted may get 403.
+  - Deleting Dockfly's images by ID or digest is not refused yet (roadmap, final verification).
+- **Compose builds** use the classic builder (`DOCKER_BUILDKIT=0`), because BuildKit needs `/session`
+  and `/grpc` and grants `network.host` by default. A Dockerfile with BuildKit-only syntax (`RUN
+  --mount`, heredocs) fails in a compose app. This is the current behaviour; the decision is pending
+  (roadmap).
+- **Shutdown:** running deployments and backups are cancelled and recorded as failed. Go stops them
+  halfway.
+- An app deleted between loading it and queueing its deploy answers 404 `app_not_found`; Go answers 503.
+- A build that ends just as its time limit fires may be reported as over time (Go's deadline has
+  the same window).
+- An unknown restart policy is refused before the request, with Docker's text written from memory.
+- The request body of an app's policy refuses unknown fields; Go's decoder matches names
+  case-insensitively and serde doesn't.
+- **Egress hardening, as in Go:** the proxy still reaches the host's public IP and any CONNECT port;
+  all builds share one network (`dockfly-build`); the cache helper runs on the default bridge.
+
 Shutdown lets open traffic finish for up to 8 s, within Docker's 10 s stop timeout.
 
 API:
@@ -208,6 +265,9 @@ Not carried from Go's Traefik setup:
 - Traefik's default certificate.
 
 ## Measurements (amd64)
+
+Phase 4's column (binary glibc and musl, image, idle RSS with Docker present) is measured in the final
+verification, not here yet.
 
 | | Rust phase 3 | Rust phase 2 | Rust phase 1 | Go `ghcr.io/oswaldohuillca/dockfly:latest` |
 |---|---|---|---|---|
