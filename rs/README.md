@@ -29,12 +29,16 @@ Routes of later phases answer with a JSON 404.
     dockfly backup [file]     # writes a .tar.gz of the data directory (standard output by default)
     dockfly restore <file>    # stages the backup; it is applied at the next start
 
-Both run before the server starts and read `DOCKFLY_DATA_DIR`. A restore through the panel (or
-`dockfly restore`) stages the archive, and the process then exits with code **75** so that the
-supervisor (Docker's `unless-stopped` or `on-failure` policy) starts it again; the pending
-restore is applied on that start, before the database opens. The replaced data is kept in
-`<data>/before-restore-<date>`. A password (`X-Backup-Password` on download, a field on restore) makes
-the backup an encrypted `.tar.gz.enc` (`DFLYENC1`, the format Go writes).
+Both run before the server starts and read `DOCKFLY_DATA_DIR`; `dockfly backup` also reads
+`DOCKFLY_DATABASE_URL` and refuses a URL that is not SQLite. The CLI has no password option: only
+the panel download takes `X-Backup-Password` (and the restore form a password field), which makes the
+backup an encrypted `.tar.gz.enc` (`DFLYENC1`, the format Go writes).
+
+`dockfly restore` stages the archive, prints that it will be applied the next time Dockfly starts,
+and exits 0; the backup is applied on the next manual start, as in Go. Only a restore through the
+panel exits the running process with code **75**, so that the supervisor (Docker's `unless-stopped`
+or `on-failure` policy) starts it again. The pending restore is applied at that start, before the
+database opens, and the replaced data is kept in `<data>/before-restore-<date>`.
 
 ## Build and run
 
@@ -238,7 +242,8 @@ Phase 5 (backups, S3, notifications, traffic; written and never run):
   - The backup includes `acme-account.json` (Go's does not have it).
   - A wrong encryption password on restore answers `wrong password or damaged backup`; Go says
     `not a .tar.gz`.
-  - Restore shares the login rate limit (10 attempts a minute per IP); `POST /backup/restore` needs
+  - `/setup`, `/auth/login`, invite accept and `/backup/restore` share one counter of 10 attempts a
+    minute per IP. `POST /backup/restore` needs
     the admin password, or the setup code on a fresh install.
 - **Notifications:**
   - The certificate-expiry message says Dockfly should have renewed the certificate (Go names
