@@ -28,6 +28,15 @@ The former phase 7 (the proxy) was merged into phase 2.
 
 After phase 6: switch the Dockerfile to the Rust binary (static musl on `scratch`, amd64 + arm64), release, and delete the Go code.
 
+## Carried from phase 5
+
+Phase 5's code is written (`rs/`) and was never compiled or run; everything waits for the final verification below.
+
+- **Phase 6:** remote servers in the monitors (`checkRemote`, remote resources, `server_down`/`server_up`); `/servers/{id}/stats` on `sysinfo::read`.
+- **Before release:** the meter's single lock under load (measure requests per second against phase 4).
+- **Rulings:** no S3 crate (SigV4 on hmac/sha2/reqwest); SMTP hand-written over tokio-rustls; traffic from in-process counters; S3 redirects not followed; reqwest keeps the env proxy (the link-local filter does not apply behind `HTTP(S)_PROXY`); webhook URLs unrestricted as in Go; a viewer can read `GET /backup-storage` (masked), as in Go.
+- **Known differences:** listed in `rs/README.md`.
+
 ## Carried from phase 3
 
 Phase 3's code is written (`rs/`; 446 tests passed at one point, but the tests added in d3df61a and e2750a3 and in the final fix wave have never run). Its parity run against Go and its measurements wait for the final verification below.
@@ -85,7 +94,19 @@ Postponed on 2026-12-21: no compiling or testing until every phase of the port i
    8. Measurements: the "Rust phase 4" column (binary glibc and musl, image, idle RSS with Docker present), RSS during a deploy log stream and a 1 GiB backup download.
    9. First code change after the build: let the Docker proxy allow a plain pull of a protected name (`docker:cli`, `oven/bun:1`) when `fromImage`+`tag` equal it exactly, `fromSrc` and `repo` are empty, `fromImage` has no `@` and `platform` is empty — today such compose services can't pull it. Decide whether site builds fail instead of falling back to a local copy when the pull fails.
    10. Parked checks: tests that don't discriminate (`cancel_while_copying_the_output`: the fake stalls before the body, so nothing covers a cancel mid-extraction; check the rest of the gated tests the same way); `deploy_times_out_waiting_for_health` on a paused clock (bollard's 15 s timeout and sqlx timers could fire; `tokio` needs the `test-util` feature); bollard's missing `Warning` key (check what a response without it does); Docker bodies on the short handle have no overall timeout (Go bounds the whole request) and a `RequestTimeoutError` shows bollard's own text; and every behaviour recalled from moby's source and not checked (restart-policy text, tag semantics, form and `HostConfig` handling on Docker 20.10) against a real Docker.
-7. The same checks for phases 5–6, then the full suite, clippy, and the image from `rs/Dockerfile`.
+7. **Phase 5 part** (backups, S3, notifications, traffic), then the same checks for phase 6, the full suite, clippy, and the image from `rs/Dockerfile`:
+   1. Build, `cargo test`, clippy with phases 1–4; commit the updated `Cargo.lock`. Fix wave first, from the phase 5 reviews:
+      - Tasks 1–2: drop the redundant meter line at `tests/proxy_behavior.rs:1045`; check the `s4xx` column name against the migration; a proxy comment; refuse `.` and `..` segments in S3 keys; pin the redirect error text; `record()` without a per-request allocation; `Authorization` set as sensitive; `statvfs` in `spawn_blocking`; `loadavg` per field.
+      - Task 3: config parse drops nulls and lowercases keys (Go parity); record the send result outside the 60 s fan-out timeout; test the dispatcher's 30 s through an email channel; test the STARTTLS buffered-data guard; `read_reply` on a short line; cache the platform verifier `ClientConfig`; normalize a lone CR in the email message; drop the unused `Sender` import in `tests/notify.rs`.
+      - Task 6 (priority): parse the stored `StorageConfig` leniently (no `deny_unknown_fields`, an empty type means local, null fields mean `""`), otherwise one extra field breaks every backup; the `proxy_meters` test breaks at 5 and must assert its setup; a final collect on shutdown; `JsonBody(mut input)`.
+      - Task 4 (parked): the archive's end drain; the `apply_pending` resume edge; duplicated code.
+      - Tests: `scrypt` opt-level for debug tests (`[profile.dev.package.scrypt] opt-level = 3`); the paused-clock sqlx test in `slow_channel_is_bounded` (sqlx timers may fire on a paused clock); the `backup_endpoints` test uses exactly the 10 limiter slots and breaks if login's limit changes.
+   2. Backups across versions: Go v0.9.0 downloads a backup (plain and with a password), Rust restores both through the panel and through `dockfly restore`; Rust downloads both kinds and Go restores them; check that Go ignores the extra `acme-account.json`; sites, apps, users and certificates come back, `acme.json` is 0600.
+   3. S3 against MinIO in Docker: storage settings (good and bad keys), a database backup, download, restore and delete; then the same Go-written `backup_storage` setting read by Rust.
+   4. Notifications: webhook and Telegram API against local capture servers, email against Mailpit with `none`, `starttls` and `tls`; a Discord/Slack webhook only if the user supplies one. A failed site build, a failed deploy, a failed job, a failed backup, a stopped container behind a proxy host, a certificate error.
+   5. Traffic: a load run (`oha` or `hey`) against a proxy host, a site and an app; the panel's charts and lists show the counts exactly and plausible p50/p95; requests per second against phase 4's number (the meter's lock).
+   6. Panel walk: settings (backup download and restore, with password), notifications page (create each kind, test, edit with masked secrets), backup storage page, traffic charts.
+   7. Measurements: the "Rust phase 5" column (binary, image, idle RSS).
 
 ## Carried from phase 2
 
