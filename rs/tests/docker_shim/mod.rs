@@ -1,5 +1,6 @@
 //! Stands between the code under test and `FakeDocker`, adding what the fake lacks: network
-//! inspection (`GET /networks/<name>`, answered from its network list) and, optionally, a loopback
+//! inspection (`GET /networks/<name>`, answered from its network list), the inspection of the
+//! images in `IMAGES` by ID (`GET /images/<id>/json`) and, optionally, a loopback
 //! IP for Dockfly's container (`dockfly`) on the Compose helper networks, so that a test can listen
 //! on it. Responses are buffered: no upgrades go through here.
 #![allow(dead_code)]
@@ -62,9 +63,30 @@ fn unversioned(raw: &str) -> String {
     }
 }
 
+/// Images the fake only knows by name, as Docker knows them by ID too: (ID, its tags).
+pub const IMAGES: [(&str, &[&str]); 4] = [
+    ("sha256:1111111111111111111111111111111111111111111111111111111111111111", &["dockfly/web:3"]),
+    ("sha256:2222222222222222222222222222222222222222222222222222222222222222", &["docker:cli"]),
+    ("sha256:3333333333333333333333333333333333333333333333333333333333333333", &["mine:1", "oven/bun:1"]),
+    ("sha256:4444444444444444444444444444444444444444444444444444444444444444", &["redis:7"]),
+];
+
+/// Whether `name` is image `id` by Docker's rules: the ID with or without `sha256:`, its first 12
+/// hex digits, or `<repo>@<id>` (the ID as a digest).
+fn image_known_as(id: &str, name: &str) -> bool {
+    let hex = id.trim_start_matches("sha256:");
+    name == id || name == hex || name == &hex[..12] || name.rsplit_once('@').is_some_and(|(_, d)| d == id)
+}
+
 async fn relay(upstream: PathBuf, self_ip: Option<String>, req: Request<Incoming>) -> hyper::Result<Response<Full<Bytes>>> {
     let path = unversioned(req.uri().path());
     let segs: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    if req.method() == Method::GET && segs[0] == "images" && path.ends_with("/json") {
+        let name = path.trim_start_matches("/images/").trim_end_matches("/json");
+        if let Some((id, tags)) = IMAGES.iter().find(|(id, _)| image_known_as(id, name)) {
+            return Ok(answer(StatusCode::OK, json!({"Id": id, "RepoTags": tags})));
+        }
+    }
     if req.method() == Method::GET && segs.len() == 2 && segs[0] == "networks" {
         let list = Request::get("/networks").header("host", "docker").body(Empty::<Bytes>::new()).unwrap();
         let list = send(&upstream, list).await?.into_body().collect().await?.to_bytes();

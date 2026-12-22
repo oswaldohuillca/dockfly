@@ -262,6 +262,8 @@ async fn labels_volumes_and_self() {
 
     let me = SelfInfo {
         image: "ghcr.io/dockfly/dockfly:1".into(),
+        // The fake reports this ID for every container's image.
+        image_id: "sha256:0".into(),
         ips: BTreeMap::from([("bridge".into(), "172.17.0.2".into())]),
         mounts: vec!["/srv/dockfly".into()],
     };

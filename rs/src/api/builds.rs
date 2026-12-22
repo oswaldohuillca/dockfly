@@ -128,7 +128,7 @@ pub(super) fn stream_log<T, F, Fut>(path: PathBuf, first: T, last_line: bool, re
 where
     T: Followed,
     F: FnMut() -> Fut + Send + 'static,
-    Fut: Future<Output = Option<T>> + Send,
+    Fut: Future<Output = Option<T>> + Send + 'static,
 {
     sse(move |tx| async move { follow(path, first, last_line, reload, &tx).await })
 }

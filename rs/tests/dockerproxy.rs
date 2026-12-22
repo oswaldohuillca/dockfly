@@ -363,6 +363,41 @@ async fn forwards_with_the_checked_ids() {
     }
 }
 
+/// A delete by ID, short ID or digest is refused when Docker reports one of Dockfly's tags for
+/// the image (`docker_shim::IMAGES`), and answered 404 by the proxy when Docker does not know it.
+#[tokio::test]
+async fn images_of_dockfly_are_not_deleted_by_id() {
+    let e = setup(true).await;
+    let [(web, _), (cli, _), (bun, _), (redis, _)] = docker_shim::IMAGES;
+    let hex = |id: &'static str| id.trim_start_matches("sha256:");
+    let names = [
+        web.to_string(),
+        hex(web)[..12].to_string(),
+        format!("mine@{web}"),
+        cli.to_string(),
+        hex(cli).to_string(),
+        bun.to_string(),
+        hex(bun)[..12].to_string(),
+    ];
+    for name in names {
+        let message = e.refused("DELETE", &format!("/v1.44/images/{name}?force=1"), "").await;
+        assert!(message.ends_with("one of Dockfly's images: it cannot be deleted"), "{name}: {message}");
+    }
+    // Every tag counts: `mine:1` shares its image with the default build image.
+    let message = e.refused("DELETE", &format!("/v1.44/images/{bun}"), "").await;
+    assert_eq!(message, format!("Dockfly: {bun} is oven/bun:1, one of Dockfly's images: it cannot be deleted"));
+    // Another image goes through, by ID or by name.
+    e.allowed("DELETE", &format!("/v1.44/images/{redis}"), "").await;
+    e.allowed("DELETE", &format!("/v1.44/images/{}", &hex(redis)[..12]), "").await;
+    e.allowed("DELETE", "/v1.44/images/x", "").await;
+    // One Docker does not know: Docker's 404, and the name is never forwarded.
+    let ghost = "sha256:9999999999999999999999999999999999999999999999999999999999999999";
+    let before = seen(&e.fake, "DELETE", &format!("/images/{ghost}"));
+    let (code, answer) = call(e.addr, "DELETE", &format!("/v1.44/images/{ghost}"), "").await;
+    assert!(code == 404 && answer.contains(&format!("No such image: {ghost}")), "{code} {answer}");
+    assert_eq!(seen(&e.fake, "DELETE", &format!("/images/{ghost}")), before);
+}
+
 #[tokio::test]
 async fn builds_and_images_stay_in_their_lane() {
     let e = setup(true).await;

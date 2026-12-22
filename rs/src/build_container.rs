@@ -281,9 +281,14 @@ impl DockerBuild {
             "" => DEFAULT_IMAGE,
             image => image,
         };
-        if !until(stop, docker.image_exists(&with_default_tag(image))).await? {
-            let _ = writeln!(log, "▶ Pulling image {image}…");
-            until(stop, docker.pull_image(image, &mut *log)).await.with_context(|| format!("pulling image {image}"))?;
+        // Always pulled, as image apps: a tag replaced on this host (by a Compose project's build,
+        // say) is not what runs.
+        let _ = writeln!(log, "▶ Pulling image {image}…");
+        if let Err(e) = until(stop, docker.pull_image(image, &mut *log)).await {
+            if !matches!(until(stop, docker.image_exists(&with_default_tag(image))).await, Ok(true)) {
+                return Err(e.context(format!("pulling image {image}")));
+            }
+            let _ = writeln!(log, "⚠ could not pull it ({e:#}): the local copy is used");
         }
 
         let mut env_list = vec![
