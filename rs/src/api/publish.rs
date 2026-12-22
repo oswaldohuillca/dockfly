@@ -45,8 +45,9 @@ impl Hooks for AppState {
         previews::status_url(self, site, build, deployment_id).await
     }
 
-    /// Notifications come in a later phase.
-    async fn on_finish(&self, _build_id: i64) {}
+    async fn on_finish(&self, build_id: i64) {
+        self.on_build_finished(build_id).await
+    }
 }
 
 #[async_trait]
@@ -55,10 +56,14 @@ impl apps::Hooks for AppState {
         AppState::apply(self).await
     }
 
-    /// Notifications come in a later phase.
-    async fn on_finish(&self, _deployment_id: i64) {}
+    async fn on_finish(&self, deployment_id: i64) {
+        self.on_app_deploy_finished(deployment_id).await
+    }
 
-    async fn on_job_failed(&self, _app: &store::App, _job: &store::AppJob, _exit_code: i64) {}
+    async fn on_job_failed(&self, app: &store::App, job: &store::AppJob, exit_code: i64) {
+        // The inherent method (monitors.rs): inherent methods take precedence over the trait's.
+        AppState::on_job_failed(self, app, job, exit_code).await
+    }
 }
 
 impl AppState {
