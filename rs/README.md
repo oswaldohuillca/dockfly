@@ -1,6 +1,6 @@
 # Dockfly (Rust port)
 
-Phases 1 to 4 of the Rust port. The binary reads the same data directory as the Go server.
+Phases 1 to 5 of the Rust port. The binary reads the same data directory as the Go server.
 Routes of later phases answer with a JSON 404.
 
 - **Phase 1:** setup, login + 2FA, logout, sessions, users, invites, password change, API tokens
@@ -18,6 +18,27 @@ Routes of later phases answer with a JSON 404.
 - **Phase 4:** apps on Docker (image, git and compose apps), container builds, the egress proxy for
   builds (`dockfly egress`), the console, jobs, resource usage, database backups and a filtering
   Docker proxy for compose helpers. Docker is reached through bollard.
+- **Phase 5:** full backup and restore (`GET /backup`, `POST /backup/restore`, the `dockfly backup`
+  and `dockfly restore` subcommands; optional password), S3-compatible storage for database
+  backups (`/backup-storage`), notification channels (webhook, Discord, Slack, Telegram, email) with
+  their events and monitors (certificate expiry, stopped containers, disk, memory and CPU), and the
+  traffic charts, fed by counters inside the proxy.
+
+## Backup and restore from the command line
+
+    dockfly backup [file]     # writes a .tar.gz of the data directory (standard output by default)
+    dockfly restore <file>    # stages the backup; it is applied at the next start
+
+Both run before the server starts and read `DOCKFLY_DATA_DIR`; `dockfly backup` also reads
+`DOCKFLY_DATABASE_URL` and refuses a URL that is not SQLite. The CLI has no password option: only
+the panel download takes `X-Backup-Password` (and the restore form a password field), which makes the
+backup an encrypted `.tar.gz.enc` (`DFLYENC1`, the format Go writes).
+
+`dockfly restore` stages the archive, prints that it will be applied the next time Dockfly starts,
+and exits 0; the backup is applied on the next manual start, as in Go. Only a restore through the
+panel exits the running process with code **75**, so that the supervisor (Docker's `unless-stopped`
+or `on-failure` policy) starts it again. The pending restore is applied at that start, before the
+database opens, and the replaced data is kept in `<data>/before-restore-<date>`.
 
 ## Build and run
 
@@ -79,8 +100,7 @@ Apps run as containers on Dockfly's Docker network, deployed from an image, a gi
 in a container with the egress proxy in front) or a Compose project. Compose helpers talk to a
 filtering Docker proxy, not to the host's socket, unless `DOCKFLY_COMPOSE_PROXY=0` or Dockfly runs
 outside Docker. `dockfly egress` is the subcommand the egress container runs (it starts on
-`scratch`). The free-disk check looks at `/data` only, as in Go. S3 backup storage waits for phase 5
-(a database backup set to S3 fails until then); remote servers wait for phase 6.
+`scratch`). The free-disk check looks at `/data` only, as in Go. Remote servers wait for phase 6.
 
 ## Test
 
@@ -205,6 +225,36 @@ gets 415; a cancel or timeout during publishing leaves the site live while the b
 canceled or failed; the OAuth result page's inline script is blocked by the panel's CSP (the popup
 neither closes itself nor notifies the panel; open question in the roadmap).
 
+Phase 5 (backups, S3, notifications, traffic; written and never run):
+
+- **Traffic:**
+  - The charts come from counters inside the proxy, not from Traefik's Prometheus entrypoint
+    (there is no metrics endpoint). A request for which no response was written counts in no status
+    class.
+- **S3:**
+  - Redirects are not followed (a 3xx is an error); Go followed them.
+  - reqwest follows `HTTP_PROXY`/`HTTPS_PROXY`, as Go does. Behind a proxy the filter that refuses
+    link-local addresses (cloud metadata) does not apply.
+  - Error texts that don't come from Dockfly (the network, TLS, S3's XML) differ from Go's.
+  - `GET /backup-storage` can be read by a viewer, as in Go. The secret key is masked, but the
+    endpoint, bucket and access key ID are visible.
+- **Backups:**
+  - The backup includes `acme-account.json` (Go's does not have it).
+  - A wrong encryption password on restore answers `wrong password or damaged backup`; Go says
+    `not a .tar.gz`.
+  - `/setup`, `/auth/login`, invite accept and `/backup/restore` share one counter of 10 attempts a
+    minute per IP. `POST /backup/restore` needs
+    the admin password, or the setup code on a fresh install.
+- **Notifications:**
+  - The certificate-expiry message says Dockfly should have renewed the certificate (Go names
+    Traefik).
+  - Webhook JSON bodies do not escape `<`, `>` and `&` as Go's encoder does. Receivers parse JSON,
+    and the signature covers the bytes sent.
+  - The SMTP client is hand-written (TLS: `none`, `starttls`, `tls`). It refuses a server that sends
+    data before the STARTTLS handshake, and it checks every address for CR/LF before `MAIL`.
+  - Errors in a channel's config come from serde and read differently from Go's decoder.
+  - Webhook URLs are not restricted, as in Go (only admins edit channels).
+
 Phase 4 (apps, Docker; written and never run):
 
 - **Docker errors and logs:**
@@ -266,7 +316,7 @@ API:
 
 Not carried from Go's Traefik setup:
 
-- The Prometheus entrypoint used by the traffic charts. The charts stay empty until phase 5.
+- The Prometheus entrypoint used by the traffic charts (the proxy counts requests itself).
 - Traefik's log rewriting and log level.
 - DNS-01 for providers outside Go's 9-entry catalog. They are still saved, but issuance fails
   with a message in the certificate status.
@@ -276,8 +326,8 @@ Not carried from Go's Traefik setup:
 
 ## Measurements (amd64)
 
-Phase 4's column (binary glibc and musl, image, idle RSS with Docker present) is measured in the final
-verification, not here yet.
+Phase 4's and phase 5's columns (binary glibc and musl, image, idle RSS with Docker present) are
+measured in the final verification, not here yet.
 
 | | Rust phase 3 | Rust phase 2 | Rust phase 1 | Go `ghcr.io/oswaldohuillca/dockfly:latest` |
 |---|---|---|---|---|
