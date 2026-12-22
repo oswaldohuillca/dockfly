@@ -32,6 +32,7 @@ pub mod streams;
 pub mod tokens;
 pub mod traffic;
 pub mod two_factor;
+mod upload;
 pub mod users;
 pub mod webhooks;
 
@@ -252,10 +253,11 @@ pub fn router_with_authed(state: AppState, extra: Router<AppState>, authed_extra
         .route("/auth/login/2fa", post(two_factor::login_2fa.layer(mfa_limit)))
         .route("/auth/logout", post(session::logout))
         // Invitations and password changes: authenticated by the signed link.
-        .route("/invite/{token}", get(account::get_invite).post(account::accept_invite.layer(auth_limit)))
+        .route("/invite/{token}", get(account::get_invite).post(account::accept_invite.layer(auth_limit.clone())))
+        // Public: it asks for the password or the setup code itself.
+        .route("/backup/restore", post(backup::restore.layer(auth_limit)))
         .merge(oauth::public_routes())
-        .merge(webhooks::public_routes())
-        .merge(backup::public_routes());
+        .merge(webhooks::public_routes());
 
     // Routes that require a session or an API token.
     let authed = authed_extra;

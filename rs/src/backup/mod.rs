@@ -3,11 +3,13 @@
 
 pub mod crypto;
 
+use std::cell::Cell;
 use std::fmt;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use chrono::Utc;
 use flate2::Compression;
@@ -88,8 +90,10 @@ impl Snapshot {
             let name: String = raw.iter().map(|b| format!("{b:02x}")).collect();
             let path = dir.join(format!(".backup-{name}.db"));
             // VACUUM INTO needs a path that does not exist.
-            if fs::symlink_metadata(&path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
-                return Ok(Snapshot(path));
+            match fs::symlink_metadata(&path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Snapshot(path)),
+                Err(e) => return Err(e),
+                Ok(_) => {}
             }
         }
     }
@@ -192,10 +196,14 @@ pub fn stage(mut r: impl Read, data_dir: &Path) -> Result<Manifest, StageError> 
         // A wrong encryption password or a broken upload: say which.
         Err(e) => return Err(invalid(e)),
     }
-    let mut archive = tar::Archive::new(MultiGzDecoder::new(io::Cursor::new(magic).chain(r)));
+    let allowance = Rc::new(Cell::new(MAX_TAR_HEAD));
+    let input = Budget { inner: MultiGzDecoder::new(io::Cursor::new(magic).chain(r)), left: allowance.clone() };
+    let mut archive = tar::Archive::new(input);
     let (mut manifest, mut has_db, mut total) = (None, false, 0u64);
     for entry in archive.entries().map_err(invalid)? {
         let mut entry = entry.map_err(invalid)?;
+        // Until the next entry: this one's data, then at most the next headers.
+        allowance.set(entry.size().div_ceil(512).saturating_mul(512).saturating_add(MAX_TAR_HEAD));
         if entry.header().entry_type() != EntryType::Regular {
             continue; // links and folders are never restored
         }
@@ -248,6 +256,31 @@ pub fn stage(mut r: impl Read, data_dir: &Path) -> Result<Manifest, StageError> 
     fs::rename(&tmp, &pending)?;
     cleanup.0 = None;
     Ok(manifest)
+}
+
+/// What the tar reader may read between two entries beyond the previous entry's data: the
+/// headers, a GNU long name or a PAX extension, which it holds whole in memory. Go caps PAX
+/// records at 1 MiB.
+const MAX_TAR_HEAD: u64 = (1 << 20) + 8 * 512;
+
+/// Fails reads once `left` bytes were read: the tar crate has no cap of its own on the extension
+/// entries it reads into memory.
+struct Budget<R> {
+    inner: R,
+    left: Rc<Cell<u64>>,
+}
+
+impl<R: Read> Read for Budget<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let left = self.left.get();
+        if left == 0 && !buf.is_empty() {
+            return Err(io::Error::other("a tar header is too large"));
+        }
+        let max = buf.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+        let n = self.inner.read(&mut buf[..max])?;
+        self.left.set(left - n as u64);
+        Ok(n)
+    }
 }
 
 struct RemoveOnDrop(Option<PathBuf>);
@@ -501,6 +534,40 @@ mod tests {
             Err(StageError::Invalid(d)) => assert_eq!(d, "too big"),
             other => panic!("{other:?}"),
         }
+        assert_clean(dir.path());
+    }
+
+    #[test]
+    fn long_names_are_capped() {
+        // Up to the cap, a long name works (the Builder writes a GNU long-name entry).
+        let dir = tempfile::tempdir().unwrap();
+        let long = format!("sites/{}", "a".repeat(300));
+        let mut tar = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::default()));
+        for (name, content) in [(MANIFEST, MANIFEST_V1), ("dockfly.db", "db"), (long.as_str(), "long")] {
+            let mut h = Header::new_gnu();
+            h.set_entry_type(EntryType::Regular);
+            h.set_size(content.len() as u64);
+            h.set_mode(0o644);
+            tar.append_data(&mut h, name, content.as_bytes()).unwrap();
+        }
+        let archive = tar.into_inner().unwrap().finish().unwrap();
+        stage(&archive[..], dir.path()).unwrap();
+        assert_eq!(read(&dir.path().join(PENDING).join(&long)), "long");
+
+        // A 2 MiB long name is refused before it is held in memory.
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = Header::new_gnu();
+        h.set_path("@LongLink").unwrap();
+        h.set_entry_type(EntryType::GNULongName);
+        h.set_size(2 << 20);
+        h.set_cksum();
+        let mut raw = h.as_bytes().to_vec();
+        raw.resize(raw.len() + (2 << 20), b'a');
+        raw.extend_from_slice(raw_header("dockfly.db", EntryType::Regular, 0, "").as_bytes());
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(&raw).unwrap();
+        let archive = gz.finish().unwrap();
+        assert!(matches!(stage(&archive[..], dir.path()), Err(StageError::Invalid(_))));
         assert_clean(dir.path());
     }
 

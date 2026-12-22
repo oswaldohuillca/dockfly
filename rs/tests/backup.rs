@@ -173,6 +173,7 @@ fn assert_staged(code: StatusCode, body: &Value) {
 
 #[tokio::test]
 async fn backup_endpoints() {
+    // Login's limit (10 a minute) covers the setup, the two invitations and the 7 restores below.
     let (app, admin) = started().await;
     let site = r#"{"name":"web","domains":["web.test"]}"#;
     assert_eq!(send(&admin, &app, Method::POST, "/api/sites", site).await.0, StatusCode::CREATED);
@@ -268,4 +269,49 @@ async fn fields_after_the_file_are_ignored() {
     let parts: [(&str, &[u8]); 2] = [("backup", &archive), ("password", b"secret123")];
     let (code, body) = restore_parts(&admin, &app, &parts, None).await;
     assert_eq!((code, &body["code"]), (StatusCode::FORBIDDEN, &json!("wrong_password")));
+}
+
+/// On a fresh install the upload is read before any check: a part's headers can't fill memory.
+#[tokio::test]
+async fn restore_part_headers_are_bounded() {
+    let app = common::start_with_setup_token().await;
+    let name = "a".repeat(2 << 20);
+    let mut body = format!("--XX\r\nContent-Disposition: form-data; name=\"backup\"; filename=\"{name}\"\r\n\r\n").into_bytes();
+    body.extend_from_slice(b"x\r\n--XX--\r\n");
+    let r = client()
+        .post(format!("{}/api/backup/restore", app.base))
+        .header(CONTENT_TYPE, "multipart/form-data; boundary=XX")
+        .header("X-Dockfly-Upload", "1")
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    let status = r.status();
+    let body: Value = r.json().await.unwrap();
+    assert_eq!((status, &body["code"]), (StatusCode::BAD_REQUEST, &json!("backup_upload_failed")), "{body}");
+}
+
+/// Go's authLimit covers /setup, /auth/login and /backup/restore with one counter per IP.
+#[tokio::test]
+async fn restore_shares_logins_limit() {
+    let (app, admin) = started().await; // the setup is the first of 10
+    let wrong = r#"{"email":"admin@test.com","password":"nope"}"#;
+    for _ in 0..9 {
+        send(&client(), &app, Method::POST, "/api/auth/login", wrong).await;
+    }
+    let (code, body) = restore(&admin, &app, b"junk", &[("password", "secret123")]).await;
+    assert_eq!((code, &body["code"]), (StatusCode::TOO_MANY_REQUESTS, &json!("too_many_attempts")));
+}
+
+/// The key comes from the password's raw bytes, as Go's, even when they are not UTF-8.
+#[tokio::test]
+async fn raw_password_bytes() {
+    let (app, admin) = started().await;
+    let pw = reqwest::header::HeaderValue::from_bytes(b"pw\xff").unwrap();
+    let r = admin.get(format!("{}/api/backup", app.base)).header("X-Backup-Password", pw).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let archive = r.bytes().await.unwrap().to_vec();
+    let parts: [(&str, &[u8]); 3] = [("password", b"secret123"), ("encryption_password", b"pw\xff"), ("backup", &archive)];
+    let (code, body) = restore_parts(&admin, &app, &parts, None).await;
+    assert_staged(code, &body);
 }

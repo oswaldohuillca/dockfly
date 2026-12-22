@@ -63,6 +63,10 @@ async fn backup_command(cmd: &str, args: Vec<String>) -> i32 {
             );
             return 1;
         }
+        if let Err(e) = std::fs::create_dir_all(&data_dir) {
+            eprintln!("{e}");
+            return 1;
+        }
         let f = match std::fs::File::open(file) {
             Ok(f) => f,
             Err(e) => {
@@ -88,7 +92,15 @@ async fn backup_command(cmd: &str, args: Vec<String>) -> i32 {
             }
         };
     }
-    let db = env("DOCKFLY_DATABASE_URL").map_or_else(|| data_dir.join("dockfly.db"), PathBuf::from);
+    // As `Config`: only SQLite, whose path may be given.
+    let db = match env("DOCKFLY_DATABASE_URL") {
+        Some(u) if u.contains("://") => {
+            eprintln!("error: DOCKFLY_DATABASE_URL: only SQLite is supported, got {u:?}");
+            return 1;
+        }
+        Some(p) => PathBuf::from(p),
+        None => data_dir.join("dockfly.db"),
+    };
     let store = match dockfly::store::Store::open(&db).await {
         Ok(s) => s,
         Err(e) => {

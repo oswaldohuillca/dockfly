@@ -2,16 +2,16 @@
 
 use std::io::{self, BufWriter, Read, Write};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
 use axum::extract::multipart::Field;
 use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, Request, State};
-use axum::handler::Handler;
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode, header};
-use axum::middleware::from_fn_with_state;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::get;
 use axum::{Json, Router};
 use chrono::Utc;
 use serde_json::json;
@@ -21,9 +21,9 @@ use super::AppState;
 use super::auth_layer::{ADMIN, ROLE_FORBIDDEN, session_user};
 use super::errors::{ApiError, UNAUTHENTICATED, internal};
 use super::middleware::is_multipart_upload;
-use super::rate_limit::{self, RateLimit};
 use super::session::check_password_blocking;
 use super::two_factor::WRONG_PASSWORD;
+use super::upload::{Feed, SharedBody, drain};
 use crate::backup::crypto::{self, EncryptWriter};
 use crate::backup::{self, Manifest, Snapshot, StageError};
 use crate::store::go_time::rfc3339;
@@ -51,12 +51,6 @@ const SETUP_TOKEN_INVALID: ApiError = ApiError::new(
     "Wrong setup code: find it in Dockfly's logs (docker logs dockfly) or in /data/setup-token",
 );
 
-/// `POST /backup/restore`, public: it asks for the password or the setup code itself.
-pub fn public_routes() -> Router<AppState> {
-    let limit = from_fn_with_state(RateLimit::per_ip(10, Duration::from_secs(60)), rate_limit::limit);
-    Router::new().route("/backup/restore", post(restore.layer(limit)))
-}
-
 pub fn routes() -> Router<AppState> {
     Router::new().route("/backup", get(download))
 }
@@ -64,8 +58,8 @@ pub fn routes() -> Router<AppState> {
 /// The whole installation as a .tar.gz, encrypted when `X-Backup-Password` comes (a header, not
 /// the URL, which would end up in the logs).
 async fn download(State(st): State<AppState>, headers: HeaderMap) -> Result<Response, ApiError> {
-    let password = headers.get("x-backup-password").map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned());
-    let password = password.unwrap_or_default();
+    // Its raw bytes are the key's input, as Go's.
+    let password = headers.get("x-backup-password").map(|v| v.as_bytes().to_vec()).unwrap_or_default();
     let mut name = format!("dockfly-backup-{}.tar.gz", Utc::now().format("%Y%m%d-%H%M"));
     let mut ctype = "application/gzip";
     if !password.is_empty() {
@@ -79,13 +73,11 @@ async fn download(State(st): State<AppState>, headers: HeaderMap) -> Result<Resp
     let (tx, rx) = mpsc::channel::<io::Result<Bytes>>(PIPE_DEPTH);
     let data_dir = st.config.data_dir.clone();
     tokio::task::spawn_blocking(move || {
-        let result = write_backup(snap.path(), &data_dir, &password, Pipe(tx.clone()));
-        drop(snap); // the database copy goes now, whatever happened
-        if let Err(e) = result {
-            // The headers went out already: the download is cut short.
-            tracing::error!(error = %e, "creating backup");
-            let _ = tx.blocking_send(Err(e));
-        }
+        produce(tx, move |out| {
+            let result = write_backup(snap.path(), &data_dir, &password, out);
+            drop(snap); // the database copy goes now, whatever happened
+            result
+        })
     });
     let body = Body::from_stream(futures_util::stream::unfold(rx, |mut rx| async move {
         rx.recv().await.map(|item| (item, rx))
@@ -94,8 +86,21 @@ async fn download(State(st): State<AppState>, headers: HeaderMap) -> Result<Resp
     Ok(([(header::CONTENT_TYPE, ctype.to_string()), (header::CONTENT_DISPOSITION, disposition)], body).into_response())
 }
 
+/// Runs `write` into the body. Its error, or its panic, ends the body with an error, so the
+/// connection is cut instead of a truncated download looking complete. Blocking.
+fn produce(tx: mpsc::Sender<io::Result<Bytes>>, write: impl FnOnce(Pipe) -> io::Result<()>) {
+    let out = Pipe(tx.clone());
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| write(out)))
+        .unwrap_or_else(|_| Err(io::Error::other("creating the backup panicked")));
+    if let Err(e) = result {
+        // The headers went out already: the download is cut short.
+        tracing::error!(error = %e, "creating backup");
+        let _ = tx.blocking_send(Err(e));
+    }
+}
+
 /// Blocking: the backup through the encryption when there is a password.
-fn write_backup(snapshot: &Path, data_dir: &Path, password: &str, out: Pipe) -> io::Result<()> {
+fn write_backup(snapshot: &Path, data_dir: &Path, password: &[u8], out: Pipe) -> io::Result<()> {
     let version = option_env!("DOCKFLY_VERSION").unwrap_or("dev");
     let mut out = BufWriter::with_capacity(64 << 10, out);
     if password.is_empty() {
@@ -125,12 +130,12 @@ impl Write for Pipe {
 }
 
 /// The blocking end of an upload: reads what the request handler passes on.
-struct Feed {
+struct Inlet {
     rx: mpsc::Receiver<io::Result<Bytes>>,
     chunk: Bytes,
 }
 
-impl Read for Feed {
+impl Read for Inlet {
     fn read(&mut self, p: &mut [u8]) -> io::Result<usize> {
         while self.chunk.is_empty() {
             match self.rx.blocking_recv() {
@@ -144,13 +149,24 @@ impl Read for Feed {
     }
 }
 
-/// Stages a backup and restarts Dockfly to apply it. On a fresh install (no users) no session is
-/// needed, but the setup code is: that way a migration starts from the welcome screen.
-async fn restore(State(st): State<AppState>, req: Request) -> Result<Response, ApiError> {
+/// `POST /backup/restore`, public (mounted with login's rate limit): stages a backup and restarts
+/// Dockfly to apply it. On a fresh install (no users) no session is needed, but the setup code
+/// is: that way a migration starts from the welcome screen.
+pub async fn restore(State(st): State<AppState>, req: Request) -> Result<Response, ApiError> {
+    let (parts, body) = req.into_parts();
+    let body: SharedBody = Arc::new(Mutex::new(body.into_data_stream()));
+    let result = receive(&st, parts, &body).await;
+    if result.is_err() {
+        drain(&body).await;
+    }
+    result
+}
+
+async fn receive(st: &AppState, parts: Parts, body: &SharedBody) -> Result<Response, ApiError> {
     // It replaces the database and the keys: once there are users, only an administrator with a
     // panel session (not an API token), typing their password again.
     let admin = if st.store.count_users().await.map_err(internal)? > 0 {
-        let user = session_user(&st, req.headers()).await?.ok_or(UNAUTHENTICATED)?;
+        let user = session_user(st, &parts.headers).await?.ok_or(UNAUTHENTICATED)?;
         if user.role != ADMIN {
             return Err(ROLE_FORBIDDEN);
         }
@@ -158,34 +174,38 @@ async fn restore(State(st): State<AppState>, req: Request) -> Result<Response, A
     } else {
         None
     };
+    // multer only gets the body a chunk at a time, and a part's headers have a limit: memory
+    // stays small before the password or the setup code is checked.
+    let feed = Feed::new();
+    let mut req = Request::from_parts(parts, Body::from_stream(feed.stream(body)));
     if !is_multipart_upload(&req) {
         return Err(BACKUP_MULTIPART);
     }
-    let mut req = req;
     DefaultBodyLimit::max(MAX_BACKUP_BYTES).apply(&mut req);
     let mut form = Multipart::from_request(req, &()).await.map_err(|_| BACKUP_MULTIPART)?;
     // The confirmation fields come before the file; what comes after it is never read.
-    let (mut password, mut setup_token, mut enc_password) = (String::new(), String::new(), String::new());
+    let (mut password, mut setup_token, mut enc_password) = (Vec::new(), Vec::new(), Vec::new());
     loop {
-        let field = match form.next_field().await {
+        let mut field = match feed.part(&mut form).await {
             Ok(Some(field)) => field,
             Ok(None) => return Err(BACKUP_MISSING),
             Err(e) => return Err(BACKUP_UPLOAD.with("detail", e.body_text())),
         };
         let name = field.name().unwrap_or_default().to_string();
         match name.as_str() {
-            "password" => password = small_field(field).await,
-            "setup_token" => setup_token = small_field(field).await,
-            "encryption_password" => enc_password = small_field(field).await,
+            "password" => password = small_field(&feed, field).await,
+            "setup_token" => setup_token = small_field(&feed, field).await,
+            "encryption_password" => enc_password = small_field(&feed, field).await,
             "backup" => {
                 if let Some(u) = &admin {
-                    if !check_password_blocking(u.password_hash.clone(), std::mem::take(&mut password)).await {
+                    let password = String::from_utf8_lossy(&password).into_owned();
+                    if !check_password_blocking(u.password_hash.clone(), password).await {
                         return Err(WRONG_PASSWORD);
                     }
-                } else if !st.check_setup_token(&setup_token) {
+                } else if !st.check_setup_token(&String::from_utf8_lossy(&setup_token)) {
                     return Err(SETUP_TOKEN_INVALID);
                 }
-                let m = stage_upload(&st, field, enc_password).await?;
+                let m = stage_upload(st, &feed, field, enc_password).await?;
                 tracing::warn!(created = %rfc3339(m.created_at.0), version = %m.dockfly, "backup staged: Dockfly is restarting to apply it");
                 // The response goes out before the restart.
                 let restart = st.restart.clone();
@@ -199,33 +219,32 @@ async fn restore(State(st): State<AppState>, req: Request) -> Result<Response, A
                 );
                 return Ok((StatusCode::ACCEPTED, Json(json!({"created_at": m.created_at, "message": message}))).into_response());
             }
-            _ => {} // dropping a field skips it
+            // Read through, so the next part's headers start from a clean budget.
+            _ => while let Ok(Some(_)) = feed.chunk(&mut field).await {},
         }
     }
 }
 
-/// A confirmation field: its first KiB, as Go.
-async fn small_field(mut field: Field<'_>) -> String {
+/// A confirmation field: its first KiB, as Go (the rest is read and dropped).
+async fn small_field(feed: &Feed, mut field: Field<'_>) -> Vec<u8> {
     let mut v = Vec::new();
-    while v.len() < 1024 {
-        match field.chunk().await {
-            Ok(Some(chunk)) => v.extend_from_slice(&chunk),
-            _ => break,
-        }
+    while let Ok(Some(chunk)) = feed.chunk(&mut field).await {
+        let room = 1024usize.saturating_sub(v.len());
+        v.extend_from_slice(&chunk[..chunk.len().min(room)]);
     }
-    v.truncate(1024);
-    String::from_utf8_lossy(&v).into_owned()
+    v
 }
 
 /// Passes the file part to `stage` on the blocking pool, decrypting it on the way if it is
 /// encrypted. Only one piece at a time waits between both sides.
-async fn stage_upload(st: &AppState, mut field: Field<'_>, enc_password: String) -> Result<Manifest, ApiError> {
+async fn stage_upload(st: &AppState, feed: &Feed, mut field: Field<'_>, enc_password: Vec<u8>) -> Result<Manifest, ApiError> {
     let (tx, rx) = mpsc::channel::<io::Result<Bytes>>(PIPE_DEPTH);
     let data_dir = st.config.data_dir.clone();
-    let staging = tokio::task::spawn_blocking(move || stage_blocking(Feed { rx, chunk: Bytes::new() }, &data_dir, &enc_password));
+    let inlet = Inlet { rx, chunk: Bytes::new() };
+    let staging = tokio::task::spawn_blocking(move || stage_blocking(inlet, &data_dir, &enc_password));
     let pump = async move {
         loop {
-            let item = match field.chunk().await {
+            let item = match feed.chunk(&mut field).await {
                 Ok(Some(chunk)) => Ok(chunk),
                 Ok(None) => break,
                 Err(e) => Err(io::Error::other(e.body_text())),
@@ -241,7 +260,7 @@ async fn stage_upload(st: &AppState, mut field: Field<'_>, enc_password: String)
     staged.map_err(internal)?
 }
 
-fn stage_blocking(r: Feed, data_dir: &Path, enc_password: &str) -> Result<Manifest, ApiError> {
+fn stage_blocking(r: Inlet, data_dir: &Path, enc_password: &[u8]) -> Result<Manifest, ApiError> {
     let (encrypted, rest) = crypto::is_encrypted(r).map_err(|e| BACKUP_UPLOAD.with("detail", e))?;
     let staged = if encrypted {
         // Decrypted on the fly with the encryption password (not the admin's).
@@ -257,4 +276,21 @@ fn stage_blocking(r: Feed, data_dir: &Path, enc_password: &str) -> Result<Manife
         StageError::Invalid(detail) => BACKUP_INVALID.with("detail", detail),
         StageError::Io(e) => internal(e),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_panic_cuts_the_download() {
+        let (tx, mut rx) = mpsc::channel(PIPE_DEPTH);
+        produce(tx, |mut out| {
+            out.write_all(b"start")?;
+            panic!("boom");
+        });
+        assert_eq!(&rx.try_recv().unwrap().unwrap()[..], b"start");
+        assert!(rx.try_recv().unwrap().is_err(), "the body ends with an error");
+        assert!(rx.try_recv().is_err(), "nothing after it");
+    }
 }

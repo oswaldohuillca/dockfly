@@ -40,10 +40,11 @@ impl fmt::Display for CryptoError {
 
 impl std::error::Error for CryptoError {}
 
-fn derive_key(password: &str, salt: &[u8]) -> [u8; 32] {
+/// The password's raw bytes, as Go.
+fn derive_key(password: &[u8], salt: &[u8]) -> [u8; 32] {
     let params = scrypt::Params::new(SCRYPT_LOG_N, SCRYPT_R, SCRYPT_P).expect("valid scrypt parameters");
     let mut key = [0u8; 32];
-    scrypt::scrypt(password.as_bytes(), salt, &params, &mut key).expect("32 bytes is a valid key length");
+    scrypt::scrypt(password, salt, &params, &mut key).expect("32 bytes is a valid key length");
     key
 }
 
@@ -76,7 +77,7 @@ pub struct EncryptWriter<W: Write> {
 }
 
 impl<W: Write> EncryptWriter<W> {
-    pub fn new(w: W, password: &str) -> io::Result<EncryptWriter<W>> {
+    pub fn new(w: W, password: &[u8]) -> io::Result<EncryptWriter<W>> {
         let (mut salt, mut prefix) = ([0u8; SALT_LEN], [0u8; PREFIX_LEN]);
         rand::fill(&mut salt[..]);
         rand::fill(&mut prefix[..]);
@@ -155,7 +156,7 @@ pub fn is_encrypted<R: Read>(mut r: R) -> io::Result<(bool, impl Read)> {
 
 /// Decrypts a backup made by `EncryptWriter`; `r` includes the magic, as `is_encrypted`
 /// leaves it. A wrong password shows on the first read, as Go.
-pub fn decrypt_reader<R: Read>(mut r: R, password: &str) -> Result<impl Read, CryptoError> {
+pub fn decrypt_reader<R: Read>(mut r: R, password: &[u8]) -> Result<impl Read, CryptoError> {
     let (salt, prefix) = read_header(&mut r)?;
     Ok(DecryptReader::new(r, &derive_key(password, &salt), prefix))
 }
@@ -245,7 +246,7 @@ mod tests {
     }
 
     fn encrypt(data: &[u8], password: &str) -> Vec<u8> {
-        let mut w = EncryptWriter::new(Vec::new(), password).unwrap();
+        let mut w = EncryptWriter::new(Vec::new(), password.as_bytes()).unwrap();
         w.write_all(data).unwrap();
         w.finish().unwrap()
     }
@@ -272,7 +273,7 @@ mod tests {
         // the fixed key.
         let enc = encrypt(b"x", "secret-key");
         let mut out = Vec::new();
-        decrypt_reader(&enc[..], "secret-key").unwrap().read_to_end(&mut out).unwrap();
+        decrypt_reader(&enc[..], b"secret-key").unwrap().read_to_end(&mut out).unwrap();
         assert_eq!(out, b"x");
         for n in [0, 1, CHUNK - 1, CHUNK, CHUNK + 1, 200 * 1024] {
             let data = data(n);
@@ -290,7 +291,7 @@ mod tests {
     #[test]
     fn decrypt_wrong_password() {
         let enc = encrypt(b"hello world", "good");
-        let mut r = decrypt_reader(&enc[..], "bad").expect("a wrong password shows on read");
+        let mut r = decrypt_reader(&enc[..], b"bad").expect("a wrong password shows on read");
         let err = r.read_to_end(&mut Vec::new()).unwrap_err();
         assert!(is_wrong_password(&err), "{err}");
         assert_eq!(err.to_string(), "wrong password or damaged backup");
@@ -353,7 +354,7 @@ mod tests {
 
     #[test]
     fn missing_magic_asks_for_the_password() {
-        assert_eq!(decrypt_reader(&b"\x1f\x8bplain"[..], "x").err(), Some(CryptoError::Encrypted));
+        assert_eq!(decrypt_reader(&b"\x1f\x8bplain"[..], b"x").err(), Some(CryptoError::Encrypted));
         assert_eq!(CryptoError::Encrypted.to_string(), "the backup is encrypted: the password is required");
     }
 
