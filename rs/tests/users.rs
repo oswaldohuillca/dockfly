@@ -2,7 +2,6 @@ mod common;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use axum::routing::get;
 use dockfly::auth::totp;
 use reqwest::{Client, Method, StatusCode};
 use sea_orm::{ConnectionTrait, Database};
@@ -25,13 +24,8 @@ async fn send(c: &Client, app: &common::TestApp, m: Method, path: &str, body: &s
     (status, r.json().await.unwrap_or(Value::Null))
 }
 
-/// A stand-in for a route a later task adds.
-fn authed_routes() -> axum::Router<dockfly::api::AppState> {
-    axum::Router::new().route("/backup", get(|| async { "{}" }))
-}
-
 async fn started() -> (common::TestApp, Client) {
-    let app = common::start_with_authed_routes(axum::Router::new(), authed_routes()).await;
+    let app = common::start().await;
     let admin = anon();
     assert_eq!(send(&admin, &app, Method::POST, "/api/setup", ADMIN).await.0, StatusCode::CREATED);
     (app, admin)

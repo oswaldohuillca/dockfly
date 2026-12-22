@@ -1,3 +1,6 @@
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -14,6 +17,11 @@ use tokio_util::sync::CancellationToken;
 
 #[tokio::main]
 async fn main() {
+    // For when the panel is not available; read before the configuration, as Go. Before the
+    // logger too, which writes to standard output, where `dockfly backup` writes the archive.
+    if let Some(cmd @ ("backup" | "restore")) = std::env::args().nth(1).as_deref() {
+        std::process::exit(backup_command(cmd, std::env::args().skip(2).collect()).await);
+    }
     tracing_subscriber::fmt().with_max_level(tracing::Level::INFO).init();
     // The proxy the builds go through, in its own container: no configuration, no database.
     if std::env::args().nth(1).as_deref() == Some("egress") {
@@ -28,16 +36,109 @@ async fn main() {
         }
         std::process::exit(1);
     }
-    if let Err(e) = run().await {
-        tracing::error!("dockfly exited with an error: {e:#}");
-        std::process::exit(1);
+    match run().await {
+        // 75 (EX_TEMPFAIL): Docker restarts the container with "unless-stopped" and "on-failure".
+        Ok(true) => std::process::exit(75),
+        Ok(false) => {}
+        Err(e) => {
+            tracing::error!("dockfly exited with an error: {e:#}");
+            std::process::exit(1);
+        }
     }
 }
 
-async fn run() -> Result<()> {
+/// `dockfly backup [file]` (standard output by default) and `dockfly restore <file>`.
+async fn backup_command(cmd: &str, args: Vec<String>) -> i32 {
+    use dockfly::backup;
+    let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    let data_dir = PathBuf::from(env("DOCKFLY_DATA_DIR").unwrap_or_else(|| "/data".into()));
+    if cmd == "restore" {
+        let [file] = args.as_slice() else {
+            eprintln!("usage: dockfly restore <backup.tar.gz>");
+            return 2;
+        };
+        if env("DOCKFLY_DATABASE_URL").is_some() {
+            eprintln!(
+                "error: with DOCKFLY_DATABASE_URL the database is restored with your database server's own tools, and the data directory by hand"
+            );
+            return 1;
+        }
+        let f = match std::fs::File::open(file) {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("{e}");
+                return 1;
+            }
+        };
+        return match tokio::task::spawn_blocking(move || backup::stage(std::io::BufReader::new(f), &data_dir)).await {
+            Ok(Ok(m)) => {
+                eprintln!(
+                    "Backup from {} staged: it will be applied the next time Dockfly starts.",
+                    m.created_at.0.format("%Y-%m-%d %H:%M")
+                );
+                0
+            }
+            Ok(Err(e)) => {
+                eprintln!("error: {e}");
+                1
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                1
+            }
+        };
+    }
+    let db = env("DOCKFLY_DATABASE_URL").map_or_else(|| data_dir.join("dockfly.db"), PathBuf::from);
+    let store = match dockfly::store::Store::open(&db).await {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("{e:#}");
+            return 1;
+        }
+    };
+    // The backup holds the keys: the file is the owner's alone.
+    let out: Box<dyn Write + Send> = match args.first() {
+        Some(path) => match std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path) {
+            Ok(f) => Box::new(f),
+            Err(e) => {
+                eprintln!("{e}");
+                return 1;
+            }
+        },
+        None => Box::new(std::io::stdout()),
+    };
+    let result = async {
+        let snap = backup::Snapshot::new(&data_dir)?;
+        store.snapshot(snap.path()).await.map_err(|e| std::io::Error::other(format!("copying the database: {e}")))?;
+        let version = option_env!("DOCKFLY_VERSION").unwrap_or("dev");
+        tokio::task::spawn_blocking(move || {
+            let mut out = std::io::BufWriter::new(out);
+            backup::create(snap.path(), &data_dir, version, &mut out)?;
+            out.flush()
+        })
+        .await?
+    }
+    .await;
+    let _ = store.db().clone().close().await;
+    match result {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("error: {e}");
+            1
+        }
+    }
+}
+
+/// Serves until a signal or a restore; `true` when a restore asked for the restart.
+async fn run() -> Result<bool> {
     dockfly::install_crypto_provider();
     raise_nofile_limit();
     let config = Config::from_env()?;
+    // A backup restored from the panel is applied here, before the database opens.
+    match dockfly::backup::apply_pending(&config.data_dir).context("applying the backup")? {
+        Some(kept) => tracing::warn!(dir = %kept.display(), "backup restored; the previous data is in {}", kept.display()),
+        None => {}
+    }
     let listen = config.listen;
     let setup_file = config.data_dir.join("setup-token");
     let state = AppState::open(config).await?;
@@ -116,8 +217,13 @@ async fn run() -> Result<()> {
     tracing::info!(listen = %state.config.static_addr, "static site server listening");
     // The panel and the proxy drain at the same time.
     let (stop, stopped) = tokio::sync::watch::channel(false);
+    let restart = state.restart.clone();
     tokio::spawn(async move {
-        shutdown().await;
+        // A restore drains like SIGTERM, then the exit code asks Docker for the restart.
+        tokio::select! {
+            _ = shutdown() => {},
+            _ = restart.cancelled() => tracing::warn!("restarting to apply the backup"),
+        }
         stop.send_replace(true);
     });
     let wait = |mut rx: tokio::sync::watch::Receiver<bool>| async move {
@@ -172,7 +278,7 @@ async fn run() -> Result<()> {
     // Checkpoints the WAL, like Go's deferred Close.
     store.db().clone().close().await.context("closing the database")?;
     tracing::info!("dockfly stopped");
-    Ok(())
+    Ok(state.restart.is_cancelled())
 }
 
 /// Spawns a background loop; a panic in it is logged. The handle stops it at shutdown.
