@@ -6,7 +6,9 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
-use bollard::ClientVersion;
+use bollard::{BollardRequest, ClientVersion};
+use futures_util::future::BoxFuture;
+use hyper_util::rt::TokioIo;
 use bollard::models::{NetworkConnectRequest, NetworkCreateRequest, NetworkDisconnectRequest, PortSummaryTypeEnum};
 use bollard::query_parameters::{ListContainersOptions, ListNetworksOptions};
 use serde::Serialize;
@@ -27,7 +29,12 @@ pub struct Docker {
     pub(super) short: bollard::Docker,
     pub(super) long: bollard::Docker,
     socket: Arc<str>,
+    /// Opens a connection to the Docker API when it is not a local socket (the agent's tunnel).
+    remote: Option<Dial>,
 }
+
+/// Opens one raw connection to a remote Docker API.
+pub type Dial = Arc<dyn Fn() -> BoxFuture<'static, io::Result<Box<dyn AsyncReadWrite>>> + Send + Sync>;
 
 /// A raw connection to the Docker API.
 pub trait AsyncReadWrite: AsyncRead + AsyncWrite + Send + Unpin {}
@@ -79,15 +86,36 @@ impl Docker {
             true => bollard::Docker::connect_with_http(socket, secs, &API_VERSION),
             false => bollard::Docker::connect_with_unix(socket, secs, &API_VERSION),
         };
-        Ok(Docker { short: handle(SHORT_SECS)?, long: handle(LONG_SECS)?, socket: socket.into() })
+        Ok(Docker { short: handle(SHORT_SECS)?, long: handle(LONG_SECS)?, socket: socket.into(), remote: None })
+    }
+
+    /// A Docker reached through `dial` (the tunnel to a remote server's agent). Every request opens
+    /// its own connection, driven with upgrades so exec and attach work. `label` only names it.
+    pub fn connect_remote(dial: Dial, label: &str) -> Result<Docker, Error> {
+        let handle = |secs| {
+            let dial = dial.clone();
+            bollard::Docker::connect_with_custom_transport(
+                move |req: BollardRequest| request_over(dial.clone(), req),
+                Some("http://docker"),
+                secs,
+                &API_VERSION,
+            )
+        };
+        Ok(Docker { short: handle(SHORT_SECS)?, long: handle(LONG_SECS)?, socket: label.into(), remote: Some(dial) })
     }
 
     fn unix_path(&self) -> Option<&str> {
+        if self.remote.is_some() {
+            return None;
+        }
         (!self.socket.starts_with("tcp://")).then(|| self.socket.trim_start_matches("unix://"))
     }
 
     /// Opens a raw connection to the Docker API (for the Compose proxy).
     pub async fn dial(&self) -> io::Result<Box<dyn AsyncReadWrite>> {
+        if let Some(dial) = &self.remote {
+            return dial().await;
+        }
         Ok(match self.unix_path() {
             Some(path) => Box::new(tokio::net::UnixStream::connect(path).await?),
             None => Box::new(tokio::net::TcpStream::connect(self.socket.trim_start_matches("tcp://")).await?),
@@ -96,6 +124,7 @@ impl Docker {
 
     /// Whether Docker answers. A missing socket file is `false` without a request.
     pub async fn available(&self) -> bool {
+        // A remote Docker has no socket file to look for.
         if let Some(path) = self.unix_path()
             && !Path::new(path).exists()
         {
@@ -244,6 +273,25 @@ impl Docker {
             .filter(|ip| !ip.is_empty())
             .ok_or_else(|| Error::Other(format!("container {container} has no IP on network {network}")))
     }
+}
+
+/// Sends one request over a fresh connection. The connection ends with the response (or, for an
+/// upgrade, with the hijacked stream), so nothing is pooled.
+async fn request_over(dial: Dial, req: BollardRequest) -> Result<hyper::Response<hyper::body::Incoming>, bollard::errors::Error> {
+    use bollard::errors::Error as B;
+    let io_err = |e: io::Error| B::IOError { err: e };
+    let conn = dial().await.map_err(io_err)?;
+    let (mut parts, body) = req.into_parts();
+    // HTTP/1 wants the origin form and a Host; bollard gives an absolute URI.
+    let target = parts.uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
+    parts.uri = target.parse::<hyper::Uri>().map_err(|e| B::InvalidURIError { err: e.into() })?;
+    parts.headers.entry(hyper::header::HOST).or_insert(hyper::header::HeaderValue::from_static("docker"));
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(conn)).await?;
+    tokio::spawn(async move {
+        let _ = connection.with_upgrades().await;
+    });
+    sender.ready().await?;
+    Ok(sender.send_request(hyper::Request::from_parts(parts, body)).await?)
 }
 
 /// The networks of an inspected container.
