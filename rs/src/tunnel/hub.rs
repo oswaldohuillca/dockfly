@@ -163,8 +163,9 @@ impl Hub {
                 };
                 let Ok(mut line) = serde_json::to_vec(&msg) else { break };
                 line.push(b'\n');
-                if out_tx.send(Bytes::from(line)).await.is_err() {
-                    break;
+                tokio::select! {
+                    r = out_tx.send(Bytes::from(line)) => if r.is_err() { break },
+                    _ = session.done.cancelled() => break,
                 }
             }
             // Only our own entry: a newer session may already be there.

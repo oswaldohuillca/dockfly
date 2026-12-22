@@ -20,8 +20,8 @@ COPY --from=web /src/web/dist ./web/dist
 COPY rs ./rs
 WORKDIR /src/rs
 # Compiled in (`dockfly::VERSION`): the panel compares it with the latest release.
-ARG DOCKFLY_VERSION=dev
-ENV DOCKFLY_VERSION=$DOCKFLY_VERSION
+ARG VERSION=dev
+ENV DOCKFLY_VERSION=$VERSION
 RUN cargo build --release --locked
 
 # --- 3. Final image ---

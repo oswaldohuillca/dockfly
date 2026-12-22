@@ -43,6 +43,11 @@ pub const LABEL_DEPLOYMENT: &str = "dockfly.app.deployment";
 const QUEUE_SIZE: usize = 256;
 pub(crate) const NO_DOCKER: &str = "Docker is not available: mount /var/run/docker.sock";
 
+/// Why an app has no Docker: its server is offline, or the panel has none.
+pub(crate) fn no_docker(app: &store::App) -> &'static str {
+    if app.server_id.is_some() { "The server is not connected" } else { NO_DOCKER }
+}
+
 pub struct Config {
     pub store: Arc<Store>,
     /// The local Docker; `None` without one.
@@ -261,7 +266,7 @@ impl Manager {
         let st = self.cfg.store.clone();
         let app = st.get_app(app_id).await?.ok_or_else(|| anyhow!(DbErr::RecordNotFound(format!("app {app_id}"))))?;
         if self.docker_for(&app).is_none() {
-            bail!(NO_DOCKER);
+            bail!(no_docker(&app));
         }
         let mut d = store::AppDeployment {
             app_id,

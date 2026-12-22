@@ -15,7 +15,7 @@ use tokio::time::Instant;
 use tokio_util::io::{StreamReader, SyncIoBridge};
 use tokio_util::sync::CancellationToken;
 
-use super::{Hooks, LABEL_APP, LABEL_DEPLOYMENT, Manager, NO_DOCKER, container_name, env, go_secs, split_command, volume_name};
+use super::{Hooks, LABEL_APP, LABEL_DEPLOYMENT, Manager, no_docker, container_name, env, go_secs, split_command, volume_name};
 use crate::builder::CappedWriter;
 use crate::docker::{self, AppSpec, ContainerInfo, Docker, archive, with_default_tag};
 use crate::gitprovider::http::network_error;
@@ -77,7 +77,7 @@ impl Manager {
     async fn deploy(&self, d: &mut AppDeployment, log: &mut CappedWriter, stop: &CancellationToken) -> Result<()> {
         let st = &self.cfg.store;
         let app = st.get_app(d.app_id).await?.ok_or_else(|| anyhow!("not found"))?;
-        let Some(dc) = self.docker_for(&app) else { bail!(NO_DOCKER) };
+        let Some(dc) = self.docker_for(&app) else { bail!(no_docker(&app)) };
         if app.source == store::APP_SOURCE_COMPOSE {
             return self.deploy_compose(&app, d, log, stop).await;
         }

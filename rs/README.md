@@ -75,7 +75,7 @@ The build needs `cmake` (zlib-ng, through Pingora) and a C toolchain. Without th
 
 Image (build from the repo root):
 
-    docker build -f rs/Dockerfile --build-arg DOCKFLY_VERSION=dev -t dockfly-rs .
+    docker build -f rs/Dockerfile --build-arg VERSION=dev -t dockfly-rs .
     docker run -v dockfly-data:/data -p 80:80 -p 443:443 -p 81:81 dockfly-rs
 
 ## Environment
@@ -156,8 +156,8 @@ Phase 1's differences still apply (see the roadmap). Phase 6 (written and never 
   `oswaldohuillca/dockfly:latest`. There is no `update_unavailable` 404 on `/system/update` (the updater
   always exists), its POST has its own limit of 10 a minute, backup errors read `backup: …`, and the
   helper starts the old container again if `stop` fails.
-- **Dockerfile build arg:** `DOCKFLY_VERSION` instead of Go's `VERSION`. CI must pass
-  `--build-arg DOCKFLY_VERSION=…`.
+- **Dockerfile build arg:** `VERSION`, as in Go's Dockerfile; it feeds `DOCKFLY_VERSION` at build time,
+  so CI and the Makefile work unchanged.
 - **MCP** is hand-written (no SDK): it answers the protocol versions it knows, takes bodies up to
   1 MiB, and its tool schemas are written by hand. Bad arguments are JSON-RPC `-32602` errors. After
   too many bad tokens it answers `Retry-After: 900` (Go: 60; the lockout here lasts 15 minutes). The
