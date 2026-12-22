@@ -280,7 +280,7 @@ pub async fn status(State(st): State<AppState>) -> Json<Value> {
         json!({"running": false, "last_error": "Proxy disabled (development mode)"})
     };
     Json(json!({
-        "version": option_env!("DOCKFLY_VERSION").unwrap_or("dev"),
+        "version": crate::VERSION,
         "docker_available": docker_available,
         "traefik": proxy,
     }))

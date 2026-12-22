@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use ipnet::IpNet;
+use serde::{Deserialize, Serialize};
 
 /// Name of the middleware that answers 403 (an access list that no longer exists).
 pub const MW_DENY: &str = "dockfly-deny";
@@ -16,7 +17,7 @@ pub fn dns_resolver(provider: &str) -> String {
     format!("dns-{provider}")
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Route {
     pub name: String,
     pub domains: Vec<String>,
@@ -34,7 +35,7 @@ pub struct Route {
     pub resolver: String,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Redirect {
     pub target: String,
     pub permanent: bool,

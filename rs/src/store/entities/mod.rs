@@ -15,6 +15,7 @@ pub mod gitlab_app;
 pub mod notification_channel;
 pub mod proxy_host;
 pub mod redirect_host;
+pub mod server;
 pub mod setting;
 pub mod site;
 pub mod stream;

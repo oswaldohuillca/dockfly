@@ -122,7 +122,7 @@ impl Manager {
             cmd,
             env: env.iter().map(|(k, v)| format!("{k}={v}")).collect(),
             labels: HashMap::from([(LABEL_APP.into(), app.id.to_string()), (LABEL_DEPLOYMENT.into(), d.id.to_string())]),
-            network: self.cfg.network.clone(),
+            network: self.network_for(&app),
             aliases: vec![app.name.clone()],
             volumes,
             memory_mb: app.memory_mb,
@@ -301,7 +301,7 @@ impl Manager {
                     }
                     info.health == "healthy"
                 } else if app.port > 0 {
-                    self.probe(&ip(&info, &self.cfg.network), app).await
+                    self.probe(&ip(&info, &self.network_for(app)), app).await
                 } else {
                     running_since.get_or_insert_with(Instant::now).elapsed() >= STABLE_FOR
                 };
@@ -328,7 +328,11 @@ impl Manager {
             true => format!("[{addr}]:{}", app.port),
             false => format!("{addr}:{}", app.port),
         };
-        probe::ready(&hostport, &app.health_path).await
+        // The address of an app on a server is only reachable from there.
+        match (app.server_id, &self.cfg.remote) {
+            (Some(id), Some(remote)) => remote.probe(id, &hostport, &app.health_path).await,
+            _ => probe::ready(&hostport, &app.health_path).await,
+        }
     }
 
     /// Deletes the images built by old deployments, keeping those of the most recent ones so a

@@ -101,7 +101,7 @@ fn produce(tx: mpsc::Sender<io::Result<Bytes>>, write: impl FnOnce(Pipe) -> io::
 
 /// Blocking: the backup through the encryption when there is a password.
 fn write_backup(snapshot: &Path, data_dir: &Path, password: &[u8], out: Pipe) -> io::Result<()> {
-    let version = option_env!("DOCKFLY_VERSION").unwrap_or("dev");
+    let version = crate::VERSION;
     let mut out = BufWriter::with_capacity(64 << 10, out);
     if password.is_empty() {
         backup::create(snapshot, data_dir, version, &mut out)?;

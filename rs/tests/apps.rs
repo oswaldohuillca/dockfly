@@ -66,6 +66,7 @@ fn manager(st: &Arc<Store>, secrets: &Arc<SecretBox>, docker: Option<Docker>, di
         compose_proxy: None,
         self_container: String::new(),
         host_docker_socket: "/var/run/docker.sock".into(),
+        remote: None,
     }))
 }
 

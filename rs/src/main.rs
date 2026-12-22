@@ -122,7 +122,7 @@ async fn backup_command(cmd: &str, args: Vec<String>) -> i32 {
     let result = async {
         let snap = backup::Snapshot::new(&data_dir)?;
         store.snapshot(snap.path()).await.map_err(|e| std::io::Error::other(format!("copying the database: {e}")))?;
-        let version = option_env!("DOCKFLY_VERSION").unwrap_or("dev");
+        let version = dockfly::VERSION;
         tokio::task::spawn_blocking(move || {
             let mut out = std::io::BufWriter::new(out);
             backup::create(snap.path(), &data_dir, version, &mut out)?;
@@ -184,6 +184,7 @@ async fn run() -> Result<bool> {
     let static_listener = state.bind_static().await?;
     // Before the proxy: its ACME manager can record a certificate error on its first pass.
     state.start_monitors();
+    state.start_servers();
     if state.config.proxy {
         let http = reqwest::Client::new();
         let dns: DnsFactory = {
