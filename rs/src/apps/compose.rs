@@ -18,7 +18,7 @@ use serde_json::json;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use super::deploy::until;
+use super::deploy::{Chunks, until};
 use super::{Manager, NO_DOCKER, env};
 use crate::builder::CappedWriter;
 use crate::docker::archive::{self, OVERRIDE_FILE};
@@ -200,6 +200,8 @@ impl Manager {
                 let addr = self.proxy_session(dc, app, proxy, &me, left).await.map_err(|e| anyhow!("preparing the Docker proxy: {e:#}"))?;
                 spec.network = left.session.as_ref().map(|s| s.network.clone()).unwrap_or_default();
                 spec.env.push(format!("DOCKER_HOST=tcp://{addr}"));
+                // BuildKit (`/session`, `/grpc`) does not go through the proxy: the classic builder does.
+                spec.env.push("DOCKER_BUILDKIT=0".into());
             }
             (None, _) => {
                 tracing::warn!(app = %app.name, "the Compose helper gets the host's Docker socket: the Docker proxy is off");
@@ -345,20 +347,6 @@ impl Drop for Leftovers {
 
 fn nanos() -> u128 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos()
-}
-
-/// Sends what the blocking pool writes to the archive's stream.
-struct Chunks(mpsc::Sender<io::Result<Bytes>>);
-
-impl Write for Chunks {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.blocking_send(Ok(Bytes::copy_from_slice(buf))).map_err(|_| io::Error::other("the helper stopped reading"))?;
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
 }
 
 /// Joins the web service to Dockfly's network (so the proxy can reach it) without touching the

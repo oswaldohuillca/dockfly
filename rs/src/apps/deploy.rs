@@ -450,8 +450,8 @@ pub(super) async fn until<T, E>(stop: &CancellationToken, call: impl Future<Outp
     }
 }
 
-/// Sends what the blocking pool writes to the build's request body.
-struct Chunks(mpsc::Sender<io::Result<Bytes>>);
+/// Sends what the blocking pool writes to a request body (a build's context, a Compose project).
+pub(super) struct Chunks(pub(super) mpsc::Sender<io::Result<Bytes>>);
 
 impl Write for Chunks {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {

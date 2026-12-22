@@ -278,6 +278,7 @@ async fn compose_helper_gets_the_proxy_not_the_socket() {
     assert_eq!(created.json()["Internal"], true);
     assert_eq!(created.json()["Labels"], json!({"dockfly.app.helper": "stack"}));
     assert!(strs(&body["Env"]).contains(&format!("DOCKER_HOST=tcp://{ip}:2375")), "{}", body["Env"]);
+    assert!(strs(&body["Env"]).contains(&"DOCKER_BUILDKIT=0".to_string()), "BuildKit does not go through the proxy: {}", body["Env"]);
     assert!(!e.fake.network_exists(&network), "the run's network is removed afterwards");
     assert!(!e.fake.networks_of("dockfly").contains(&network));
 
@@ -290,7 +291,7 @@ async fn compose_helper_gets_the_proxy_not_the_socket() {
     assert_eq!(strs(&body["HostConfig"]["Binds"]), ["/var/run/docker.sock:/var/run/docker.sock"]);
     assert!(body["HostConfig"]["CapDrop"].is_null(), "KeepCaps: {}", body["HostConfig"]);
     assert!(body["HostConfig"]["NetworkMode"].is_null());
-    assert!(!strs(&body["Env"]).iter().any(|v| v.starts_with("DOCKER_HOST=")));
+    assert!(!strs(&body["Env"]).iter().any(|v| v.starts_with("DOCKER_HOST=") || v.starts_with("DOCKER_BUILDKIT=")));
 }
 
 /// A deploy whose helper never finishes (its wait stalls): the deployment, the run's network and

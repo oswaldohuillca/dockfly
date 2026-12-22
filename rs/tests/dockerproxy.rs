@@ -25,6 +25,8 @@ const PROJECT: &str = "dockfly-web";
 struct Env {
     fake: FakeDocker,
     addr: SocketAddr,
+    /// Container name → full ID: the proxy forwards with the ID it checked.
+    ids: HashMap<String, String>,
     _shim: Option<docker_shim::Shim>,
     _stop: tokio_util::sync::DropGuard,
 }
@@ -44,9 +46,10 @@ async fn setup(shim: bool) -> Env {
     let fake = fake_docker::start().await;
     let dc = Docker::connect(&fake.socket()).unwrap();
     fake.add_image("x");
+    let mut ids = HashMap::new();
     for (name, project) in [("mine", PROJECT), ("dockfly-web-db-postgres-1", "dockfly-web-db"), ("dockfly", "")] {
         let spec = ContainerSpec { name: name.into(), image: "x".into(), labels: labels(project), ..Default::default() };
-        dc.create_container(&spec).await.unwrap();
+        ids.insert(name.to_string(), dc.create_container(&spec).await.unwrap());
     }
     dc.create_network("dockfly").await.unwrap();
     dc.create_internal_network("dockfly-web_default", labels(PROJECT)).await.unwrap();
@@ -64,14 +67,18 @@ async fn setup(shim: bool) -> Env {
     let addr = listener.local_addr().unwrap();
     let stop = CancellationToken::new();
     tokio::spawn(proxy.serve(listener, PROJECT.into(), stop.clone()));
-    Env { fake, addr, _shim: shim, _stop: stop.drop_guard() }
+    Env { fake, addr, ids, _shim: shim, _stop: stop.drop_guard() }
 }
 
 /// One request on a connection of its own, written as is (no client normalises the path).
 async fn call(addr: SocketAddr, method: &str, path: &str, body: &str) -> (u16, String) {
+    call_typed(addr, method, path, "application/json", body).await
+}
+
+async fn call_typed(addr: SocketAddr, method: &str, path: &str, content_type: &str, body: &str) -> (u16, String) {
     let mut s = TcpStream::connect(addr).await.unwrap();
     let head = format!(
-        "{method} {path} HTTP/1.1\r\nHost: docker\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        "{method} {path} HTTP/1.1\r\nHost: docker\r\nConnection: close\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\r\n",
         body.len()
     );
     s.write_all(head.as_bytes()).await.unwrap();
@@ -94,23 +101,35 @@ fn unversioned(path: &str) -> &str {
 }
 
 impl Env {
+    /// The path Docker gets: unversioned, a known container's name replaced by its ID.
+    fn canon(&self, path: &str) -> String {
+        let p = unversioned(path);
+        for (name, id) in &self.ids {
+            if let Some(rest) = p.strip_prefix(&format!("/containers/{name}/")) {
+                return format!("/containers/{id}/{rest}");
+            }
+        }
+        p.to_string()
+    }
+
     /// Not refused by the proxy, and Docker got it.
     async fn allowed(&self, method: &str, path: &str, body: &str) -> (u16, String) {
-        let before = seen(&self.fake, method, unversioned(path));
+        let before = seen(&self.fake, method, &self.canon(path));
         let (code, answer) = call(self.addr, method, path, body).await;
         assert!(!answer.contains("Dockfly: "), "{method} {path} {body}: refused: {code} {answer}");
-        assert_eq!(seen(&self.fake, method, unversioned(path)), before + 1, "{method} {path} {body} must reach Docker");
+        assert_eq!(seen(&self.fake, method, &self.canon(path)), before + 1, "{method} {path} {body} must reach Docker");
         (code, answer)
     }
 
     /// 403 from the proxy, and Docker never got it. Returns the message.
     async fn refused(&self, method: &str, path: &str, body: &str) -> String {
-        let before = seen(&self.fake, method, unversioned(path));
+        let before = seen(&self.fake, method, &self.canon(path)) + seen(&self.fake, method, unversioned(path));
         let (code, answer) = call(self.addr, method, path, body).await;
         assert_eq!(code, 403, "{method} {path} {body}: {answer}");
         let message = serde_json::from_str::<Value>(&answer).ok().and_then(|v| v["message"].as_str().map(String::from)).unwrap_or_default();
         assert!(message.starts_with("Dockfly: "), "{method} {path} {body}: {answer}");
-        assert_eq!(seen(&self.fake, method, unversioned(path)), before, "{method} {path} {body} must not reach Docker");
+        let after = seen(&self.fake, method, &self.canon(path)) + seen(&self.fake, method, unversioned(path));
+        assert_eq!(after, before, "{method} {path} {body} must not reach Docker");
         message
     }
 }
@@ -131,8 +150,10 @@ async fn proxy_round_trip() {
     assert!(msg.contains("privileged"), "{msg}");
     e.allowed("POST", "/v1.47/containers/mine/start", "").await;
     e.refused("GET", "/v1.47/containers/dockfly/archive?path=/data", "").await;
-    let (code, _) = e.allowed("POST", "/v1.47/containers/ghost/stop", "").await;
-    assert_eq!(code, 404, "a non-existent container is Docker's to answer");
+    // A container Docker does not know: the proxy answers Docker's 404 and never forwards the name.
+    let (code, answer) = call(e.addr, "POST", "/v1.47/containers/ghost/stop", "").await;
+    assert!(code == 404 && answer.contains("No such container: ghost"), "{code} {answer}");
+    assert_eq!(seen(&e.fake, "POST", "/containers/ghost/stop"), 0);
     for raw in ["/v1.47/containers/mine/../dockfly/archive", "/v1.47/containers/mine%2F..%2Fdockfly/json", "/v1.47//swarm"] {
         let (code, answer) = call(e.addr, "GET", raw, "").await;
         assert!(code == 403 && answer.contains("non-canonical path"), "non-canonical path {raw}: {code} {answer}");
@@ -280,4 +301,101 @@ async fn upgrades_are_checked_first() {
     tokio::time::timeout(std::time::Duration::from_secs(10), s.read_to_end(&mut out)).await.expect("the stream ends").unwrap();
     assert_eq!(out, frame(1, b"out"));
     assert_eq!(e.fake.exec_stdin(), vec![b"hello".to_vec()]);
+}
+
+/// The container Docker acts on is the one checked: its ID goes in the path and the body.
+#[tokio::test]
+async fn forwards_with_the_checked_ids() {
+    let e = setup(true).await;
+    let mine = e.ids["mine"].clone();
+    e.allowed("POST", "/v1.44/containers/mine/start", "").await;
+    assert_eq!(e.fake.requests().last().unwrap().path, format!("/containers/{mine}/start"));
+    e.allowed("GET", "/v1.44/containers/mine/archive?path=/data", "").await;
+    let last = e.fake.requests().pop().unwrap();
+    assert_eq!((last.path.as_str(), last.query.as_str()), (format!("/containers/{mine}/archive").as_str(), "path=/data"));
+
+    let create = r#"{"Labels":{"com.docker.compose.project":"dockfly-web"},"HostConfig":{"PidMode":"container:mine","IpcMode":"shareable"}}"#;
+    e.allowed("POST", "/v1.44/containers/create", create).await;
+    let got = e.fake.requests_to("/containers/create").pop().unwrap().json();
+    assert_eq!(got["HostConfig"]["PidMode"], format!("container:{mine}"), "the body is pinned too");
+    assert_eq!(got["HostConfig"]["IpcMode"], "shareable");
+
+    e.allowed("POST", "/v1.44/networks/dockfly/connect", r#"{"Container":"mine"}"#).await;
+    assert_eq!(e.fake.requests_to("/networks/dockfly/connect").pop().unwrap().json()["Container"], mine.as_str());
+
+    // A name with "/" is refused before any inspection.
+    let before = e.fake.requests().len();
+    let (code, answer) = call(e.addr, "GET", "/v1.44/containers/mine/x/json", "").await;
+    assert!(code == 403 && answer.contains("container names with / are not allowed: mine/x"), "{answer}");
+    assert_eq!(e.fake.requests().len(), before);
+    e.refused("POST", "/v1.44/networks/dockfly/connect", r#"{"Container":"mine/../dockfly"}"#).await;
+    e.refused("POST", "/v1.44/containers/create", r#"{"Labels":{"com.docker.compose.project":"dockfly-web"},"Privileged":true}"#).await;
+
+    // Links: only to the project's containers, pinned to their IDs.
+    e.refused("POST", "/v1.44/containers/create", r#"{"Labels":{"com.docker.compose.project":"dockfly-web"},"HostConfig":{"Links":["dockfly:db"]}}"#).await;
+    e.refused("POST", "/v1.44/containers/create", r#"{"Labels":{"com.docker.compose.project":"dockfly-web"},"HostConfig":{"Links":["dockfly-web-db-postgres-1:db"]}}"#).await;
+    e.allowed("POST", "/v1.44/containers/create", r#"{"Labels":{"com.docker.compose.project":"dockfly-web"},"HostConfig":{"Links":["mine:db","/mine"]}}"#).await;
+    let got = e.fake.requests_to("/containers/create").pop().unwrap().json();
+    assert_eq!(got["HostConfig"]["Links"], serde_json::json!([format!("{mine}:db"), format!("{mine}:mine")]));
+
+    // A name Docker does not know is answered with Docker's 404, never forwarded.
+    for (path, body) in [
+        ("/v1.44/containers/create", r#"{"Labels":{"com.docker.compose.project":"dockfly-web"},"HostConfig":{"PidMode":"container:ghost"}}"#),
+        ("/v1.44/containers/create", r#"{"Labels":{"com.docker.compose.project":"dockfly-web"},"HostConfig":{"Links":["ghost:db"]}}"#),
+        ("/v1.44/networks/dockfly/connect", r#"{"Container":"ghost"}"#),
+        ("/v1.44/networks/dockfly/disconnect", r#"{"Container":"ghost"}"#),
+    ] {
+        let before = seen(&e.fake, "POST", unversioned(path));
+        let (code, answer) = call(e.addr, "POST", path, body).await;
+        assert!(code == 404 && answer.contains("No such container: ghost"), "{path} {body}: {code} {answer}");
+        assert_eq!(seen(&e.fake, "POST", unversioned(path)), before, "{path} {body} must not reach Docker");
+    }
+    // The same for a network Docker does not know.
+    for (method, path, body) in [
+        ("POST", "/v1.44/networks/ghostnet/connect", r#"{"Container":"mine"}"#),
+        ("POST", "/v1.44/networks/ghostnet/disconnect", r#"{"Container":"mine"}"#),
+        ("DELETE", "/v1.44/networks/ghostnet", ""),
+    ] {
+        let before = seen(&e.fake, method, unversioned(path));
+        let (code, answer) = call(e.addr, method, path, body).await;
+        assert!(code == 404 && answer.contains("No such network: ghostnet"), "{method} {path}: {code} {answer}");
+        assert_eq!(seen(&e.fake, method, unversioned(path)), before, "{method} {path} must not reach Docker");
+    }
+}
+
+#[tokio::test]
+async fn builds_and_images_stay_in_their_lane() {
+    let e = setup(true).await;
+    // A form body would carry networkmode=host where the query check does not look.
+    let before = seen(&e.fake, "POST", "/build");
+    let (code, answer) = call_typed(e.addr, "POST", "/v1.44/build?t=x", "application/x-www-form-urlencoded", "networkmode=host").await;
+    assert!(code == 403 && answer.contains("Dockfly: the Content-Type application/x-www-form-urlencoded is not allowed"), "{answer}");
+    // Only the Docker client's body types, and only in ASCII.
+    for t in ["multipart/form-data; boundary=x", "application/x-www-form-urlencoded\u{e9}", "application/json\u{e9}"] {
+        let (code, answer) = call_typed(e.addr, "POST", "/v1.44/build?t=x", t, "networkmode=host").await;
+        assert!(code == 403 && answer.contains("Dockfly: the Content-Type "), "{t:?}: {answer}");
+    }
+    assert_eq!(seen(&e.fake, "POST", "/build"), before);
+    let (code, answer) = call_typed(e.addr, "POST", "/v1.44/containers/mine/start", "Text/Plain; charset=utf-8", "").await;
+    assert!(!answer.contains("Dockfly: "), "{code} {answer}");
+    // BuildKit through /build.
+    e.refused("POST", "/v1.44/build?version=2", "").await;
+    // BuildKit goes around the proxy's view of the build.
+    e.refused("POST", "/v1.44/session", "").await;
+    e.refused("POST", "/v1.44/grpc", "").await;
+    // Dockfly's images are not replaced; nothing is loaded.
+    e.refused("POST", "/v1.44/build?t=docker:cli", "").await;
+    e.refused("POST", "/v1.44/build?t=dockfly/web:3", "").await;
+    e.refused("POST", "/v1.44/images/create?fromImage=docker&tag=cli", "").await;
+    e.refused("POST", "/v1.44/images/x/tag?repo=dockfly/web&tag=3", "").await;
+    e.refused("POST", "/v1.44/images/create?fromImage=docker:latest&tag=cli", "").await;
+    e.refused("POST", "/v1.44/images/load", "").await;
+    e.allowed("POST", "/v1.44/images/create?fromImage=redis&tag=7", "").await;
+    // Volume options checked on /volumes/create.
+    e.refused("POST", "/v1.44/volumes/create", r#"{"Name":"dockfly-web_o","DriverOpts":{"type":"overlay","o":"lowerdir=/etc"}}"#).await;
+    e.refused("POST", "/v1.44/volumes/create", r#"{"Name":"dockfly-web_o","DriverOpts":{"type":"none","o":"bind","device":"etc"}}"#).await;
+    e.allowed("POST", "/v1.44/volumes/create", r#"{"Name":"dockfly-web_t","DriverOpts":{"type":"tmpfs","device":"tmpfs"}}"#).await;
+    // A bind through any type.
+    e.refused("POST", "/v1.44/volumes/create", r#"{"Name":"dockfly-web_n","DriverOpts":{"type":"nfs","o":"bind","device":"/etc"}}"#).await;
+    e.refused("POST", "/v1.44/volumes/create", r#"{"Name":"dockfly-web_n","DriverOpts":{"type":"tmpfs","o":"rbind","device":"var"}}"#).await;
 }
