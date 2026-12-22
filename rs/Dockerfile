@@ -19,6 +19,9 @@ COPY internal/store/migrations ./internal/store/migrations
 COPY --from=web /src/web/dist ./web/dist
 COPY rs ./rs
 WORKDIR /src/rs
+# Compiled in (`dockfly::VERSION`): the panel compares it with the latest release.
+ARG DOCKFLY_VERSION=dev
+ENV DOCKFLY_VERSION=$DOCKFLY_VERSION
 RUN cargo build --release --locked
 
 # --- 3. Final image ---
@@ -28,4 +31,6 @@ COPY --from=api /src/rs/target/release/dockfly /usr/local/bin/dockfly
 ENV DOCKFLY_DATA_DIR=/data
 VOLUME /data
 EXPOSE 80 443 81
+# The self-update's helper waits for this: keep the path and the subcommand.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s CMD ["/usr/local/bin/dockfly", "healthcheck"]
 ENTRYPOINT ["/usr/local/bin/dockfly"]

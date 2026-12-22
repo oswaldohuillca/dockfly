@@ -22,7 +22,25 @@ async fn main() {
     if let Some(cmd @ ("backup" | "restore")) = std::env::args().nth(1).as_deref() {
         std::process::exit(backup_command(cmd, std::env::args().skip(2).collect()).await);
     }
-    tracing_subscriber::fmt().with_max_level(tracing::Level::INFO).init();
+    // The small subcommands, before the configuration and the logger (`self-update` has its own).
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let rest = args.get(1..).unwrap_or_default();
+    match args.first().map(String::as_str) {
+        Some("healthcheck") => {
+            let listen = std::env::var("DOCKFLY_LISTEN").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| ":81".into());
+            std::process::exit(dockfly::commands::healthcheck(&listen).await);
+        }
+        Some("reset-2fa") => std::process::exit(dockfly::commands::reset_2fa(rest).await),
+        Some("deploy") => {
+            std::process::exit(dockfly::cli::deploy(rest.to_vec(), &mut std::io::stdout(), &mut std::io::stderr()).await)
+        }
+        Some("self-update") => std::process::exit(dockfly::commands::self_update(rest).await),
+        _ => {}
+    }
+    tracing_subscriber::fmt().with_max_level(dockfly::commands::log_level()).init();
+    if args.first().map(String::as_str) == Some("agent") {
+        std::process::exit(dockfly::commands::agent(rest).await);
+    }
     // The proxy the builds go through, in its own container: no configuration, no database.
     if std::env::args().nth(1).as_deref() == Some("egress") {
         // Go's ":3128": both IPv6 and IPv4, or IPv4 alone where IPv6 is off.
@@ -177,6 +195,9 @@ async fn run() -> Result<bool> {
         }
     }
     state.prepare().await.context("applying the configuration")?;
+    // The helper of a previous update: remove it once it is done, or report why it failed.
+    let updater = state.updater.clone();
+    tokio::spawn(async move { updater.cleanup().await });
     // Before the proxy and ACME: a taken port must end the process with no order started.
     let listener = tokio::net::TcpListener::bind(listen)
         .await
