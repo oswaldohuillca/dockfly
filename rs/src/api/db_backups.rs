@@ -91,6 +91,35 @@ struct StorageConfig {
     secret_key: String,
 }
 
+/// The stored setting, read leniently (Go's `json.Unmarshal`): only the HTTP input is strict.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct StoredConfig {
+    #[serde(rename = "type")]
+    kind: String,
+    endpoint: String,
+    region: String,
+    bucket: String,
+    prefix: String,
+    access_key: String,
+    secret_key: String,
+}
+
+impl From<StoredConfig> for StorageConfig {
+    fn from(c: StoredConfig) -> Self {
+        let kind = if c.kind.is_empty() { "local".into() } else { c.kind };
+        StorageConfig {
+            kind,
+            endpoint: c.endpoint,
+            region: c.region,
+            bucket: c.bucket,
+            prefix: c.prefix,
+            access_key: c.access_key,
+            secret_key: c.secret_key,
+        }
+    }
+}
+
 impl StorageConfig {
     fn store(&self, local_dir: PathBuf) -> Arc<dyn objstore::Store> {
         if self.kind == "s3" {
@@ -114,7 +143,7 @@ async fn storage_config(store: &Store, secrets: &SecretBox) -> anyhow::Result<St
         return Ok(StorageConfig { kind: "local".into(), ..Default::default() });
     }
     let plain = secrets.open(&STANDARD.decode(raw)?).map_err(|e| anyhow!("{e}"))?;
-    Ok(serde_json::from_slice(&plain)?)
+    Ok(serde_json::from_slice::<StoredConfig>(&plain)?.into())
 }
 
 /// The backup storage configured right now (the sealed `backup_storage` setting): the folder
@@ -317,4 +346,17 @@ async fn remove(State(st): State<AppState>, Path((id, backup_id)): Path<(String,
     }
     manager(&st)?.delete(&b).await.map_err(internal)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stored_config_is_lenient_and_input_is_strict() {
+        let raw = r#"{"type":"","bucket":"b","future":1}"#;
+        assert!(serde_json::from_str::<StorageConfig>(raw).is_err());
+        let c: StorageConfig = serde_json::from_str::<StoredConfig>(raw).unwrap().into();
+        assert_eq!((c.kind.as_str(), c.bucket.as_str()), ("local", "b"));
+    }
 }

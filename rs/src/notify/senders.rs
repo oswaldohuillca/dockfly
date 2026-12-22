@@ -293,11 +293,13 @@ impl Email {
             body += "\n\n";
             body += &ev.url;
         }
+        // A lone CR or LF in the text would end a line (or the DATA) early: SMTP smuggling.
+        let body = body.replace("\r\n", "\n").replace('\r', "\n").replace('\n', "\r\n");
         format!(
             "From: {}\r\nTo: {}\r\nSubject: {subject}\r\nDate: {date}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n{}\r\n",
             self.from,
             self.to.join(", "),
-            body.replace('\n', "\r\n"),
+            body,
         )
         .into_bytes()
     }
@@ -332,6 +334,21 @@ mod tests {
             password: "pw".into(),
             from: "dockfly@x.com".into(),
             to: vec!["oswa@x.com".into(), "other@x.com".into()],
+        }
+    }
+
+    #[test]
+    fn email_body_has_only_crlf() {
+        let mut e = ev();
+        e.message = "x\r.\nMAIL FROM:<a@b>\r\ny\rz".into();
+        let msg = email_to(25, "h", "none").message(&e);
+        for (i, b) in msg.iter().enumerate() {
+            if *b == b'\r' {
+                assert_eq!(msg.get(i + 1), Some(&b'\n'), "lone CR at {i}");
+            }
+            if *b == b'\n' {
+                assert!(i > 0 && msg[i - 1] == b'\r', "lone LF at {i}");
+            }
         }
     }
 

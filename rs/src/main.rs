@@ -182,6 +182,8 @@ async fn run() -> Result<bool> {
         .await
         .with_context(|| format!("listening on {listen}"))?;
     let static_listener = state.bind_static().await?;
+    // Before the proxy: its ACME manager can record a certificate error on its first pass.
+    state.start_monitors();
     if state.config.proxy {
         let http = reqwest::Client::new();
         let dns: DnsFactory = {
@@ -207,7 +209,6 @@ async fn run() -> Result<bool> {
         tracing::warn!(also_in = %setup_file.display(), "fresh install: use the setup code {token} to create the administrator");
     }
     state.start_builds();
-    state.start_monitors();
     if state.config.proxy {
         state.start_traffic();
     }
