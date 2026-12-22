@@ -384,20 +384,36 @@ pub struct CertStatus {
     pub hint: String,
 }
 
+/// Told of every certificate failure: the domains and the error.
+pub type OnCertError = Arc<dyn Fn(Vec<String>, String) + Send + Sync>;
+
 /// Remembers the last Let's Encrypt failure per domain.
 #[derive(Default)]
 pub struct CertTracker {
     errors: Mutex<HashMap<String, (String, DateTime<Utc>)>>,
     /// Domain sets the user just saved: the ACME manager may skip their backoff.
     retries: Mutex<Vec<Vec<String>>>,
+    on_error: Mutex<Option<OnCertError>>,
 }
 
 impl CertTracker {
     pub fn record_error(&self, domains: &[String], msg: &str, at: DateTime<Utc>) {
-        let mut errors = self.errors.lock().expect("tracker lock");
-        for d in domains {
-            errors.insert(d.to_lowercase(), (msg.to_string(), at));
+        {
+            let mut errors = self.errors.lock().expect("tracker lock");
+            for d in domains {
+                errors.insert(d.to_lowercase(), (msg.to_string(), at));
+            }
         }
+        // Outside the lock: the hook may read the status.
+        let hook = self.on_error.lock().expect("tracker lock").clone();
+        if let Some(f) = hook {
+            f(domains.to_vec(), msg.to_string());
+        }
+    }
+
+    /// Sets the function `record_error` calls (the notifications).
+    pub fn set_on_error(&self, f: OnCertError) {
+        *self.on_error.lock().expect("tracker lock") = Some(f);
     }
 
     /// Asks the ACME manager to try the certificate for `domains` again without waiting for its
