@@ -15,6 +15,7 @@ pub mod domains;
 pub mod errors;
 pub mod git;
 pub mod json;
+pub mod mcp;
 pub mod middleware;
 pub mod monitors;
 pub mod notifications;
@@ -25,6 +26,7 @@ pub mod publish;
 pub mod rate_limit;
 pub mod redirects;
 pub mod repo_hooks;
+pub mod servers;
 pub mod session;
 mod setup_token;
 pub mod sites;
@@ -32,6 +34,7 @@ pub mod streams;
 pub mod tokens;
 pub mod traffic;
 pub mod two_factor;
+pub mod update;
 mod upload;
 pub mod users;
 pub mod webhooks;
@@ -122,6 +125,14 @@ pub struct AppState {
     pub meter: Arc<crate::traffic::Meter>,
     /// Cancelled by a restore: main drains like on SIGTERM and exits so Docker restarts it.
     pub restart: CancellationToken,
+    /// The agents connected to this panel.
+    pub hub: Arc<crate::tunnel::Hub>,
+    /// The remote servers' Docker, network and probe.
+    pub remotes: Arc<servers::Remotes>,
+    pub updater: Arc<crate::selfupdate::Updater>,
+    /// The finished router, which the MCP tools call as if they were HTTP clients. Set by
+    /// `router_with_authed`.
+    pub mcp_api: Arc<std::sync::OnceLock<Router>>,
 }
 
 impl AppState {
@@ -143,6 +154,15 @@ impl AppState {
         let limits = BuildLimits { memory_mb: config.build_memory_mb, cpus: config.build_cpus, network: None, egress_proxy: None };
         let build_container = docker.clone().map(|d| Arc::new(DockerBuild::new(d, limits)));
         let container = build_container.clone().map(|b| b as Arc<dyn builder::ContainerBuild>);
+        let hub: Arc<crate::tunnel::Hub> = Arc::default();
+        let remotes = Arc::new(servers::Remotes::new(hub.clone(), store.clone()));
+        let updater = Arc::new(crate::selfupdate::Updater::new(
+            docker.clone(),
+            store.clone(),
+            config.data_dir.clone(),
+            crate::VERSION,
+            config.docker_socket.clone(),
+        ));
         let apps = Arc::new(crate::apps::Manager::new(crate::apps::Config {
             store: store.clone(),
             docker: docker.clone(),
@@ -154,6 +174,7 @@ impl AppState {
             compose_proxy: None,
             self_container: String::new(),
             host_docker_socket: config.host_docker_socket.clone(),
+            remote: Some(remotes.clone() as Arc<dyn crate::apps::Remote>),
         }));
         let db_backups = docker.as_ref().map(|_| {
             let for_app = apps.clone();
@@ -181,6 +202,10 @@ impl AppState {
         let notify = Arc::new(crate::notify::Dispatcher::new(store.clone(), secrets.clone()));
         let meter: Arc<crate::traffic::Meter> = Arc::default();
         Ok(AppState {
+            hub,
+            remotes,
+            updater,
+            mcp_api: Arc::default(),
             notify,
             restart: CancellationToken::new(),
             store,
@@ -257,7 +282,9 @@ pub fn router_with_authed(state: AppState, extra: Router<AppState>, authed_extra
         // Public: it asks for the password or the setup code itself.
         .route("/backup/restore", post(backup::restore.layer(auth_limit)))
         .merge(oauth::public_routes())
-        .merge(webhooks::public_routes());
+        .merge(webhooks::public_routes())
+        // The agents authenticate with their own token.
+        .merge(servers::agent_routes());
 
     // Routes that require a session or an API token.
     let authed = authed_extra;
@@ -294,6 +321,8 @@ pub fn router_with_authed(state: AppState, extra: Router<AppState>, authed_extra
         .merge(notifications::routes())
         .merge(traffic::routes())
         .merge(docker::routes())
+        .merge(servers::routes())
+        .merge(update::routes())
         .route("/status", get(apply::status))
         .route("/auth/me", get(session::me))
         .route("/auth/password", put(account::change_password.layer(account_limit.clone())))
@@ -319,14 +348,19 @@ pub fn router_with_authed(state: AppState, extra: Router<AppState>, authed_extra
         .layer(from_fn(middleware::run_to_the_end));
 
     let trusted = Arc::new(state.config.trusted_proxies.clone());
-    Router::new()
+    let mcp_api = state.mcp_api.clone();
+    let router = Router::new()
         .nest("/api", api)
         .route("/api/", any(middleware::not_found)) // must not fall through to the panel
+        .merge(mcp::route())
         .fallback(crate::web::spa)
         .layer(CatchPanicLayer::custom(middleware::on_panic))
         .layer(from_fn(middleware::security_headers))
         .layer(from_fn(middleware::request_log))
         .layer(from_fn_with_state(trusted, middleware::client_ip))
         .layer(from_fn(middleware::request_id))
-        .with_state(state)
+        .with_state(state);
+    // Only the first router counts: the one `main` serves.
+    let _ = mcp_api.set(router.clone());
+    router
 }

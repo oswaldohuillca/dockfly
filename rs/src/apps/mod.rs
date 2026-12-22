@@ -60,6 +60,20 @@ pub struct Config {
     pub self_container: String,
     /// The Docker socket's path on the host, which the Compose helper mounts without the proxy.
     pub host_docker_socket: String,
+    /// The remote servers' Docker, network and probe; `None` when there are none.
+    pub remote: Option<Arc<dyn Remote>>,
+}
+
+/// What an app on a remote server needs from its server (through the agent's tunnel).
+#[async_trait]
+pub trait Remote: Send + Sync {
+    /// The server's Docker; `None` when it is not connected.
+    fn docker(&self, server: i64) -> Option<Docker>;
+    /// The Dockfly network on the server.
+    fn network(&self, server: i64) -> String;
+    /// What `probe::ready(hostport, path)` would say if run on the server: the apps' addresses are
+    /// only reachable there.
+    async fn probe(&self, server: i64, hostport: &str, path: &str) -> bool;
 }
 
 /// What the API provides to the apps manager.
@@ -128,9 +142,21 @@ impl Manager {
         let _ = self.hooks.set(hooks);
     }
 
-    /// The Docker where the app runs: the local one, or `None` (remote servers come later).
+    /// The Docker where the app runs: the local one, or its server's. `None` when there is none
+    /// (an app on a server is never run on the local Docker).
     pub fn docker_for(&self, app: &store::App) -> Option<Docker> {
-        app.server_id.is_none().then(|| self.cfg.docker.clone()).flatten()
+        match app.server_id {
+            None => self.cfg.docker.clone(),
+            Some(id) => self.cfg.remote.as_ref().and_then(|r| r.docker(id)),
+        }
+    }
+
+    /// The Dockfly network the app goes into: its server's one.
+    pub fn network_for(&self, app: &store::App) -> String {
+        match (app.server_id, &self.cfg.remote) {
+            (Some(id), Some(r)) => r.network(id),
+            _ => self.cfg.network.clone(),
+        }
     }
 
     pub fn log_path(&self, deployment_id: i64) -> PathBuf {
@@ -323,6 +349,81 @@ pub(crate) fn go_secs(s: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gitauth::Resolver;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct FakeRemote(AtomicUsize);
+
+    #[async_trait]
+    impl Remote for FakeRemote {
+        fn docker(&self, server: i64) -> Option<Docker> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            // Lazy: nothing is dialed until a request.
+            (server == 2).then(|| Docker::connect("tcp://127.0.0.1:1").unwrap())
+        }
+        fn network(&self, server: i64) -> String {
+            format!("net-{server}")
+        }
+        async fn probe(&self, _: i64, _: &str, _: &str) -> bool {
+            true
+        }
+    }
+
+    /// A manager with a local Docker (or none) and the given remote.
+    async fn manager(local: bool, remote: Option<Arc<dyn Remote>>) -> (Manager, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&dir.path().join("t.db")).await.unwrap());
+        let secrets = Arc::new(SecretBox::new(&[7; 32]).unwrap());
+        let m = Manager::new(Config {
+            store: store.clone(),
+            docker: local.then(|| Docker::connect("tcp://127.0.0.1:2").unwrap()),
+            secrets: secrets.clone(),
+            providers: Arc::new(Resolver::new(store, secrets)),
+            log_dir: dir.path().join("builds"),
+            network: "dockfly".into(),
+            compose_proxy: None,
+            self_container: String::new(),
+            host_docker_socket: "/var/run/docker.sock".into(),
+            remote,
+        });
+        (m, dir)
+    }
+
+    fn on(server: Option<i64>) -> store::App {
+        store::App { server_id: server, ..Default::default() }
+    }
+
+    #[tokio::test]
+    async fn docker_for_uses_the_remote() {
+        let remote = Arc::new(FakeRemote(AtomicUsize::new(0)));
+        // No local Docker: an answer can only be the remote's.
+        let (m, _dir) = manager(false, Some(remote.clone())).await;
+        assert!(m.docker_for(&on(Some(2))).is_some());
+        assert_eq!(remote.0.load(Ordering::SeqCst), 1);
+        // A server that is not connected has no Docker.
+        assert!(m.docker_for(&on(Some(3))).is_none());
+        // An app on the panel's own server never asks the remote.
+        assert!(m.docker_for(&on(None)).is_none());
+        assert_eq!(remote.0.load(Ordering::SeqCst), 2);
+        let (m, _dir) = manager(true, Some(remote.clone())).await;
+        assert!(m.docker_for(&on(None)).is_some());
+        assert_eq!(remote.0.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn network_for_is_the_servers() {
+        let (m, _dir) = manager(true, Some(Arc::new(FakeRemote(AtomicUsize::new(0))))).await;
+        assert_eq!(m.network_for(&on(Some(2))), "net-2");
+        assert_eq!(m.network_for(&on(None)), "dockfly");
+    }
+
+    #[tokio::test]
+    async fn no_remote_means_none() {
+        let (m, _dir) = manager(true, None).await;
+        assert!(m.docker_for(&on(Some(2))).is_none());
+        assert!(m.docker_for(&on(None)).is_some());
+        assert_eq!(m.network_for(&on(Some(2))), "dockfly");
+    }
 
     #[test]
     fn durations_like_go() {

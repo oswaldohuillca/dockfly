@@ -89,6 +89,7 @@ async fn setup(proxy_ip: Option<String>) -> Env {
         compose_proxy: None,
         self_container: String::new(),
         host_docker_socket: "/var/run/docker.sock".into(),
+        remote: None,
     }));
     if proxy_ip.is_some() {
         fake.set_self(SelfInfo { ips: BTreeMap::from([(NETWORK.to_string(), "172.18.0.250".to_string())]), ..Default::default() });
@@ -392,6 +393,7 @@ async fn compose_app() {
         compose_proxy: None,
         self_container: String::new(),
         host_docker_socket: "/var/run/docker.sock".into(),
+        remote: None,
     }));
     tokio::spawn(m.clone().run(Arc::new(TestHooks::default())));
     let mut conn = store::GitConnection {

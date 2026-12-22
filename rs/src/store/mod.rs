@@ -9,6 +9,7 @@ mod db_backups;
 mod git;
 mod notifications;
 mod proxy;
+mod servers;
 mod sites;
 mod traffic;
 mod users;
@@ -23,7 +24,7 @@ use sea_orm::sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolO
 pub use users::recovery_codes;
 pub use entities::{
     access_list, api_token, app, app_deployment, app_job, build, certificate, db_backup, db_backup_policy, deployment, dns_provider, git_connection, github_app, gitlab_app, notification_channel,
-    proxy_host, redirect_host, setting, site, stream, traffic_minute, user,
+    proxy_host, redirect_host, server, setting, site, stream, traffic_minute, user,
 };
 pub use app_jobs::*;
 pub use apps::*;
@@ -31,6 +32,7 @@ pub use db_backups::*;
 pub use git::*;
 pub use notifications::*;
 pub use proxy::*;
+pub use servers::*;
 pub use sites::*;
 pub use traffic::*;
 
