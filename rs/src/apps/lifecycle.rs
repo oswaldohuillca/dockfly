@@ -31,10 +31,6 @@ impl Manager {
         Ok(vec![current])
     }
 
-    /// The containers of an app's Compose project.
-    pub(super) async fn project_containers(&self, app: &store::App) -> Result<Vec<String>> {
-        Ok(project_containers(&self.docker_or_fail(app)?, app).await?)
-    }
 
     /// Stops the app (it stays stopped even if Dockfly or the server restart) and stops routing
     /// its traffic.

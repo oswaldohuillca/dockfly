@@ -271,7 +271,7 @@ impl ProxyHttp for DockflyProxy {
 
     async fn upstream_peer(
         &self,
-        _session: &mut Session,
+        session: &mut Session,
         ctx: &mut RequestCtx,
     ) -> Result<Box<HttpPeer>> {
         let up = ctx

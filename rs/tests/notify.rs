@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use common::capture;
-use dockfly::notify::{self, Dispatcher, Event, Sender, Severity, new_sender};
+use dockfly::notify::{self, Dispatcher, Event, Severity, new_sender};
 use dockfly::secrets::SecretBox;
 use dockfly::store::{NotificationChannel, Store};
 use hmac::{Hmac, KeyInit, Mac};

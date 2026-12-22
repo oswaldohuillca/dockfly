@@ -18,20 +18,25 @@ use serde_json::{Value, json};
 type Parts = Arc<Mutex<Vec<(String, String, Vec<u8>)>>>;
 
 async fn panel(State(got): State<Parts>, req: Request) -> Response {
-    let header = |n: &str| req.headers().get(n).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-    if header("authorization") != "Bearer dfy_ok" {
+    // Read the headers up front: a borrow of `req` held across an await would make the future !Send.
+    let (auth, agent, upload) = {
+        let header = |n: &str| req.headers().get(n).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+        (header("authorization"), header("user-agent"), header("x-dockfly-upload"))
+    };
+    if auth != "Bearer dfy_ok" {
         return (StatusCode::UNAUTHORIZED, r#"{"error":"Invalid, expired or revoked API token"}"#).into_response();
     }
-    assert_eq!(header("user-agent"), "dockfly-cli");
+    assert_eq!(agent, "dockfly-cli");
     match (req.method().as_str(), req.uri().path()) {
         ("GET", "/api/sites") => {
             axum::Json(json!([{"id": 7, "name": "web", "domains": ["web.test"], "ssl": true}])).into_response()
         }
-        ("POST", "/api/sites/7/deployments") if header("x-dockfly-upload") == "1" => {
+        ("POST", "/api/sites/7/deployments") if upload == "1" => {
             let mut form = Multipart::from_request(req, &()).await.expect("a multipart body");
             while let Some(field) = form.next_field().await.expect("a well-formed part") {
                 let (name, file) = (field.name().unwrap_or("").to_string(), field.file_name().unwrap_or("").to_string());
-                got.lock().unwrap().push((name, file, field.bytes().await.expect("content").to_vec()));
+                let content = field.bytes().await.expect("content").to_vec();
+                got.lock().unwrap().push((name, file, content));
             }
             (StatusCode::CREATED, axum::Json(json!({"id": 3, "file_count": 2, "total_bytes": 27}))).into_response()
         }

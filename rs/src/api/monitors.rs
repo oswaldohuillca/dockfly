@@ -331,7 +331,7 @@ impl AppState {
             let running = docker.inspect_container(&container).await.is_ok_and(|info| info.running);
             let key = format!("server:{server}/{container}");
             let link = format!("/apps/{}", a.id);
-            if !running && down.insert(key) {
+            if !running && down.insert(key.clone()) {
                 let message = format!("Its container {container} is not running. It affects: {}.", a.domains.join(", "));
                 let title = format!("App {} is down", a.name);
                 self.notify_at(event(notify::CONTAINER_DOWN, Severity::Error, title, message, String::new()), &link).await;

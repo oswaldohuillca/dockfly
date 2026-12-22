@@ -493,7 +493,8 @@ async fn delete_and_rotate_disconnect() {
 async fn remote_stats_errors() {
     let app = started().await;
     let (id, token) = create_server(&app, "edge").await;
-    let stats = || send(&app, Method::GET, &format!("/servers/{id}/stats"), Value::Null);
+    let path = format!("/servers/{id}/stats");
+    let stats = || send(&app, Method::GET, &path, Value::Null);
     assert_eq!(code(&stats().await), (503, "server_offline"));
 
     let agent = connect(&app, id, &token, None).await;

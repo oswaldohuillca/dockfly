@@ -390,7 +390,7 @@ pub async fn sync_github_webhooks(st: &AppState, public_url: &str) -> Vec<String
     if public_url.is_empty() {
         return Vec::new();
     }
-    let (st, public_url) = (st.clone(), public_url.to_string());
+    let st = st.clone();
     // In a task of its own: a secret that GitHub has and we did not save would void every push.
     let sync = tokio::spawn(async move {
         let _sync = WEBHOOK_SYNC.lock().await;

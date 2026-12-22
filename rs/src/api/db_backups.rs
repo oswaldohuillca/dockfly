@@ -25,7 +25,7 @@ use super::errors::{ApiError, INVALID_JSON, UNEXPECTED, internal};
 use super::users::path_id;
 use super::AppState;
 use crate::dbbackup::{self, StartError};
-use crate::objstore::{self, Store as _};
+use crate::objstore;
 use crate::secrets::SecretBox;
 use crate::store::{self, DB_BACKUP_RUNNING, Store};
 
