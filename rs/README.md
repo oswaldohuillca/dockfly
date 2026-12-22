@@ -51,12 +51,12 @@ Image (build from the repo root):
 | `DOCKFLY_BUILD_TIMEOUT_MIN` | `15` | How long a build may run (fractions allowed, e.g. `0.5`) |
 | `DOCKFLY_BUILD_CONCURRENCY` | `1` | Builds that run at once |
 | `DOCKFLY_DOCKER_SOCKET` | `/var/run/docker.sock` | Docker socket Dockfly uses |
-| `DOCKFLY_HOST_DOCKER_SOCKET` | `DOCKFLY_DOCKER_SOCKET` | The socket's path on the host, for the fallback that mounts it into compose helpers |
-| `DOCKFLY_NETWORK` | as Go | Docker network app containers join |
-| `DOCKFLY_BUILD_MEMORY_MB` | as Go | Memory limit of a build container |
-| `DOCKFLY_BUILD_CPUS` | as Go | CPU limit of a build container |
-| `DOCKFLY_BUILD_EGRESS` | as Go | Egress proxy for builds (`off` disables it) |
-| `DOCKFLY_COMPOSE_PROXY` | `on` | `0` = compose helpers get the host's Docker socket (as Go, with a warning) instead of the filtering proxy |
+| `DOCKFLY_HOST_DOCKER_SOCKET` | `/var/run/docker.sock` | The socket's path on the host, for the fallback that mounts it into compose helpers |
+| `DOCKFLY_NETWORK` | `dockfly` | Docker network app containers join |
+| `DOCKFLY_BUILD_MEMORY_MB` | `2048` | Memory limit of a build container |
+| `DOCKFLY_BUILD_CPUS` | `2` | CPU limit of a build container |
+| `DOCKFLY_BUILD_EGRESS` | filtered | `open` = builds reach the network without the egress proxy |
+| `DOCKFLY_COMPOSE_PROXY` | on | `0` = compose helpers get the host's Docker socket (as Go, with a warning) instead of the filtering proxy |
 | `DOCKFLY_PROXY` | `on` | `off` = development: no listeners, no ACME. `DOCKFLY_TRAEFIK=off` is accepted as an alias |
 | `DOCKFLY_TRUSTED_PROXIES` | empty | IPs/CIDRs whose `X-Forwarded-*` headers are trusted |
 
