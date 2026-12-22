@@ -102,9 +102,12 @@ fn serve_upstream_conn<S: Read + Write>(name: &str, stream: S, hits: &Hits) {
     hits.lock().unwrap().push(seen.clone());
     let mut stream = reader;
     let path = target.split('?').next().unwrap_or("");
-    if header("upgrade").is_some_and(|u| u.eq_ignore_ascii_case("websocket")) {
+    if let Some(proto) = header("upgrade").filter(|u| {
+        u.eq_ignore_ascii_case("websocket") || u.eq_ignore_ascii_case("dockfly-tunnel")
+    }) {
         let _ = stream.get_mut().write_all(
-            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+            format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: {proto}\r\nConnection: Upgrade\r\n\r\n")
+                .as_bytes(),
         );
         let _ = stream.get_mut().flush();
         let mut buf = [0u8; 1024];
@@ -122,6 +125,15 @@ fn serve_upstream_conn<S: Read + Write>(name: &str, stream: S, hits: &Hits) {
         // One event, then silence with the stream still open.
         let _ = stream.get_mut().write_all(
             b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: one\n\n",
+        );
+        let _ = stream.get_mut().flush();
+        std::thread::sleep(Duration::from_secs(5));
+        return;
+    }
+    if path == "/ndjson" {
+        // A line, then silence with the stream still open, as the agent control channel.
+        let _ = stream.get_mut().write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n{\"ping\":true}\n",
         );
         let _ = stream.get_mut().flush();
         std::thread::sleep(Duration::from_secs(5));
@@ -1190,6 +1202,62 @@ async fn server_sent_events_are_delivered_as_they_are_sent() {
         })
         .await;
     }
+    proxy.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn ndjson_streams_are_not_compressed() {
+    let up = free_port();
+    start_upstream("a", up, false, Arc::default());
+    let compressed = Route {
+        compress: true,
+        ..route("gzip", "gzip.test", up)
+    };
+    let proxy = start_proxy(shared(table(vec![compressed])));
+    let http = proxy.http.clone();
+    blocking(move || {
+        let started = Instant::now();
+        let mut s = connect(&http);
+        s.write_all(b"GET /ndjson HTTP/1.1\r\nHost: gzip.test\r\nAccept-Encoding: gzip\r\n\r\n")
+            .unwrap();
+        let head = read_head(&mut s).to_ascii_lowercase();
+        assert!(!head.contains("content-encoding"), "{head}");
+        let mut body = Vec::new();
+        let mut buf = [0u8; 256];
+        while !body.windows(6).any(|w| w == b"\"ping\"") {
+            let n = s.read(&mut buf).unwrap();
+            assert!(n > 0, "closed before the line");
+            body.extend_from_slice(&buf[..n]);
+        }
+        assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+    })
+    .await;
+    proxy.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_tunnel_upgrade_passes_through() {
+    let up = free_port();
+    start_upstream("a", up, false, Arc::default());
+    let proxy = start_proxy(shared(table(vec![route("plain", "plain.test", up)])));
+    let http = proxy.http.clone();
+    blocking(move || {
+        let mut s = connect(&http);
+        s.write_all(
+            b"POST /api/agent/data/abc HTTP/1.1\r\nHost: plain.test\r\nConnection: Upgrade\r\n\
+              Upgrade: dockfly-tunnel\r\nContent-Length: 0\r\n\r\n",
+        )
+        .unwrap();
+        let head = read_head(&mut s);
+        assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+        for msg in [b"ping".as_slice(), b"pong pong".as_slice()] {
+            s.write_all(msg).unwrap();
+            let mut got = vec![0u8; msg.len()];
+            s.read_exact(&mut got).unwrap();
+            assert_eq!(got, msg);
+        }
+    })
+    .await;
     proxy.handle.shutdown().await;
 }
 

@@ -519,7 +519,7 @@ async fn deployment_logs(State(st): State<AppState>, Path(id): Path<String>) -> 
 /// The current container and the Docker it runs on.
 fn current(st: &AppState, app: &App) -> Result<(Docker, String), ApiError> {
     let container = app.current.as_ref().map(|c| c.container.clone()).filter(|c| !c.is_empty()).ok_or(NOT_DEPLOYED)?;
-    let dc = st.apps.docker_for(app).ok_or_else(|| unexpected(StatusCode::BAD_GATEWAY, apps::NO_DOCKER))?;
+    let dc = st.apps.docker_for(app).ok_or_else(|| unexpected(StatusCode::BAD_GATEWAY, apps::no_docker(app)))?;
     Ok((dc, container))
 }
 

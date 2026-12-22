@@ -3,7 +3,7 @@
 use anyhow::{Result, anyhow, bail};
 
 use super::deploy::STOP_TIMEOUT;
-use super::{Manager, NO_DOCKER, compose_project, volume_name};
+use super::{Manager, no_docker, compose_project, volume_name};
 use crate::docker::Docker;
 use crate::store;
 
@@ -12,7 +12,7 @@ const COMPOSE_PROJECT_LABEL: &str = "com.docker.compose.project";
 
 impl Manager {
     fn docker_or_fail(&self, app: &store::App) -> Result<Docker> {
-        self.docker_for(app).ok_or_else(|| anyhow!(NO_DOCKER))
+        self.docker_for(app).ok_or_else(|| anyhow!(no_docker(app)))
     }
 
     /// The container serving the app right now.
@@ -77,7 +77,7 @@ impl Manager {
         // Docker is needed only once there is something to delete: an app that never ran goes
         // without one.
         let dc = self.docker_for(app);
-        let need = || dc.as_ref().ok_or_else(|| anyhow!(NO_DOCKER));
+        let need = || dc.as_ref().ok_or_else(|| anyhow!(no_docker(app)));
         for d in self.cfg.store.list_app_deployments(app.id, 1000).await? {
             if !d.container.is_empty()
                 && let Err(e) = need()?.remove_container(&d.container).await

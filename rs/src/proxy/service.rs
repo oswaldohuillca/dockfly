@@ -20,7 +20,7 @@ use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::modules::http::HttpModules;
 use pingora::modules::http::compression::{ResponseCompression, ResponseCompressionBuilder};
 use pingora::proxy::{ProxyHttp, Session};
-use pingora::upstreams::peer::HttpPeer;
+use pingora::upstreams::peer::{H1UpgradePolicy, HttpPeer, HttpUpstreamRequestPolicy};
 use pingora::{Error, ErrorType, Result};
 use tokio::sync::Semaphore;
 use tokio::time::{Instant, timeout};
@@ -320,6 +320,18 @@ impl ProxyHttp for DockflyProxy {
         peer.options.total_connection_timeout = Some(share);
         peer.options.verify_cert = up.verify;
         peer.options.verify_hostname = up.verify;
+        // Pingora only forwards `Upgrade: websocket`; the agent tunnel's own upgrade must pass too.
+        if session
+            .req_header()
+            .headers
+            .get("upgrade")
+            .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"dockfly-tunnel"))
+        {
+            peer.options.http_upstream_request_policy = HttpUpstreamRequestPolicy {
+                h1_upgrade: H1UpgradePolicy::Preserve,
+                ..Default::default()
+            };
+        }
         Ok(Box::new(peer))
     }
 
@@ -502,7 +514,16 @@ impl ProxyHttp for DockflyProxy {
             .get("content-length")
             .and_then(|v| v.to_str().ok()?.parse::<usize>().ok())
             .is_some_and(|n| n < COMPRESS_MIN_BYTES);
-        if !steps.contains(&Step::Compress) || small || events {
+        // Gzip holds back the lines of a streamed response (the agent control channel).
+        let streaming = resp
+            .headers
+            .get("x-accel-buffering")
+            .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"no"))
+            || resp
+                .headers
+                .get("content-type")
+                .is_some_and(|v| v.as_bytes().to_ascii_lowercase().starts_with(b"application/x-ndjson"));
+        if !steps.contains(&Step::Compress) || small || events || streaming {
             no_compression(session);
         }
         Ok(())
