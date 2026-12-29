@@ -284,7 +284,7 @@ async fn request_over(dial: Dial, req: BollardRequest) -> Result<hyper::Response
     let (mut parts, body) = req.into_parts();
     // HTTP/1 wants the origin form and a Host; bollard gives an absolute URI.
     let target = parts.uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
-    parts.uri = target.parse::<hyper::Uri>().map_err(|e| B::InvalidURIError { err: e.into() })?;
+    parts.uri = target.parse::<hyper::Uri>().map_err(|e| B::InvalidURIError { err: e })?;
     parts.headers.entry(hyper::header::HOST).or_insert(hyper::header::HeaderValue::from_static("docker"));
     let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(conn)).await?;
     tokio::spawn(async move {

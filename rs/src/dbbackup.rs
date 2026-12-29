@@ -481,13 +481,11 @@ impl Manager {
     pub async fn delete(&self, b: &store::DBBackup) -> anyhow::Result<()> {
         if !b.object_key.is_empty() {
             let storage = (self.storage)().await?;
-            if storage.describe() == b.location {
-                if let Err(e) = storage.delete(&b.object_key).await {
-                    if e.downcast_ref::<objstore::NotFound>().is_none() {
+            if storage.describe() == b.location
+                && let Err(e) = storage.delete(&b.object_key).await
+                    && e.downcast_ref::<objstore::NotFound>().is_none() {
                         return Err(e);
                     }
-                }
-            }
         }
         Ok(self.store.delete_db_backup(b.id).await?)
     }

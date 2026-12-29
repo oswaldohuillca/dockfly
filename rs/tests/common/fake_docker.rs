@@ -151,7 +151,7 @@ async fn held(fake: &Shared, also: impl Fn(&mut Inner) -> bool) {
     loop {
         let held = {
             let mut inner = fake.lock().unwrap();
-            inner.hold || also(&mut *inner)
+            inner.hold || also(&mut inner)
         };
         if !held {
             return;

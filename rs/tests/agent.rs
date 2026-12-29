@@ -273,7 +273,7 @@ async fn agent_end_to_end() {
     let v: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!((v["version"].as_str(), v["docker_available"].as_bool()), (Some("1.2.3"), Some(true)));
 
-    let mut c = hub.dial(7, "docker").await.ok().expect("docker target");
+    let mut c = hub.dial(7, "docker").await.expect("docker target");
     c.write_all(b"GET /_ping HTTP/1.1\r\nHost: docker\r\nConnection: close\r\n\r\n").await.unwrap();
     let mut got = Vec::new();
     c.read_to_end(&mut got).await.unwrap();

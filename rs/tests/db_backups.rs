@@ -587,8 +587,8 @@ async fn restore_outlives_the_request() {
     env.fake.release_streams();
 
     // The safety backup and the restore both finish, and the restore got the whole dump.
-    wait_for("the restore", async || !env.fake.exec_stdin().is_empty()).await;
-    assert_eq!(env.fake.exec_stdin(), vec![dump()]);
+    // The exec is listed once created, before its input has arrived: wait for the whole dump.
+    wait_for("the restore", async || env.fake.exec_stdin() == vec![dump()]).await;
     let cmd = env.fake.requests_to("/exec").last().unwrap().json()["Cmd"].clone();
     assert_eq!(cmd, json!(["sh", "-c", r#"exec psql -q -v ON_ERROR_STOP=0 -U "${POSTGRES_USER:-postgres}" -d postgres"#]));
     wait_for("the safety backup", async || {

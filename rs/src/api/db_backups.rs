@@ -282,6 +282,7 @@ async fn put_policy(
     let app = load_db_app(&st, &id).await?;
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields, default)]
+    #[derive(Default)]
     struct Input {
         #[allow(dead_code)]
         app_id: serde_json::Value,
@@ -291,11 +292,7 @@ async fn put_policy(
         #[allow(dead_code)]
         updated_at: serde_json::Value,
     }
-    impl Default for Input {
-        fn default() -> Self {
-            Input { app_id: Default::default(), enabled: false, interval_hours: 0, keep: 0, updated_at: Default::default() }
-        }
-    }
+    
     let input: Input = serde_json::from_slice(&body).map_err(|e| INVALID_JSON.with("detail", e))?;
     let mut policy =
         store::DBBackupPolicy { enabled: input.enabled, interval_hours: input.interval_hours, keep: input.keep, ..Default::default() };

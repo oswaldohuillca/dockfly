@@ -88,7 +88,7 @@ pub(super) fn app_body(spec: &AppSpec) -> ContainerCreateBody {
             config: Some(HashMap::from([("max-size".into(), "10m".into()), ("max-file".into(), "3".into())])),
         }),
         memory: (spec.memory_mb > 0).then(|| memory_bytes(spec.memory_mb)),
-        nano_cpus: (spec.cpus > 0.0).then(|| (spec.cpus * 1e9) as i64),
+        nano_cpus: (spec.cpus > 0.0).then_some((spec.cpus * 1e9) as i64),
         mounts: volume_mounts(&spec.volumes),
         ..Default::default()
     };

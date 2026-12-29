@@ -165,10 +165,7 @@ async fn run() -> Result<bool> {
     raise_nofile_limit();
     let config = Config::from_env()?;
     // A backup restored from the panel is applied here, before the database opens.
-    match dockfly::backup::apply_pending(&config.data_dir).context("applying the backup")? {
-        Some(kept) => tracing::warn!(dir = %kept.display(), "backup restored; the previous data is in {}", kept.display()),
-        None => {}
-    }
+    if let Some(kept) = dockfly::backup::apply_pending(&config.data_dir).context("applying the backup")? { tracing::warn!(dir = %kept.display(), "backup restored; the previous data is in {}", kept.display()) }
     let listen = config.listen;
     let setup_file = config.data_dir.join("setup-token");
     let state = AppState::open(config).await?;

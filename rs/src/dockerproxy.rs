@@ -510,7 +510,7 @@ pub fn check_route(method: &str, route: &str, query: &str) -> Result<(), String>
     let shared = |v: &str| v.eq_ignore_ascii_case("host") || v.to_ascii_lowercase().starts_with("container:");
     if method == "POST"
         && route == "/build"
-        && url::form_urlencoded::parse(query.as_bytes()).any(|(k, v)| k == "networkmode" && shared(&*v))
+        && url::form_urlencoded::parse(query.as_bytes()).any(|(k, v)| k == "networkmode" && shared(&v))
     {
         return Err("builds on the host network are not allowed".into());
     }
