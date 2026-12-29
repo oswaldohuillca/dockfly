@@ -551,7 +551,8 @@ mod tests {
     fn long_names_are_capped() {
         // Up to the cap, a long name works (the Builder writes a GNU long-name entry).
         let dir = tempfile::tempdir().unwrap();
-        let long = format!("sites/{}", "a".repeat(300));
+        // Over the 100-byte ustar field, but each component within the OS's 255-byte limit.
+        let long = format!("sites/{}/f", vec!["a".repeat(60); 5].join("/"));
         let mut tar = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::default()));
         for (name, content) in [(MANIFEST, MANIFEST_V1), ("dockfly.db", "db"), (long.as_str(), "long")] {
             let mut h = Header::new_gnu();

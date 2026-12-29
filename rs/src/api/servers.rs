@@ -184,23 +184,25 @@ impl apps::Remote for Remotes {
 
 /// A server as the API shows it: its fields, then whether its agent is connected and its apps.
 #[derive(Serialize)]
-struct ServerView<'a> {
+struct ServerView {
     #[serde(flatten)]
-    server: &'a Server,
+    server: Server,
     online: bool,
     apps: i64,
 }
 
-async fn view_all(st: &AppState) -> Result<Vec<Value>, ApiError> {
+// Typed, not `json!`: a `Value` would sort the keys, and Go keeps the struct's order.
+async fn view_all(st: &AppState) -> Result<Vec<ServerView>, ApiError> {
     let mut out = Vec::new();
     for sv in st.store.list_servers().await.map_err(internal)? {
         let apps = st.store.count_server_apps(sv.id).await.unwrap_or(0);
-        out.push(json!(ServerView { server: &sv, online: st.hub.online(sv.id).is_some(), apps }));
+        let online = st.hub.online(sv.id).is_some();
+        out.push(ServerView { server: sv, online, apps });
     }
     Ok(out)
 }
 
-async fn list(State(st): State<AppState>) -> Result<Json<Vec<Value>>, ApiError> {
+async fn list(State(st): State<AppState>) -> Result<Json<Vec<ServerView>>, ApiError> {
     Ok(Json(view_all(&st).await?))
 }
 
@@ -243,7 +245,7 @@ async fn create(State(st): State<AppState>, JsonBody(input): JsonBody<CreateInpu
         _ => internal(e),
     })?;
     let (command, warning) = st.join_command(&token).await;
-    let view = ServerView { server: &server, online: false, apps: 0 };
+    let view = ServerView { server: server.clone(), online: false, apps: 0 };
     Ok((StatusCode::CREATED, Json(json!({"server": view, "token": token, "command": command, "warning": warning}))))
 }
 

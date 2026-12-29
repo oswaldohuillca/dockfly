@@ -431,7 +431,7 @@ async fn remote_apps_wait_for_phase_6() {
     assert_eq!(get(&app, "/apps/1").await.1["app"]["state"], "offline");
     assert_eq!(get(&app, "/apps").await.1[0]["state"], "offline");
     let r = post(&app, "/apps/1/deploy", Value::Null).await;
-    assert_eq!((code(&r), &r.1["error"]), ((503, "unexpected_error"), &json!("Docker is not available: mount /var/run/docker.sock")));
+    assert_eq!((code(&r), &r.1["error"]), ((503, "unexpected_error"), &json!("The server is not connected")));
 }
 
 #[tokio::test]

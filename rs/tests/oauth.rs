@@ -473,6 +473,12 @@ async fn app_secrets_are_sealed_and_never_returned() {
     }
 }
 
+/// As `PUT /settings` does: save the URL, then sync.
+async fn sync(st: &dockfly::api::AppState, url: &str) -> Vec<String> {
+    st.store.set_setting(SETTING_PUBLIC_URL, url).await.unwrap();
+    sync_github_webhooks(st, url).await
+}
+
 #[tokio::test]
 async fn public_url_change_updates_app_webhooks() {
     let (app, git) = start().await;
@@ -482,7 +488,7 @@ async fn public_url_change_updates_app_webhooks() {
     let patches = || git.requests().into_iter().filter(|r| r.method == "PATCH").collect::<Vec<_>>();
     assert!(patches().is_empty(), "nothing to do without a public URL");
 
-    assert!(sync_github_webhooks(st, "https://new.example.com").await.is_empty());
+    assert!(sync(st, "https://new.example.com").await.is_empty());
     let sent = patches();
     assert_eq!((sent.len(), sent[0].path.as_str()), (1, "/api/v3/app/hook/config"));
     let body: Value = serde_json::from_slice(&sent[0].body).unwrap();
@@ -496,7 +502,7 @@ async fn public_url_change_updates_app_webhooks() {
 
     git.fail_app_webhook();
     assert_eq!(
-        sync_github_webhooks(st, "https://other.example.com").await,
+        sync(st, "https://other.example.com").await,
         ["couldn't update the webhook of app Dockfly (oswa): enable it at https://github.com/apps/dockfly-oswa with the URL \
           https://other.example.com/api/hooks/github-app (error 500: Server Error)"]
     );
@@ -511,7 +517,7 @@ async fn two_webhook_syncs_do_not_interleave() {
     let st = &app.state;
     let patches = || git.requests().into_iter().filter(|r| r.method == "PATCH").collect::<Vec<_>>();
     let during = async {
-        let second = sync_github_webhooks(st, "https://b.example.com");
+        let second = sync(st, "https://b.example.com");
         // The first call is still held when this ends.
         let count = async {
             tokio::time::sleep(Duration::from_millis(300)).await;
@@ -519,7 +525,7 @@ async fn two_webhook_syncs_do_not_interleave() {
         };
         tokio::join!(second, count)
     };
-    let (first, (second, count)) = while_held(&git, "/app/hook/config", sync_github_webhooks(st, "https://a.example.com"), during).await;
+    let (first, (second, count)) = while_held(&git, "/app/hook/config", sync(st, "https://a.example.com"), during).await;
     assert!(first.is_empty() && second.is_empty(), "{first:?} {second:?}");
     assert_eq!(count, 1, "the second sync waits for the first");
     let sent = patches();

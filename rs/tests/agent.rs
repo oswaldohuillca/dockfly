@@ -65,6 +65,7 @@ async fn upstream(text: &'static str) -> SocketAddr {
 
 /// The agent's router on a local port, over a Core in `dir`.
 async fn serve_api(dir: &Path, docker: &str) -> (String, Arc<Core>) {
+    dockfly::install_crypto_provider();
     let core = Core::new(dir);
     core.load_saved();
     let state = ApiState { version: "9.9.9".into(), docker: Docker::connect(docker).unwrap(), data_dir: dir.to_path_buf(), core: core.clone() };
@@ -105,9 +106,11 @@ async fn info_stats_probe() {
     let (base, _) = serve_api(dir.path(), &fake.socket()).await;
     let http = reqwest::Client::new();
 
-    let v: Value = http.get(format!("{base}/info")).send().await.unwrap().json().await.unwrap();
-    let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
-    assert_eq!(keys, ["version", "hostname", "traefik_running", "docker_available"]);
+    // Key order from the raw text: a parsed `Value` sorts its keys.
+    let raw = http.get(format!("{base}/info")).send().await.unwrap().text().await.unwrap();
+    let at: Vec<usize> = ["\"version\"", "\"hostname\"", "\"traefik_running\"", "\"docker_available\""].iter().map(|k| raw.find(k).unwrap()).collect();
+    assert!(at.is_sorted(), "{raw}");
+    let v: Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(v["version"], "9.9.9");
     assert_eq!(v["traefik_running"], false);
     assert_eq!(v["docker_available"], true);

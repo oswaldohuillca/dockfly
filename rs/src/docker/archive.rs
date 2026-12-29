@@ -201,9 +201,10 @@ fn mkdir<W: Write>(tw: &mut Builder<W>, seen: &mut HashSet<Vec<u8>>, dir: &[u8])
 fn copy<W: Write, R: Read>(tw: &mut Builder<W>, mut name: Vec<u8>, entry: &mut Entry<'_, R>, data: Option<&[u8]>) -> io::Result<()> {
     let old = entry.header();
     let kind = old.entry_type();
-    let mut h = header(kind, old.mode()?, old.uid()?);
-    h.set_gid(old.gid()?);
-    h.set_mtime(old.mtime()?);
+    // An empty numeric field reads as 0, as in Go's archive/tar.
+    let mut h = header(kind, old.mode()?, old.uid().unwrap_or(0));
+    h.set_gid(old.gid().unwrap_or(0));
+    h.set_mtime(old.mtime().unwrap_or(0));
     if kind == EntryType::Directory {
         name.push(b'/');
     }

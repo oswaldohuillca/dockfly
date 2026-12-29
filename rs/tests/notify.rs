@@ -195,18 +195,16 @@ async fn slow_channel_is_bounded() {
     let e = env().await;
     let c = e.add("slow", &format!("http://{addr}/hook"), &[notify::BUILD_FAILED], true).await;
 
-    // From here on, time jumps to the next timer whenever everything is waiting.
-    tokio::time::pause();
+    // Real time: under a paused clock the store's own timers jump hours ahead.
     let start = tokio::time::Instant::now();
     let err = e.d.send_to(&c, ev()).await.unwrap_err();
-    assert!(start.elapsed() <= Duration::from_secs(30), "{:?}", start.elapsed());
+    assert!(start.elapsed() <= Duration::from_secs(31), "{:?}", start.elapsed());
     let text = format!("{err:#}");
     assert!(text.contains("timed out") || text.contains("timeout"), "{text}");
 
     let start = tokio::time::Instant::now();
     e.d.notify(ev());
-    assert_eq!(start.elapsed(), Duration::ZERO, "notify does not wait");
-    tokio::time::resume();
+    assert!(start.elapsed() < Duration::from_secs(1), "notify does not wait");
 
     let got = e.store.get_notification_channel(c.id).await.unwrap().unwrap();
     assert_eq!(got.last_error, text, "the error is recorded");

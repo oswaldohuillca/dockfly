@@ -105,7 +105,8 @@ async fn upgrade_routes_go_apps() {
     })
     .await;
     assert_eq!(cut.error, "interrupted by a Dockfly restart");
-    assert!(!fake.containers().contains(&CUT_SHORT.to_string()));
+    // Marked failed before its container is removed, as in Go.
+    eventually("the cut-short container removed", || async { (!fake.containers().contains(&CUT_SHORT.to_string())).then_some(()) }).await;
     assert!(fake.is_running(LIVE));
 
     let (code, apps) = call(&app.base, Method::GET, "/apps", Value::Null).await;

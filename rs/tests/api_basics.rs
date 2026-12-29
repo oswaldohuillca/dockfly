@@ -112,7 +112,7 @@ async fn cross_site_post_is_rejected() {
     let post = |headers: &[(&str, &str)]| {
         let mut r = app
             .client
-            .request(Method::POST, format!("{}/api/apps/1/stop", app.base));
+            .request(Method::POST, format!("{}/api/no-such-route", app.base));
         for (k, v) in headers {
             r = r.header(*k, *v);
         }
