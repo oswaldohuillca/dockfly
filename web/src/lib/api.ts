@@ -1,5 +1,4 @@
-// Minimal client for the Dockfly API. The types mirror the Go structs
-// (internal/store, internal/docker, internal/traefik).
+// Minimal client for the Dockfly API. The types mirror what the backend (rs/src) serializes.
 
 import { i18n } from '@lingui/core';
 import { msg, t } from '@lingui/core/macro';
@@ -177,7 +176,7 @@ export interface ContainerList {
 export interface Status {
   version: string;
   docker_available: boolean;
-  traefik: { running: boolean; started_at?: string; last_error?: string };
+  proxy: { running: boolean; disabled?: boolean; started_at?: string; last_error?: string };
 }
 
 export type GitProvider = 'github' | 'gitlab';
@@ -605,7 +604,7 @@ export interface CustomCertificate {
 
 /**
  * An API error. code identifies the error (the text for each language lives
- * in api-errors.gen.ts, generated from Go) and params carries its data;
+ * in api-errors.gen.ts) and params carries its data;
  * message is the fallback text the server sends, in English.
  */
 export class ApiError extends Error {
@@ -747,9 +746,9 @@ export const api = {
   deleteCustomCert: (id: number) => request<void>('DELETE', `/custom-certificates/${id}`),
 
   listStreams: () => request<Stream[]>('GET', '/streams'),
-  createStream: (data: StreamInput) => request<{ traefik_restarted: boolean }>('POST', '/streams', data),
-  updateStream: (id: number, data: StreamInput) => request<{ traefik_restarted: boolean }>('PUT', `/streams/${id}`, data),
-  deleteStream: (id: number) => request<{ traefik_restarted: boolean }>('DELETE', `/streams/${id}`),
+  createStream: (data: StreamInput) => request<{ stream: Stream | null }>('POST', '/streams', data),
+  updateStream: (id: number, data: StreamInput) => request<{ stream: Stream | null }>('PUT', `/streams/${id}`, data),
+  deleteStream: (id: number) => request<{ stream: Stream | null }>('DELETE', `/streams/${id}`),
 
   listRedirects: () => request<RedirectHost[]>('GET', '/redirects'),
   createRedirect: (data: RedirectInput) => request<RedirectHost>('POST', '/redirects', data),

@@ -61,7 +61,7 @@ async fn stream_rules() {
     // An edit may keep its own port, but not take another stream's.
     let (status, res) = send(&c, &app, Method::PUT, "/api/streams/1", &stream("tcp", 25432, "db2", 5432)).await;
     assert_eq!(status, 200, "{res}");
-    assert_eq!((res["stream"]["forward_host"].as_str(), &res["traefik_restarted"]), (Some("db2"), &json!(false)));
+    assert_eq!(res["stream"]["forward_host"].as_str(), Some("db2"));
     let (status, res) = send(&c, &app, Method::PUT, "/api/streams/3", &stream("udp", 25353, "a", 1)).await;
     assert_eq!((status, res["code"].as_str()), (400, Some("stream_port_taken")), "{res}");
     let (status, res) = send(&c, &app, Method::PUT, "/api/streams/999", &stream("tcp", 9000, "a", 1)).await;
@@ -93,7 +93,6 @@ async fn streams_apply_live() {
 
     let (status, res) = send(&c, &app, Method::POST, "/api/streams", &stream("tcp", port.into(), "127.0.0.1", up.into())).await;
     assert_eq!(status, 201, "{res}");
-    assert_eq!(res["traefik_restarted"], false);
     assert_eq!(res["stream"]["listen_port"], port);
     assert_eq!(res["stream"]["enabled"], true);
 
@@ -111,6 +110,6 @@ async fn streams_apply_live() {
 
     let id = res["stream"]["id"].as_i64().unwrap();
     let (status, res) = send(&c, &app, Method::DELETE, &format!("/api/streams/{id}"), "").await;
-    assert_eq!((status, res), (200, json!({"stream": null, "traefik_restarted": false})));
+    assert_eq!((status, res), (200, json!({"stream": null})));
     assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err(), "the port stops accepting");
 }

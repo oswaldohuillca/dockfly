@@ -28,7 +28,7 @@ const STABLE_FOR: Duration = Duration::from_secs(5);
 pub(super) const STOP_TIMEOUT: Duration = Duration::from_secs(20);
 /// Built images kept around so a rollback is possible.
 const KEEP_IMAGES: usize = 5;
-/// The traffic hand-over: Traefik needs a moment to reload before the old version goes.
+/// The traffic hand-over: a moment for the new routes to take effect before the old version goes.
 const HANDOVER: Duration = Duration::from_secs(3);
 const MINUTE: Duration = Duration::from_secs(60);
 /// The container's last lines copied into a failed deploy's log.

@@ -72,8 +72,8 @@ export function Header({ user, status, onLogout }: Props) {
             <p className="font-medium text-muted-foreground">
               <Trans>System</Trans>
             </p>
-            <StatusLine ok={status.traefik.running} detail={status.traefik.last_error}>
-              {status.traefik.running ? <Trans>Proxy running</Trans> : <Trans>Proxy stopped</Trans>}
+            <StatusLine ok={status.proxy.running} off={status.proxy.disabled} detail={status.proxy.last_error}>
+              <ProxyLabel proxy={status.proxy} />
             </StatusLine>
             <StatusLine ok={status.docker_available}>
               {status.docker_available ? <Trans>Docker connected</Trans> : <Trans>Docker unavailable</Trans>}
@@ -96,8 +96,8 @@ export function Header({ user, status, onLogout }: Props) {
           <div className="flex shrink-0 items-center gap-2">
             {status && (
               <div className="flex items-center gap-2 lg:hidden">
-                <StatusBadge ok={status.traefik.running}>
-                  {status.traefik.running ? <Trans>Proxy running</Trans> : <Trans>Proxy stopped</Trans>}
+                <StatusBadge ok={status.proxy.running} off={status.proxy.disabled}>
+                  <ProxyLabel proxy={status.proxy} />
                 </StatusBadge>
                 <StatusBadge ok={status.docker_available}>
                   {status.docker_available ? <Trans>Docker connected</Trans> : <Trans>Docker unavailable</Trans>}
@@ -174,10 +174,16 @@ export function Header({ user, status, onLogout }: Props) {
   );
 }
 
-function StatusLine({ ok, detail, children }: { ok: boolean; detail?: string; children: React.ReactNode }) {
+function ProxyLabel({ proxy }: { proxy: Status['proxy'] }) {
+  if (proxy.disabled) return <Trans>Proxy off (development)</Trans>;
+  return proxy.running ? <Trans>Proxy running</Trans> : <Trans>Proxy stopped</Trans>;
+}
+
+// `off` is switched off on purpose: gray, not an error.
+function StatusLine({ ok, off, detail, children }: { ok: boolean; off?: boolean; detail?: string; children: React.ReactNode }) {
   return (
-    <div className={cn('flex items-start gap-2', !ok && 'text-destructive')}>
-      <span className={cn('mt-1 size-2 shrink-0 rounded-none', ok ? 'bg-emerald-500 ring-3 ring-emerald-500/20' : 'bg-red-500 ring-3 ring-red-500/20')} />
+    <div className={cn('flex items-start gap-2', off ? 'text-muted-foreground' : !ok && 'text-destructive')}>
+      <span className={cn('mt-1 size-2 shrink-0 rounded-none', off ? 'bg-muted-foreground ring-3 ring-muted-foreground/20' : ok ? 'bg-emerald-500 ring-3 ring-emerald-500/20' : 'bg-red-500 ring-3 ring-red-500/20')} />
       <span className="min-w-0">
         <span className="font-medium">{children}</span>
         {detail && <span className="block break-words text-muted-foreground">{detail}</span>}
@@ -186,10 +192,10 @@ function StatusLine({ ok, detail, children }: { ok: boolean; detail?: string; ch
   );
 }
 
-function StatusBadge({ ok, children }: { ok: boolean; children: React.ReactNode }) {
+function StatusBadge({ ok, off, children }: { ok: boolean; off?: boolean; children: React.ReactNode }) {
   return (
-    <Badge variant="outline" className={cn('gap-1.5 bg-background', !ok && 'border-destructive/40 text-destructive')}>
-      <span className={cn('size-1.5 rounded-none', ok ? 'bg-emerald-500' : 'bg-red-500')} />
+    <Badge variant="outline" className={cn('gap-1.5 bg-background', off ? 'text-muted-foreground' : !ok && 'border-destructive/40 text-destructive')}>
+      <span className={cn('size-1.5 rounded-none', off ? 'bg-muted-foreground' : ok ? 'bg-emerald-500' : 'bg-red-500')} />
       {/* On narrow screens only the dot is left; the text stays for screen readers. */}
       <span className="sr-only sm:not-sr-only">{children}</span>
     </Badge>

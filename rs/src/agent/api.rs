@@ -31,7 +31,7 @@ pub const DYNAMIC_REFUSED: &str = "this agent takes routes as JSON: update the p
 pub struct Info {
     pub version: String,
     pub hostname: String,
-    pub traefik_running: bool,
+    pub proxy_running: bool,
     pub docker_available: bool,
 }
 
@@ -57,7 +57,7 @@ async fn info(State(st): State<ApiState>) -> Json<Info> {
     Json(Info {
         version: st.version.clone(),
         hostname: crate::docker::client::hostname().unwrap_or_default(),
-        traefik_running: st.core.proxy_running(),
+        proxy_running: st.core.proxy_running(),
         docker_available: st.docker.available().await,
     })
 }

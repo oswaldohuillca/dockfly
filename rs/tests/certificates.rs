@@ -139,7 +139,7 @@ async fn dns_provider_rules() {
     assert_eq!(res["params"], json!({"name": "LD_PRELOAD"}));
 
     let (code, res) = put(json!({"provider": "hetznerv2", "zones": ["zone.com"], "env": {"HETZNER_API_TOKEN": "t1"}})).await;
-    assert_eq!((code, &res), (200, &json!({"id": 1, "traefik_restarted": false})));
+    assert_eq!((code, &res), (200, &json!({"id": 1})));
     let (code, res) = put(json!({"provider": "cloudflare", "zones": ["zone.com"], "env": {"CLOUDFLARE_DNS_API_TOKEN": "t"}})).await;
     assert_eq!((code, res["code"].as_str()), (409, Some("dns_zone_taken")), "{res}");
     assert_eq!(res["params"], json!({"zone": "zone.com", "provider": "hetznerv2"}));

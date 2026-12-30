@@ -1,5 +1,5 @@
 //! TCP/UDP streams (Go's `streams.go`). The stream manager adds and removes listeners on
-//! every apply, so a change needs no restart: `traefik_restarted` is always `false`.
+//! every apply, so a change needs no restart.
 
 use axum::Json;
 use axum::extract::{Path, State};
@@ -104,7 +104,7 @@ pub async fn list(State(st): State<AppState>) -> Result<Json<Vec<Value>>, ApiErr
 /// Applies the change and answers like Go's `streamChanged`.
 async fn changed(st: &AppState, status: StatusCode, s: Option<Stream>) -> Result<(StatusCode, Json<Value>), ApiError> {
     st.apply().await.map_err(internal)?;
-    Ok((status, Json(json!({"stream": s, "traefik_restarted": false}))))
+    Ok((status, Json(json!({"stream": s}))))
 }
 
 pub async fn create(

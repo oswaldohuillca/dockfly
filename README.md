@@ -459,8 +459,9 @@ cd web && npm run extract   # adds new strings to the catalogues (and drops unus
 API errors are translated in the panel too: each one carries a stable code
 (`{"error": "Wrong email or password", "code": "bad_credentials"}`) with the English message as a
 fallback. The codes are defined in the backend (`rs/src/api/`) and listed in
-`web/src/lib/api-errors.gen.ts`, which is kept by hand: add a new code there too, then run
-`cd web && npm run extract` and translate it in the `.po`.
+`web/src/lib/api-errors.gen.ts`, which a test checks against the backend. After adding or changing
+an error, regenerate it with `rs/dev.sh env UPDATE_API_ERRORS=1 cargo test --test api_errors`, then
+run `cd web && npm run extract` and translate the new strings in the `.po`.
 
 The build fails if a language is missing any translation. To add another language, list it in
 `web/lingui.config.ts` and `web/src/lib/i18n.ts`, run `npm run extract` and translate its `.po`.

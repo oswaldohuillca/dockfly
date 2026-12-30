@@ -247,13 +247,13 @@ async fn status_reports_the_proxy() {
     let off = common::start().await;
     assert_eq!(
         status(&off).await,
-        json!({"version":"dev","docker_available":false,"traefik":{"running":false,"last_error":"Proxy disabled (development mode)"}})
+        json!({"version":"dev","docker_available":false,"proxy":{"running":false,"disabled":true}})
     );
 
     let on = common::start_configured(|c| c.proxy = true).await;
     let s = status(&on).await;
-    assert_eq!(s["traefik"]["running"], true, "{s}");
-    assert!(s["traefik"]["started_at"].is_string(), "{s}");
+    assert_eq!(s["proxy"]["running"], true, "{s}");
+    assert!(s["proxy"]["started_at"].is_string(), "{s}");
 }
 
 #[tokio::test]
@@ -266,8 +266,8 @@ async fn a_port_in_use_is_reported_and_the_panel_keeps_serving() {
     })
     .await;
     let s = status(&app).await;
-    assert_eq!(s["traefik"]["running"], false, "{s}");
-    assert!(s["traefik"]["last_error"].as_str().unwrap().contains(&addr), "{s}");
+    assert_eq!(s["proxy"]["running"], false, "{s}");
+    assert!(s["proxy"]["last_error"].as_str().unwrap().contains(&addr), "{s}");
 
     // Shutdown returns at once with nothing to drain.
     let started = std::time::Instant::now();
