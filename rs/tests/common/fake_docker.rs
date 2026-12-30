@@ -638,6 +638,7 @@ async fn handle(State(fake): State<Shared>, mut req: Request) -> Response {
             inner.images.remove(reference);
             ok(json!([{"Untagged": reference}]))
         }
+        ("POST", ["build", "prune"]) => ok(json!({"SpaceReclaimed": 42})),
         ("POST", ["build"]) => {
             let tag = param(&query, "t").unwrap_or_default();
             if tag.contains("fail") {

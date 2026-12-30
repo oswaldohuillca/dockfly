@@ -39,6 +39,9 @@ Phases 1 to 6 of the Rust port. The binary reads the same data directory as the 
 | `dockfly backup`, `dockfly restore` | See below |
 | `dockfly egress` | The build egress proxy's container command |
 
+The panel also frees disk on its own Docker, 5 minutes after it starts and then daily: build cache
+unused for 7 days and dangling images.
+
 `DOCKFLY_LOG_LEVEL` (`debug`, `info`, `warn`, `error`; default `info`) sets the log level of the server and of
 the agent.
 

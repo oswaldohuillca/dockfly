@@ -48,6 +48,14 @@ async fn available_without_socket() {
 }
 
 #[tokio::test]
+async fn build_cache_prune_is_limited_by_age() {
+    let (fake, docker) = connect().await;
+    assert_eq!(docker.prune_build_cache("168h").await.unwrap(), 42);
+    let sent = fake.requests_to("/build/prune").pop().unwrap();
+    assert!(sent.query.contains("until") && sent.query.contains("168h"), "{}", sent.query);
+}
+
+#[tokio::test]
 async fn errors_keep_go_text() {
     let (fake, docker) = connect().await;
     let err = docker.inspect_container("x").await.unwrap_err();

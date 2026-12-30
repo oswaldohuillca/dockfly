@@ -2,6 +2,7 @@ use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use dockfly::acme::{AcmeIssuer, DnsFactory, directory_url};
@@ -14,6 +15,13 @@ use dockfly::serve::{HEADER_TIMEOUT, SHUTDOWN_GRACE, raise_nofile_limit, serve};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::task::AbortHandle;
 use tokio_util::sync::CancellationToken;
+
+/// The first cleanup waits for the startup work; then once a day.
+const CLEANUP_DELAY: Duration = Duration::from_secs(5 * 60);
+const CLEANUP_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// Build cache unused for longer than this is deleted (7 days).
+const BUILD_CACHE_AGE: &str = "168h";
 
 #[tokio::main]
 async fn main() {
@@ -238,6 +246,9 @@ async fn run() -> Result<bool> {
         spawn_loop("the deploy queue", state.apps.clone().run(hooks)),
         spawn_loop("the scheduled jobs", state.apps.clone().run_jobs()),
     ];
+    if let Some(docker) = &state.docker {
+        loops.push(spawn_loop("the Docker cleanup", docker_cleanup(docker.clone())));
+    }
     if let Some(backups) = &state.db_backups {
         // Before the API serves: a backup it starts must not be taken for an interrupted one.
         backups.recover().await;
@@ -311,6 +322,27 @@ async fn run() -> Result<bool> {
     store.db().clone().close().await.context("closing the database")?;
     tracing::info!("dockfly stopped");
     Ok(state.restart.is_cancelled())
+}
+
+/// Frees the disk that builds and moved tags leave on the panel's Docker: old build cache and
+/// dangling images, never other images, volumes or containers.
+async fn docker_cleanup(docker: Docker) {
+    let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + CLEANUP_DELAY, CLEANUP_EVERY);
+    loop {
+        ticks.tick().await;
+        report_cleanup("build cache", docker.prune_build_cache(BUILD_CACHE_AGE)).await;
+        report_cleanup("dangling images", docker.prune_dangling_images()).await;
+    }
+}
+
+/// Runs one prune with a time limit and logs what it freed, or why it failed.
+async fn report_cleanup(what: &str, prune: impl Future<Output = Result<u64, dockfly::docker::Error>>) {
+    match tokio::time::timeout(CLEANUP_TIMEOUT, prune).await {
+        Ok(Ok(0)) => {}
+        Ok(Ok(bytes)) => tracing::info!(bytes, "Docker cleanup: {what} removed"),
+        Ok(Err(error)) => tracing::warn!(%error, "Docker cleanup: could not prune the {what}"),
+        Err(_) => tracing::warn!("Docker cleanup: pruning the {what} took more than {CLEANUP_TIMEOUT:?}"),
+    }
 }
 
 /// Spawns a background loop; a panic in it is logged. The handle stops it at shutdown.
