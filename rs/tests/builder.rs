@@ -813,10 +813,19 @@ fn shutdown_does_not_wait_for_a_stalled_download() {
     });
     // A server outside the runtime, so that its connection outlives it.
     let (mut held, _) = listener.accept().unwrap();
-    let tarball = make_tarball("r", &[("index.html", "hello")]);
-    held.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 100000\r\n\r\n").unwrap();
+    // Big and hard to compress, so that half of it surely decodes into files.
+    let big: String = (0..200_000u64).map(|i| char::from(b'a' + (i.wrapping_mul(2654435761) >> 7 & 15) as u8)).collect();
+    let tarball = make_tarball("r", &[("index.html", "hello"), ("big.txt", &big)]);
+    held.write_all(format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", tarball.len()).as_bytes()).unwrap();
     held.write_all(&tarball[..tarball.len() / 2]).unwrap();
-    rt.block_on(wait_for_staging(&e));
+    rt.block_on(async {
+        eventually("the staging folder", || async {
+            let b = e.build(id).await;
+            assert!(!b.finished(), "the build ended early: {} {}\n{}", b.status, b.error, e.log(id));
+            e.site_folder().iter().any(|n| n.starts_with(".staging-")).then_some(())
+        })
+        .await
+    });
     assert_eq!(rt.block_on(e.build(id)).status, "running");
 
     let (done, ended) = std::sync::mpsc::channel();
