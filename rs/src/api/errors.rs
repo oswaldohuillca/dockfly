@@ -55,7 +55,7 @@ impl IntoResponse for ApiError {
     }
 }
 
-// Errors common to the whole API (same codes and messages as errors.go).
+// Errors common to the whole API.
 pub const INTERNAL: ApiError = ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", "Internal error");
 pub const INVALID_JSON: ApiError = ApiError::new(StatusCode::BAD_REQUEST, "invalid_json", "Invalid JSON: {detail}");
 pub const ROUTE_NOT_FOUND: ApiError = ApiError::new(StatusCode::NOT_FOUND, "route_not_found", "Route not found");

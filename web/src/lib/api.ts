@@ -604,7 +604,7 @@ export interface CustomCertificate {
 
 /**
  * An API error. code identifies the error (the text for each language lives
- * in api-errors.gen.ts, generated from Go) and params carries its data;
+ * in api-errors.gen.ts) and params carries its data;
  * message is the fallback text the server sends, in English.
  */
 export class ApiError extends Error {

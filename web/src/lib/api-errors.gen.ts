@@ -1,5 +1,5 @@
-// Generated from internal/api/errors.go: do not edit by hand.
-// go test ./internal/api -run TestAPIErrorsTS -update
+// Generated from rs/src by rs/tests/api_errors.rs: do not edit by hand.
+// UPDATE_API_ERRORS=1 cargo test --test api_errors
 import type { MessageDescriptor } from '@lingui/core';
 import { msg } from '@lingui/core/macro';
 
@@ -45,7 +45,6 @@ export const apiErrors: Record<string, MessageDescriptor> = {
   app_volume_path_not_absolute: msg({ context: "api:app_volume_path_not_absolute", message: "The path of volume {name} must be absolute (e.g. /data)" }),
   app_volume_shared: msg({ context: "api:app_volume_shared", message: "The volume {volume} would share its data with the app {app}: give it another name" }),
   backup_encrypted: msg({ context: "api:backup_encrypted", message: "This backup is encrypted: enter its password" }),
-  backup_external_db: msg({ context: "api:backup_external_db", message: "Backups can't be restored from the panel when Dockfly uses PostgreSQL or MySQL: restore the database with its own tools and the data folder by hand" }),
   backup_invalid: msg({ context: "api:backup_invalid", message: "Invalid backup: {detail}" }),
   backup_missing: msg({ context: "api:backup_missing", message: "No backup was received" }),
   backup_multipart_required: msg({ context: "api:backup_multipart_required", message: "The backup must be sent as multipart/form-data" }),
@@ -61,7 +60,6 @@ export const apiErrors: Record<string, MessageDescriptor> = {
   cert_key_pair_invalid: msg({ context: "api:cert_key_pair_invalid", message: "The certificate and key are invalid or don't match: {detail}" }),
   cert_no_domains: msg({ context: "api:cert_no_domains", message: "The certificate doesn't name any domain" }),
   cert_not_found: msg({ context: "api:cert_not_found", message: "Certificate not found" }),
-  cert_unreadable: msg({ context: "api:cert_unreadable", message: "Unreadable certificate" }),
   channel_config_invalid: msg({ context: "api:channel_config_invalid", message: "Invalid channel settings: {detail}" }),
   channel_event_unknown: msg({ context: "api:channel_event_unknown", message: "Unknown event: {event}" }),
   channel_events_required: msg({ context: "api:channel_events_required", message: "Choose at least one event" }),
@@ -150,6 +148,7 @@ export const apiErrors: Record<string, MessageDescriptor> = {
   redirect_target_dollar: msg({ context: "api:redirect_target_dollar", message: "The target can't contain \"$\"" }),
   redirect_target_invalid: msg({ context: "api:redirect_target_invalid", message: "The target must be a full URL, e.g. https://new.com" }),
   repo_link_admin_only: msg({ context: "api:repo_link_admin_only", message: "Only an administrator can link a new repository" }),
+  request_too_large: msg({ context: "api:request_too_large", message: "The request is too large" }),
   role_forbidden: msg({ context: "api:role_forbidden", message: "Your role doesn't allow this; ask an administrator" }),
   route_not_found: msg({ context: "api:route_not_found", message: "Route not found" }),
   server_has_apps: msg({ context: "api:server_has_apps", message: "The server has {count} apps: delete them first" }),
@@ -187,7 +186,6 @@ export const apiErrors: Record<string, MessageDescriptor> = {
   unknown_role: msg({ context: "api:unknown_role", message: "Unknown role: use admin, deployer or viewer" }),
   update_failed: msg({ context: "api:update_failed", message: "The update couldn't start: {detail}" }),
   update_in_progress: msg({ context: "api:update_in_progress", message: "An update is already in progress" }),
-  update_unavailable: msg({ context: "api:update_unavailable", message: "Updates from the panel aren't available here" }),
   upload_header_missing: msg({ context: "api:upload_header_missing", message: "The {header} header is missing" }),
   upload_too_large: msg({ context: "api:upload_too_large", message: "The upload exceeds {max_mb} MiB" }),
   user_email_taken: msg({ context: "api:user_email_taken", message: "A user with that email already exists" }),
