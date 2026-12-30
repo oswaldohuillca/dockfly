@@ -202,7 +202,7 @@ function DNSDialog({ catalog, provider, onClose, onSaved }: {
       zones,
       env: code === 'custom' ? rowsToEnv(rows) : env,
     });
-    toast.success(t`DNS provider saved`, { description: t`Traefik restarted to load the credentials.` });
+    toast.success(t`DNS provider saved`);
     onSaved();
   });
 
@@ -260,13 +260,7 @@ function DNSDialog({ catalog, provider, onClose, onSaved }: {
             </Label>
             <Input id="dns-code" className="font-mono" value={customCode} onChange={(e) => setCustomCode(e.target.value)} placeholder="hetzner" required disabled={!!provider} />
             <p className="text-xs text-muted-foreground">
-              <Trans>
-                Each provider&apos;s code and variables are listed in{' '}
-                <a className="underline" href="https://doc.traefik.io/traefik/https/acme/#providers" target="_blank" rel="noreferrer">
-                  the Traefik documentation
-                </a>
-                .
-              </Trans>
+              <Trans>Only the providers in the list can issue certificates: a custom one is saved, but issuing fails.</Trans>
             </p>
           </div>
           <div className="space-y-2">

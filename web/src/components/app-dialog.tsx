@@ -200,7 +200,7 @@ export function AppDialog({ app, onClose, onSaved }: Props) {
               </Select>
               <p className="text-xs text-muted-foreground">
                 {form.server_id
-                  ? t`Its domains must point to that server's IP: its own Traefik serves the traffic and requests the certificates. Can't be changed later.`
+                  ? t`Its domains must point to that server's IP: its own proxy serves the traffic and requests the certificates. Can't be changed later.`
                   : t`Can't be changed later.`}
               </p>
             </div>

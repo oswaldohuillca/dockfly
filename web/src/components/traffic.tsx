@@ -150,7 +150,7 @@ export function TrafficCard({
           <Activity className="size-4 text-muted-foreground" /> <Trans>Traffic</Trans>
         </CardTitle>
         <CardDescription>
-          <Trans>Requests that went through Traefik, by status, and their latency.</Trans>
+          <Trans>Requests that went through the proxy, by status, and their latency.</Trans>
         </CardDescription>
         <CardAction>{picker}</CardAction>
       </CardHeader>

@@ -73,7 +73,7 @@ export function Header({ user, status, onLogout }: Props) {
               <Trans>System</Trans>
             </p>
             <StatusLine ok={status.traefik.running} detail={status.traefik.last_error}>
-              {status.traefik.running ? <Trans>Traefik running</Trans> : <Trans>Traefik stopped</Trans>}
+              {status.traefik.running ? <Trans>Proxy running</Trans> : <Trans>Proxy stopped</Trans>}
             </StatusLine>
             <StatusLine ok={status.docker_available}>
               {status.docker_available ? <Trans>Docker connected</Trans> : <Trans>Docker unavailable</Trans>}
@@ -97,7 +97,7 @@ export function Header({ user, status, onLogout }: Props) {
             {status && (
               <div className="flex items-center gap-2 lg:hidden">
                 <StatusBadge ok={status.traefik.running}>
-                  {status.traefik.running ? <Trans>Traefik running</Trans> : <Trans>Traefik stopped</Trans>}
+                  {status.traefik.running ? <Trans>Proxy running</Trans> : <Trans>Proxy stopped</Trans>}
                 </StatusBadge>
                 <StatusBadge ok={status.docker_available}>
                   {status.docker_available ? <Trans>Docker connected</Trans> : <Trans>Docker unavailable</Trans>}

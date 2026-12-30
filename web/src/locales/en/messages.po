@@ -15,7 +15,7 @@ msgstr "(image default)"
 msgid "(offline)"
 msgstr "(offline)"
 
-#: src/components/certificates-settings.tsx:286
+#: src/components/certificates-settings.tsx:280
 #: src/components/notifications.tsx:348
 msgid "(optional)"
 msgstr "(optional)"
@@ -29,7 +29,7 @@ msgstr "(repo root)"
 msgid "(staging)"
 msgstr "(staging)"
 
-#: src/components/certificates-settings.tsx:337
+#: src/components/certificates-settings.tsx:331
 msgid "(the first domain)"
 msgstr "(the first domain)"
 
@@ -251,7 +251,7 @@ msgstr "Active"
 
 #: src/components/proxy-hosts.tsx:87
 #: src/components/redirects.tsx:57
-#: src/components/streams.tsx:70
+#: src/components/streams.tsx:60
 msgid "Add"
 msgstr "Add"
 
@@ -584,7 +584,7 @@ msgstr "Cancel deploy"
 msgid "Canceled"
 msgstr "Canceled"
 
-#: src/components/certificates-settings.tsx:341
+#: src/components/certificates-settings.tsx:335
 msgid "Certificate"
 msgstr "Certificate"
 
@@ -593,7 +593,7 @@ msgctxt "api:cert_not_found"
 msgid "Certificate not found"
 msgstr "Certificate not found"
 
-#: src/components/certificates-settings.tsx:317
+#: src/components/certificates-settings.tsx:311
 msgid "Certificate uploaded"
 msgstr "Certificate uploaded"
 
@@ -604,6 +604,10 @@ msgstr "Certificates"
 #: src/components/change-password.tsx:89
 msgid "Change password"
 msgstr "Change password"
+
+#: src/components/proxy-host-dialog.tsx:140
+msgid "Changes apply instantly, with no restarts."
+msgstr "Changes apply instantly, with no restarts."
 
 #: src/components/site-dialog.tsx:63
 msgid "Changes apply instantly."
@@ -1070,7 +1074,7 @@ msgstr "Date"
 #: src/components/proxy-hosts.tsx:181
 #: src/components/redirects.tsx:117
 #: src/components/site-detail.tsx:170
-#: src/components/streams.tsx:145
+#: src/components/streams.tsx:135
 msgid "Delete"
 msgstr "Delete"
 
@@ -1157,7 +1161,7 @@ msgstr "Delete the redirect for {domains}?"
 msgid "Delete the server {name}?"
 msgstr "Delete the server {name}?"
 
-#: src/components/streams.tsx:50
+#: src/components/streams.tsx:40
 msgid "Delete the stream on port {port}?"
 msgstr "Delete the stream on port {port}?"
 
@@ -1178,8 +1182,8 @@ msgid "Deploy a folder"
 msgstr "Deploy a folder"
 
 #: src/components/servers.tsx:59
-msgid "Deploy apps to other machines. Each server runs a Dockfly agent with its own Traefik: the agent connects to this panel (no open ports needed) and, if the panel goes down, its apps keep running."
-msgstr "Deploy apps to other machines. Each server runs a Dockfly agent with its own Traefik: the agent connects to this panel (no open ports needed) and, if the panel goes down, its apps keep running."
+msgid "Deploy apps to other machines. Each server runs a Dockfly agent with its own proxy: the agent connects to this panel (no open ports needed) and, if the panel goes down, its apps keep running."
+msgstr "Deploy apps to other machines. Each server runs a Dockfly agent with its own proxy: the agent connects to this panel (no open ports needed) and, if the panel goes down, its apps keep running."
 
 #: src/components/app-detail.tsx:195
 msgid "Deploy for the first time"
@@ -1391,8 +1395,8 @@ msgid "Domains are already applied; everything else takes effect on the next dep
 msgstr "Domains are already applied; everything else takes effect on the next deploy."
 
 #: src/components/ssl-fields.tsx:26
-msgid "Domains must point to this server (DNS A/AAAA record) and ports 80 and 443 must be open. Traefik issues and renews the certificate automatically."
-msgstr "Domains must point to this server (DNS A/AAAA record) and ports 80 and 443 must be open. Traefik issues and renews the certificate automatically."
+msgid "Domains must point to this server (DNS A/AAAA record) and ports 80 and 443 must be open. Dockfly issues and renews the certificate automatically."
+msgstr "Domains must point to this server (DNS A/AAAA record) and ports 80 and 443 must be open. Dockfly issues and renews the certificate automatically."
 
 #: src/components/proxy-host-dialog.tsx:317
 msgid "Don't verify the target's certificate"
@@ -1425,10 +1429,6 @@ msgstr "Downloading the new version…"
 msgid "Drop your build folder or a .zip here"
 msgstr "Drop your build folder or a .zip here"
 
-#: src/components/certificates-settings.tsx:263
-msgid "Each provider's code and variables are listed in <0>the Traefik documentation</0>."
-msgstr "Each provider's code and variables are listed in <0>the Traefik documentation</0>."
-
 #: src/components/certificates-settings.tsx:252
 msgid "Each zone covers the domain, its subdomains and its wildcard."
 msgstr "Each zone covers the domain, its subdomains and its wildcard."
@@ -1439,7 +1439,7 @@ msgstr "Each zone covers the domain, its subdomains and its wildcard."
 #: src/components/proxy-hosts.tsx:173
 #: src/components/redirects.tsx:114
 #: src/components/site-detail.tsx:162
-#: src/components/streams.tsx:142
+#: src/components/streams.tsx:132
 #: src/components/users.tsx:96
 msgid "Edit"
 msgstr "Edit"
@@ -1475,7 +1475,7 @@ msgstr "Edit redirect"
 msgid "Edit scheduled task"
 msgstr "Edit scheduled task"
 
-#: src/components/streams.tsx:186
+#: src/components/streams.tsx:175
 msgid "Edit stream"
 msgstr "Edit stream"
 
@@ -1506,8 +1506,8 @@ msgstr "Enable two-step verification"
 #: src/components/proxy-host-dialog.tsx:328
 #: src/components/proxy-hosts.tsx:94
 #: src/components/proxy-hosts.tsx:121
-#: src/components/streams.tsx:95
-#: src/components/streams.tsx:139
+#: src/components/streams.tsx:85
+#: src/components/streams.tsx:129
 msgid "Enabled"
 msgstr "Enabled"
 
@@ -1718,9 +1718,9 @@ msgstr "For targets with self-signed certificates."
 msgid "Force HTTPS"
 msgstr "Force HTTPS"
 
-#: src/components/streams.tsx:62
-msgid "Forward a port to a non-web service: databases, game servers, MQTT… Adding or removing a port restarts Traefik (~1 s outage)."
-msgstr "Forward a port to a non-web service: databases, game servers, MQTT… Adding or removing a port restarts Traefik (~1 s outage)."
+#: src/components/streams.tsx:52
+msgid "Forward a port to a non-web service: databases, game servers, MQTT… Ports open and close with no restart."
+msgstr "Forward a port to a non-web service: databases, game servers, MQTT… Ports open and close with no restart."
 
 #: src/components/proxy-locations.tsx:216
 msgid "Forward hostname / IP"
@@ -1883,7 +1883,7 @@ msgstr "In a year"
 msgid "In Discord: Channel settings → Integrations → Webhooks → New webhook → Copy webhook URL."
 msgstr "In Discord: Channel settings → Integrations → Webhooks → New webhook → Copy webhook URL."
 
-#: src/components/certificates-settings.tsx:325
+#: src/components/certificates-settings.tsx:319
 msgid "In PEM format. Include the intermediate chain after the certificate."
 msgstr "In PEM format. Include the intermediate chain after the certificate."
 
@@ -2133,8 +2133,8 @@ msgid "Its container is stopped and deleted. Its domains will stop responding."
 msgstr "Its container is stopped and deleted. Its domains will stop responding."
 
 #: src/components/app-dialog.tsx:203
-msgid "Its domains must point to that server's IP: its own Traefik serves the traffic and requests the certificates. Can't be changed later."
-msgstr "Its domains must point to that server's IP: its own Traefik serves the traffic and requests the certificates. Can't be changed later."
+msgid "Its domains must point to that server's IP: its own proxy serves the traffic and requests the certificates. Can't be changed later."
+msgstr "Its domains must point to that server's IP: its own proxy serves the traffic and requests the certificates. Can't be changed later."
 
 #: src/components/site-detail.tsx:99
 msgid "Its domains will stop responding and all its deployments will be deleted. This can't be undone."
@@ -2193,7 +2193,7 @@ msgstr "List not found"
 msgid "List saved"
 msgstr "List saved"
 
-#: src/components/streams.tsx:200
+#: src/components/streams.tsx:189
 msgid "Listen port"
 msgstr "Listen port"
 
@@ -2328,7 +2328,7 @@ msgstr "my-site"
 #: src/components/api-tokens.tsx:148
 #: src/components/app-dialog.tsx:211
 #: src/components/auth-form.tsx:192
-#: src/components/certificates-settings.tsx:335
+#: src/components/certificates-settings.tsx:329
 #: src/components/notifications.tsx:310
 #: src/components/servers.tsx:194
 #: src/components/site-dialog.tsx:92
@@ -2429,7 +2429,7 @@ msgstr "New scheduled task"
 msgid "New site"
 msgstr "New site"
 
-#: src/components/streams.tsx:186
+#: src/components/streams.tsx:175
 msgid "New stream"
 msgstr "New stream"
 
@@ -2445,7 +2445,7 @@ msgstr "New token for {name}"
 msgid "nginx:alpine, ghcr.io/user/app:1.0…"
 msgstr "nginx:alpine, ghcr.io/user/app:1.0…"
 
-#: src/components/streams.tsx:126
+#: src/components/streams.tsx:116
 msgid "No"
 msgstr "No"
 
@@ -2622,6 +2622,10 @@ msgctxt "api:repo_link_admin_only"
 msgid "Only an administrator can link a new repository"
 msgstr "Only an administrator can link a new repository"
 
+#: src/components/certificates-settings.tsx:263
+msgid "Only the providers in the list can issue certificates: a custom one is saved, but issuing fails."
+msgstr "Only the providers in the list can issue certificates: a custom one is saved, but issuing fails."
+
 #: src/components/site-previews.tsx:78
 msgid "Open"
 msgstr "Open"
@@ -2739,8 +2743,8 @@ msgstr "Plain HTML (no build)"
 #: src/components/notifications.tsx:98
 #: src/components/proxy-host-dialog.tsx:268
 #: src/components/proxy-locations.tsx:236
-#: src/components/streams.tsx:86
-#: src/components/streams.tsx:213
+#: src/components/streams.tsx:76
+#: src/components/streams.tsx:202
 msgid "Port"
 msgstr "Port"
 
@@ -2796,7 +2800,7 @@ msgstr "Previews use HTTPS with a wildcard certificate for *.{domain}."
 msgid "previews.mydomain.com"
 msgstr "previews.mydomain.com"
 
-#: src/components/certificates-settings.tsx:348
+#: src/components/certificates-settings.tsx:342
 msgid "Private key"
 msgstr "Private key"
 
@@ -2839,6 +2843,16 @@ msgctxt "api:proxy_host_not_found"
 msgid "Proxy host not found"
 msgstr "Proxy host not found"
 
+#: src/components/header.tsx:76
+#: src/components/header.tsx:100
+msgid "Proxy running"
+msgstr "Proxy running"
+
+#: src/components/header.tsx:76
+#: src/components/header.tsx:100
+msgid "Proxy stopped"
+msgstr "Proxy stopped"
+
 #: src/components/access-select.tsx:26
 #: src/components/proxy-locations.tsx:270
 msgid "Public"
@@ -2861,7 +2875,7 @@ msgid "Publish static sites by uploading your build folder."
 msgstr "Publish static sites by uploading your build folder."
 
 #: src/components/build-status.tsx:13
-#: src/components/streams.tsx:92
+#: src/components/streams.tsx:82
 msgid "Published"
 msgstr "Published"
 
@@ -2942,7 +2956,7 @@ msgid "Region"
 msgstr "Region"
 
 #. placeholder {0}: portLine(form)
-#: src/components/streams.tsx:220
+#: src/components/streams.tsx:209
 msgid "Remember to publish the port on the Dockfly container: <0>{0}</0> in the ports section of its docker-compose.yml."
 msgstr "Remember to publish the port on the Dockfly container: <0>{0}</0> in the ports section of its docker-compose.yml."
 
@@ -3022,8 +3036,8 @@ msgid "Requests per interval"
 msgstr "Requests per interval"
 
 #: src/components/traffic.tsx:153
-msgid "Requests that went through Traefik, by status, and their latency."
-msgstr "Requests that went through Traefik, by status, and their latency."
+msgid "Requests that went through the proxy, by status, and their latency."
+msgstr "Requests that went through the proxy, by status, and their latency."
 
 #: src/components/redirects.tsx:201
 msgid "Required for https://source-domain to work before redirecting."
@@ -3484,7 +3498,7 @@ msgctxt "api:stream_not_found"
 msgid "Stream not found"
 msgstr "Stream not found"
 
-#: src/components/streams.tsx:178
+#: src/components/streams.tsx:168
 msgid "Stream saved"
 msgstr "Stream saved"
 
@@ -3510,8 +3524,8 @@ msgstr "System"
 #: src/components/proxy-locations.tsx:178
 #: src/components/redirects.tsx:76
 #: src/components/redirects.tsx:178
-#: src/components/streams.tsx:89
-#: src/components/streams.tsx:207
+#: src/components/streams.tsx:79
+#: src/components/streams.tsx:196
 msgid "Target"
 msgstr "Target"
 
@@ -3523,7 +3537,7 @@ msgstr "Task deleted"
 msgid "Task started"
 msgstr "Task started"
 
-#: src/components/streams.tsx:59
+#: src/components/streams.tsx:49
 msgid "TCP/UDP streams"
 msgstr "TCP/UDP streams"
 
@@ -3657,7 +3671,7 @@ msgid "The Dockerfile can't contain \"..\""
 msgstr "The Dockerfile can't contain \"..\""
 
 #. placeholder {0}: portLine(s)
-#: src/components/streams.tsx:130
+#: src/components/streams.tsx:120
 msgid "The Dockfly container doesn't publish this port: add <0>{0}</0> to the ports section of its docker-compose.yml and run docker compose up -d."
 msgstr "The Dockfly container doesn't publish this port: add <0>{0}</0> to the ports section of its docker-compose.yml and run docker compose up -d."
 
@@ -3762,6 +3776,10 @@ msgctxt "api:stream_protocol_invalid"
 msgid "The protocol must be tcp or udp"
 msgstr "The protocol must be tcp or udp"
 
+#: src/components/redirects.tsx:164
+msgid "The proxy responds directly, with no server behind it."
+msgstr "The proxy responds directly, with no server behind it."
+
 #: src/lib/api-errors.gen.ts:147
 msgctxt "api:public_url_invalid"
 msgid "The public URL must look like https://dockfly.mydomain.com"
@@ -3827,7 +3845,7 @@ msgctxt "api:app_source_invalid"
 msgid "The source must be an image or a repository"
 msgstr "The source must be an image or a repository"
 
-#: src/components/streams.tsx:187
+#: src/components/streams.tsx:176
 msgid "The target can be a Dockfly app by name (e.g. postgres), a container or an IP."
 msgstr "The target can be a Dockfly app by name (e.g. postgres), a container or an IP."
 
@@ -3892,10 +3910,6 @@ msgstr "Their current password keeps working until they use it."
 msgid "Theme"
 msgstr "Theme"
 
-#: src/components/streams.tsx:32
-msgid "There may have been an outage of ~1 s."
-msgstr "There may have been an outage of ~1 s."
-
 #: src/lib/api-errors.gen.ts:170
 msgctxt "api:stream_port_taken"
 msgid "There's already a {protocol} stream on port {port}"
@@ -3921,8 +3935,8 @@ msgid "This can only be done from the panel, not with an API token"
 msgstr "This can only be done from the panel, not with an API token"
 
 #: src/components/proxy-host-dialog.tsx:294
-msgid "This container isn't on the Dockfly network. Saving will connect it automatically so Traefik can reach it."
-msgstr "This container isn't on the Dockfly network. Saving will connect it automatically so Traefik can reach it."
+msgid "This container isn't on the Dockfly network. Saving will connect it automatically so the proxy can reach it."
+msgstr "This container isn't on the Dockfly network. Saving will connect it automatically so the proxy can reach it."
 
 #: src/lib/api-errors.gen.ts:81
 msgctxt "api:deploy_hook_not_found"
@@ -4026,32 +4040,6 @@ msgstr "Total servers"
 #: src/components/sites.tsx:35
 msgid "Total sites"
 msgstr "Total sites"
-
-#: src/components/proxy-host-dialog.tsx:140
-msgid "Traefik applies changes instantly, with no restarts."
-msgstr "Traefik applies changes instantly, with no restarts."
-
-#: src/components/redirects.tsx:164
-msgid "Traefik responds directly, with no server behind it."
-msgstr "Traefik responds directly, with no server behind it."
-
-#: src/components/streams.tsx:31
-msgid "Traefik restarted to listen on the new port"
-msgstr "Traefik restarted to listen on the new port"
-
-#: src/components/certificates-settings.tsx:205
-msgid "Traefik restarted to load the credentials."
-msgstr "Traefik restarted to load the credentials."
-
-#: src/components/header.tsx:76
-#: src/components/header.tsx:100
-msgid "Traefik running"
-msgstr "Traefik running"
-
-#: src/components/header.tsx:76
-#: src/components/header.tsx:100
-msgid "Traefik stopped"
-msgstr "Traefik stopped"
 
 #: src/components/app-detail.tsx:245
 #: src/components/traffic.tsx:150
@@ -4179,12 +4167,12 @@ msgctxt "api:update_unavailable"
 msgid "Updates from the panel aren't available here"
 msgstr "Updates from the panel aren't available here"
 
-#: src/components/certificates-settings.tsx:327
+#: src/components/certificates-settings.tsx:321
 msgid "Upload"
 msgstr "Upload"
 
 #: src/components/certificates-settings.tsx:124
-#: src/components/certificates-settings.tsx:324
+#: src/components/certificates-settings.tsx:318
 msgid "Upload certificate"
 msgstr "Upload certificate"
 
@@ -4265,7 +4253,7 @@ msgid "Variable name"
 msgstr "Variable name"
 
 #: src/components/app-dialog.tsx:162
-#: src/components/certificates-settings.tsx:274
+#: src/components/certificates-settings.tsx:268
 msgid "Variables"
 msgstr "Variables"
 
@@ -4389,7 +4377,7 @@ msgctxt "api:setup_token_invalid"
 msgid "Wrong setup code: find it in Dockfly's logs (docker logs dockfly) or in /data/setup-token"
 msgstr "Wrong setup code: find it in Dockfly's logs (docker logs dockfly) or in /data/setup-token"
 
-#: src/components/streams.tsx:120
+#: src/components/streams.tsx:110
 msgid "Yes"
 msgstr "Yes"
 

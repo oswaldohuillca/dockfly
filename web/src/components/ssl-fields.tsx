@@ -23,7 +23,7 @@ export function SSLFields<T extends SSLValue>({ value, onChange }: Props<T>) {
         checked={value.ssl}
         onChange={(v) => onChange('ssl', v)}
         label={t`Get an SSL certificate from Let's Encrypt`}
-        hint={t`Domains must point to this server (DNS A/AAAA record) and ports 80 and 443 must be open. Traefik issues and renews the certificate automatically.`}
+        hint={t`Domains must point to this server (DNS A/AAAA record) and ports 80 and 443 must be open. Dockfly issues and renews the certificate automatically.`}
       />
       <CheckField
         id="force-https"

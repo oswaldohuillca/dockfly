@@ -1,8 +1,6 @@
 import { useState } from 'react';
 import { ArrowRight, Pencil, Plus, Trash2, TriangleAlert } from 'lucide-react';
 import { toast } from 'sonner';
-import { i18n } from '@lingui/core';
-import { msg } from '@lingui/core/macro';
 import { Trans, useLingui } from '@lingui/react/macro';
 
 import { useConfirm } from '@/components/confirm';
@@ -26,14 +24,6 @@ import { useCan } from '@/lib/roles';
 const portLine = (s: Pick<Stream, 'listen_port' | 'protocol'>) =>
   `"${s.listen_port}:${s.listen_port}${s.protocol === 'udp' ? '/udp' : ''}"`;
 
-function restartedToast(res: { traefik_restarted: boolean }) {
-  if (res.traefik_restarted) {
-    toast.info(i18n._(msg`Traefik restarted to listen on the new port`), {
-      description: i18n._(msg`There may have been an outage of ~1 s.`),
-    });
-  }
-}
-
 export function Streams() {
   const { t } = useLingui();
   const canEdit = useCan('admin');
@@ -43,12 +33,12 @@ export function Streams() {
   const { confirm, dialog } = useConfirm();
 
   const toggle = (s: Stream) =>
-    run(async () => restartedToast(await api.updateStream(s.id, { ...s, enabled: !s.enabled })), { then: reload });
+    run(() => api.updateStream(s.id, { ...s, enabled: !s.enabled }), { then: reload });
 
   async function remove(s: Stream) {
     const port = s.listen_port;
     if (await confirm({ title: t`Delete the stream on port ${port}?` })) {
-      await run(async () => restartedToast(await api.deleteStream(s.id)), { then: reload });
+      await run(() => api.deleteStream(s.id), { then: reload });
     }
   }
 
@@ -60,8 +50,8 @@ export function Streams() {
         </CardTitle>
         <CardDescription>
           <Trans>
-            Forward a port to a non-web service: databases, game servers, MQTT… Adding or removing a port restarts
-            Traefik (~1 s outage).
+            Forward a port to a non-web service: databases, game servers, MQTT… Ports open and close with no
+            restart.
           </Trans>
         </CardDescription>
         <CardAction>
@@ -174,9 +164,8 @@ function StreamDialog({ stream, onClose, onSaved }: { stream?: Stream; onClose: 
   }));
   const { t } = useLingui();
   const { submit, busy, error } = useSubmit(async () => {
-    const res = stream ? await api.updateStream(stream.id, form) : await api.createStream(form);
+    await (stream ? api.updateStream(stream.id, form) : api.createStream(form));
     toast.success(t`Stream saved`);
-    restartedToast(res);
     onSaved();
   });
 

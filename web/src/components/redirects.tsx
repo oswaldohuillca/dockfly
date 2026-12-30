@@ -161,7 +161,7 @@ function RedirectDialog({ redirect, onClose, onSaved }: { redirect?: RedirectHos
     <FormDialog
       className="sm:max-w-lg"
       title={redirect ? <Trans>Edit redirect</Trans> : <Trans>New redirect</Trans>}
-      description={<Trans>Traefik responds directly, with no server behind it.</Trans>}
+      description={<Trans>The proxy responds directly, with no server behind it.</Trans>}
       onClose={onClose}
       onSubmit={submit}
       busy={busy}

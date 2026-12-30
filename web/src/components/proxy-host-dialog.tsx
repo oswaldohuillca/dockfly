@@ -137,7 +137,7 @@ export function ProxyHostDialog({ host, dockerAvailable, onClose, onSaved }: Pro
           <DialogHeader>
             <DialogTitle>{isNew ? <Trans>New proxy host</Trans> : <Trans>Edit proxy host</Trans>}</DialogTitle>
             <DialogDescription>
-              <Trans>Traefik applies changes instantly, with no restarts.</Trans>
+              <Trans>Changes apply instantly, with no restarts.</Trans>
             </DialogDescription>
           </DialogHeader>
 
@@ -292,7 +292,7 @@ export function ProxyHostDialog({ host, dockerAvailable, onClose, onSaved }: Pro
                   <Info />
                   <AlertDescription>
                     <Trans>
-                      This container isn't on the Dockfly network. Saving will connect it automatically so Traefik can
+                      This container isn't on the Dockfly network. Saving will connect it automatically so the proxy can
                       reach it.
                     </Trans>
                   </AlertDescription>

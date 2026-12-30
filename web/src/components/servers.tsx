@@ -57,7 +57,7 @@ export function Servers() {
       title={<Trans>Servers</Trans>}
       description={
         <Trans>
-          Deploy apps to other machines. Each server runs a Dockfly agent with its own Traefik: the agent connects to
+          Deploy apps to other machines. Each server runs a Dockfly agent with its own proxy: the agent connects to
           this panel (no open ports needed) and, if the panel goes down, its apps keep running.
         </Trans>
       }
