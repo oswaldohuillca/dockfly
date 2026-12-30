@@ -1,0 +1,21 @@
+# comment
+/old /new 301
+/temp /new 302
+/see /new 303
+/tmp307 /new 307
+/perm308 /new 308
+/default /new
+/blog/* /posts/:splat 301
+/user/:id /profile/:id 302
+/withq /target?x=1 301
+/noq /target 301
+/rw/* /real.html 200
+/rwmissing /nothere.html 200
+/about /real.html 200
+/real /new 301
+/force /new 301!
+/evil //evil.com 301
+/back /a\b 301
+/abs /https://x 301
+/rw-unk /raw.unk 200
+/rw-gif /pic.gif 200

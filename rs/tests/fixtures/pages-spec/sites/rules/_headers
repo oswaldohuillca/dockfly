@@ -1,0 +1,15 @@
+/*
+  X-Frame-Options: DENY
+  X-Custom: all
+/about
+  X-Custom: about
+  Cache-Control: public, max-age=60
+/index.html
+  ! X-Content-Type-Options
+/real.html
+  ! Cache-Control
+/data.unk
+  Content-Type: application/x-custom
+/cookie
+  Set-Cookie: a=b
+  X-Cookie-Rule: yes
