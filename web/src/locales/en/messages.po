@@ -351,7 +351,7 @@ msgstr "API tokens"
 msgid "app"
 msgstr "app"
 
-#: src/lib/api.ts:903
+#: src/lib/api.ts:902
 msgctxt "domain owner"
 msgid "app"
 msgstr "app"
@@ -2353,7 +2353,7 @@ msgstr "Name is required"
 msgid "Name it <0>Dockfly</0>, check <1>Confidential</1> and the <2>api</2> scope. Paste this as the Redirect URI:"
 msgstr "Name it <0>Dockfly</0>, check <1>Confidential</1> and the <2>api</2> scope. Paste this as the Redirect URI:"
 
-#: src/lib/api.ts:890
+#: src/lib/api.ts:889
 msgid "network error during upload"
 msgstr "network error during upload"
 
@@ -2833,7 +2833,7 @@ msgctxt "api:dns_provider_not_found"
 msgid "Provider not found"
 msgstr "Provider not found"
 
-#: src/lib/api.ts:901
+#: src/lib/api.ts:900
 msgctxt "domain owner"
 msgid "proxy host"
 msgstr "proxy host"
@@ -2847,13 +2847,15 @@ msgctxt "api:proxy_host_not_found"
 msgid "Proxy host not found"
 msgstr "Proxy host not found"
 
-#: src/components/header.tsx:76
-#: src/components/header.tsx:100
+#: src/components/header.tsx:178
+msgid "Proxy off (development)"
+msgstr "Proxy off (development)"
+
+#: src/components/header.tsx:179
 msgid "Proxy running"
 msgstr "Proxy running"
 
-#: src/components/header.tsx:76
-#: src/components/header.tsx:100
+#: src/components/header.tsx:179
 msgid "Proxy stopped"
 msgstr "Proxy stopped"
 
@@ -2917,7 +2919,7 @@ msgstr "Recipients"
 msgid "Recovery code"
 msgstr "Recovery code"
 
-#: src/lib/api.ts:904
+#: src/lib/api.ts:903
 msgctxt "domain owner"
 msgid "redirect"
 msgstr "redirect"
@@ -3370,7 +3372,7 @@ msgstr "since {since}"
 msgid "Single-page application (SPA)"
 msgstr "Single-page application (SPA)"
 
-#: src/lib/api.ts:902
+#: src/lib/api.ts:901
 msgctxt "domain owner"
 msgid "site"
 msgstr "site"

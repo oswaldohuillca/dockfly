@@ -33,7 +33,7 @@ const STOP_MARGIN: Duration = Duration::from_millis(500);
 /// How long `start` waits for Pingora to report a listener it could not bind.
 const BIND_WAIT: Duration = Duration::from_millis(200);
 
-/// The proxy's state as `/api/status` shows it (Go's Traefik `Status`).
+/// The proxy's state as `/api/status` shows it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct ProxyStatus {
     pub running: bool,

@@ -198,7 +198,7 @@ pub async fn save_dns_provider(
     }
     // Also refreshes the credentials `dns_env` hands to the ACME manager.
     st.apply().await.map_err(internal)?;
-    Ok(Json(json!({"id": p.id, "traefik_restarted": false})))
+    Ok(Json(json!({"id": p.id})))
 }
 
 /// `DELETE /api/dns-providers/{id}`.

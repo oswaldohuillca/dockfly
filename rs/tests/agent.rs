@@ -108,11 +108,11 @@ async fn info_stats_probe() {
 
     // Key order from the raw text: a parsed `Value` sorts its keys.
     let raw = http.get(format!("{base}/info")).send().await.unwrap().text().await.unwrap();
-    let at: Vec<usize> = ["\"version\"", "\"hostname\"", "\"traefik_running\"", "\"docker_available\""].iter().map(|k| raw.find(k).unwrap()).collect();
+    let at: Vec<usize> = ["\"version\"", "\"hostname\"", "\"proxy_running\"", "\"docker_available\""].iter().map(|k| raw.find(k).unwrap()).collect();
     assert!(at.is_sorted(), "{raw}");
     let v: Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(v["version"], "9.9.9");
-    assert_eq!(v["traefik_running"], false);
+    assert_eq!(v["proxy_running"], false);
     assert_eq!(v["docker_available"], true);
 
     let v: Value = http.get(format!("{base}/stats")).send().await.unwrap().json().await.unwrap();

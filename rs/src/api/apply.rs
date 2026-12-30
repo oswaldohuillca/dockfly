@@ -270,7 +270,7 @@ fn routing_app(a: App) -> routing::App {
     }
 }
 
-/// `GET /api/status`. The `traefik` key stays for the panel; it now describes the proxy.
+/// `GET /api/status`. `proxy.disabled` means it is off on purpose (`DOCKFLY_PROXY=off`).
 pub async fn status(State(st): State<AppState>) -> Json<Value> {
     let docker_available = match &st.docker {
         Some(d) => d.available().await,
@@ -280,12 +280,12 @@ pub async fn status(State(st): State<AppState>) -> Json<Value> {
         let status = st.proxy.lock().expect("proxy lock").as_ref().map(|h| h.status()).unwrap_or_default();
         serde_json::to_value(status).expect("status serializes")
     } else {
-        json!({"running": false, "last_error": "Proxy disabled (development mode)"})
+        json!({"running": false, "disabled": true})
     };
     Json(json!({
         "version": crate::VERSION,
         "docker_available": docker_available,
-        "traefik": proxy,
+        "proxy": proxy,
     }))
 }
 
