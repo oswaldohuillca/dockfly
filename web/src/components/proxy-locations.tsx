@@ -3,6 +3,7 @@ import { ChevronDown, ChevronRight, Plus, Trash2 } from 'lucide-react';
 import { Trans, useLingui } from '@lingui/react/macro';
 
 import { CheckField } from '@/components/check-field';
+import { ContainerSelect, type DockerTargets } from '@/components/container-select';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -29,13 +30,13 @@ type LocationsOwner = 'proxy-host' | 'site';
 export function ProxyLocations({
   value,
   onChange,
-  containers,
+  docker,
   owner = 'proxy-host',
 }: {
   value: ProxyLocation[];
   onChange: (locations: ProxyLocation[]) => void;
-  /** Container names, to offer them as suggestions. */
-  containers: string[];
+  /** The apps and containers to choose from; null without Docker (the name is typed by hand). */
+  docker: DockerTargets | null;
   owner?: LocationsOwner;
 }) {
   // The expanded location (one at a time); new ones open by themselves.
@@ -93,7 +94,7 @@ export function ProxyLocations({
           onChange={(patch) => update(i, patch)}
           onRemove={() => onChange(value.filter((_, j) => j !== i))}
           lists={lists}
-          containers={containers}
+          docker={docker}
           owner={owner}
         />
       ))}
@@ -109,7 +110,7 @@ function LocationCard({
   onChange,
   onRemove,
   lists,
-  containers,
+  docker,
   owner,
 }: {
   location: ProxyLocation;
@@ -119,7 +120,7 @@ function LocationCard({
   onChange: (patch: Partial<ProxyLocation>) => void;
   onRemove: () => void;
   lists: AccessList[];
-  containers: string[];
+  docker: DockerTargets | null;
   owner: LocationsOwner;
 }) {
   const { t } = useLingui();
@@ -212,23 +213,31 @@ function LocationCard({
               </Select>
             </div>
             <div className="min-w-0 space-y-2">
-              <Label htmlFor={`${id}-host`}>
-                {l.target_type === 'docker' ? <Trans>Container</Trans> : <Trans>Forward hostname / IP</Trans>}
-              </Label>
-              <Input
-                id={`${id}-host`}
-                value={l.forward_host}
-                onChange={(e) => onChange({ forward_host: e.target.value.trim() })}
-                placeholder={l.target_type === 'docker' ? t`container-name` : t`192.168.1.50 or api.other.com`}
-                list={l.target_type === 'docker' ? `${id}-containers` : undefined}
-                required
-              />
-              {l.target_type === 'docker' && (
-                <datalist id={`${id}-containers`}>
-                  {containers.map((c) => (
-                    <option key={c} value={c} />
-                  ))}
-                </datalist>
+              {l.target_type === 'docker' && docker?.available ? (
+                <>
+                  <Label>
+                    <Trans>Container</Trans>
+                  </Label>
+                  <ContainerSelect
+                    value={l.forward_host}
+                    onChange={(name, c) => onChange({ forward_host: name, forward_port: c?.ports[0] ?? l.forward_port })}
+                    targets={docker.targets}
+                    loaded={docker.loaded}
+                  />
+                </>
+              ) : (
+                <>
+                  <Label htmlFor={`${id}-host`}>
+                    {l.target_type === 'docker' ? <Trans>Container</Trans> : <Trans>Forward hostname / IP</Trans>}
+                  </Label>
+                  <Input
+                    id={`${id}-host`}
+                    value={l.forward_host}
+                    onChange={(e) => onChange({ forward_host: e.target.value.trim() })}
+                    placeholder={l.target_type === 'docker' ? t`container-name` : t`192.168.1.50 or api.other.com`}
+                    required
+                  />
+                </>
               )}
             </div>
             <div className="space-y-2">

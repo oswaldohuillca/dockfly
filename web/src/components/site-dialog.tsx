@@ -1,4 +1,3 @@
-import { useEffect, useState } from 'react';
 import { Trans, useLingui } from '@lingui/react/macro';
 import { toast } from 'sonner';
 
@@ -6,6 +5,7 @@ import { AccessSelect } from '@/components/access-select';
 import { CheckField } from '@/components/check-field';
 import { DomainsInput } from '@/components/domains-input';
 import { FormDialog } from '@/components/form-dialog';
+import { useDockerTargets } from '@/components/container-select';
 import { ProxyLocations } from '@/components/proxy-locations';
 import { SSLFields } from '@/components/ssl-fields';
 import { Badge } from '@/components/ui/badge';
@@ -37,17 +37,9 @@ export function SiteDialog({ site, onClose, onSaved }: Props) {
     locations: (site?.locations ?? []).map((l) => ({ ...l })),
   }));
 
-  // Containers, to suggest them, only if some location points at one. Without
-  // Docker the list stays empty and the name is typed by hand.
-  const [containers, setContainers] = useState<string[] | null>(null);
-  const wantsContainers = form.locations.some((l) => l.target_type === 'docker');
-  useEffect(() => {
-    if (!wantsContainers || containers !== null) return;
-    api
-      .listContainers()
-      .then((res) => setContainers(res.containers.map((c) => c.name)))
-      .catch(() => setContainers([]));
-  }, [wantsContainers, containers]);
+  // Apps and containers, to choose from, only if some location points at one. Without Docker
+  // the name is typed by hand.
+  const docker = useDockerTargets(form.locations.some((l) => l.target_type === 'docker'));
 
   const { submit, busy, error } = useSubmit(async () => {
     const saved = isNew ? await api.createSite(form) : await api.updateSite(site.id, form);
@@ -129,7 +121,7 @@ export function SiteDialog({ site, onClose, onSaved }: Props) {
           <ProxyLocations
             value={form.locations}
             onChange={(l) => set('locations', l)}
-            containers={containers ?? []}
+            docker={docker}
             owner="site"
           />
         </TabsContent>

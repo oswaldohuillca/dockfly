@@ -118,8 +118,14 @@ async fn reachability() {
     // A container that does not exist yet.
     assert_eq!(
         ensure_reachable(&app.state, "ghost").await,
-        Err("container \"ghost\" doesn't exist yet; Traefik will route to it once it's on Dockfly's network".into())
+        Err("container \"ghost\" doesn't exist yet; the proxy will route to it once it's on Dockfly's network".into())
     );
+
+    // An app by name: its deployment containers carry the alias, so no warning and no connect.
+    let mut web = dockfly::store::App { name: "web".into(), source: "image".into(), image: "nginx".into(), ..Default::default() };
+    app.state.store.create_app(&mut web).await.unwrap();
+    assert_eq!(ensure_reachable(&app.state, "web").await, Ok(()));
+    assert!(connects(&fake, "web").is_empty());
 
     // A proxy host whose targets are reachable answers no warnings; one that is missing warns,
     // with the location's path in front.
@@ -133,7 +139,7 @@ async fn reachability() {
         "locations": [{"path": "/x", "target_type": "docker", "forward_host": "ghost", "forward_port": 80}]});
     let (code, res) = send(&app, Method::POST, "/proxy-hosts", body).await;
     assert_eq!(code, 201, "{res}");
-    let ghost = "/x: container \"ghost\" doesn't exist yet; Traefik will route to it once it's on Dockfly's network";
+    let ghost = "/x: container \"ghost\" doesn't exist yet; the proxy will route to it once it's on Dockfly's network";
     assert_eq!(res["warnings"], json!([ghost]));
 
     // DOCKFLY_NETWORK is not one of Dockfly's: its first network, sorted.

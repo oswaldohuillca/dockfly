@@ -31,6 +31,12 @@ pub async fn ensure_reachable(st: &AppState, container: &str) -> Result<(), Stri
     let Some(docker) = &st.docker else {
         return Err("Docker isn't available: couldn't check the container's network".into());
     };
+    // An app's name is a network alias of its current container, which every deploy puts on
+    // Dockfly's network.
+    let apps = st.store.list_apps().await.unwrap_or_default();
+    if apps.iter().any(|a| a.name == container && a.server_id.is_none() && a.source != crate::store::APP_SOURCE_COMPOSE) {
+        return Ok(());
+    }
     let self_nets = match docker.self_networks().await {
         Ok(nets) if !nets.is_empty() => nets,
         _ => return Ok(()), // Dockfly isn't running in a container; nothing to connect.
@@ -38,7 +44,7 @@ pub async fn ensure_reachable(st: &AppState, container: &str) -> Result<(), Stri
     let containers = docker.list_containers().await.map_err(|e| format!("couldn't list containers: {e}"))?;
     let Some(target) = containers.iter().find(|c| c.name == container) else {
         return Err(format!(
-            "container \"{container}\" doesn't exist yet; Traefik will route to it once it's on Dockfly's network"
+            "container \"{container}\" doesn't exist yet; the proxy will route to it once it's on Dockfly's network"
         ));
     };
     if target.networks.iter().any(|n| self_nets.contains(n)) {

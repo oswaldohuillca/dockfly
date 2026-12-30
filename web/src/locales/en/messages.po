@@ -52,11 +52,6 @@ msgstr "{0, plural, one {Protects # item} other {Protects # items}}"
 msgid "{0, plural, one {You have # recovery code left.} other {You have # recovery codes left.}}"
 msgstr "{0, plural, one {You have # recovery code left.} other {You have # recovery codes left.}}"
 
-#. placeholder {0}: form.forward_host
-#: src/components/proxy-host-dialog.tsx:238
-msgid "{0} (not found)"
-msgstr "{0} (not found)"
-
 #. placeholder {0}: formatBytes(s.disk_used)
 #. placeholder {0}: formatBytes(s.mem_used)
 #. placeholder {0}: formatBytes(s.swap_used)
@@ -145,6 +140,10 @@ msgstr "{repo} connected"
 msgid "{username} disconnected from Dockfly"
 msgstr "{username} disconnected from Dockfly"
 
+#: src/components/container-select.tsx:121
+msgid "{value} (not found)"
+msgstr "{value} (not found)"
+
 #: src/components/app-detail.tsx:406
 msgid "{volumeNames}: this can't be undone."
 msgstr "{volumeNames}: this can't be undone."
@@ -153,7 +152,7 @@ msgstr "{volumeNames}: this can't be undone."
 msgid "/var/lib/data"
 msgstr "/var/lib/data"
 
-#: src/components/proxy-host-dialog.tsx:303
+#: src/components/proxy-host-dialog.tsx:255
 msgid "<0>host.docker.internal</0> points to the server Dockfly runs on. Useful for apps outside Docker (systemd, PM2…). The app must listen on an IP reachable from Docker, not just on <1>127.0.0.1</1>."
 msgstr "<0>host.docker.internal</0> points to the server Dockfly runs on. Useful for apps outside Docker (systemd, PM2…). The app must listen on an IP reachable from Docker, not just on <1>127.0.0.1</1>."
 
@@ -161,8 +160,8 @@ msgstr "<0>host.docker.internal</0> points to the server Dockfly runs on. Useful
 msgid "123456789 or -100…"
 msgstr "123456789 or -100…"
 
-#: src/components/proxy-host-dialog.tsx:259
-#: src/components/proxy-locations.tsx:222
+#: src/components/proxy-host-dialog.tsx:211
+#: src/components/proxy-locations.tsx:237
 msgid "192.168.1.50 or api.other.com"
 msgstr "192.168.1.50 or api.other.com"
 
@@ -227,7 +226,7 @@ msgstr "Access"
 msgid "Access key"
 msgstr "Access key"
 
-#: src/components/proxy-locations.tsx:252
+#: src/components/proxy-locations.tsx:261
 msgid "Access list"
 msgstr "Access list"
 
@@ -272,7 +271,7 @@ msgstr "Add at least one user or allowed IP"
 msgid "Add channel"
 msgstr "Add channel"
 
-#: src/components/proxy-locations.tsx:76
+#: src/components/proxy-locations.tsx:77
 msgid "Add location"
 msgstr "Add location"
 
@@ -347,6 +346,10 @@ msgstr "another server"
 #: src/components/api-tokens.tsx:41
 msgid "API tokens"
 msgstr "API tokens"
+
+#: src/components/container-select.tsx:105
+msgid "app"
+msgstr "app"
 
 #: src/lib/api.ts:903
 msgctxt "domain owner"
@@ -492,7 +495,7 @@ msgid "Branch"
 msgstr "Branch"
 
 #: src/components/preview-settings.tsx:56
-#: src/components/site-dialog.tsx:123
+#: src/components/site-dialog.tsx:115
 msgid "Branch previews"
 msgstr "Branch previews"
 
@@ -565,7 +568,7 @@ msgstr "Can't scan it? Enter the key manually"
 #: src/components/form-dialog.tsx:50
 #: src/components/git-dialog.tsx:100
 #: src/components/integrations.tsx:422
-#: src/components/proxy-host-dialog.tsx:376
+#: src/components/proxy-host-dialog.tsx:328
 #: src/components/restore-backup.tsx:160
 #: src/components/two-factor.tsx:259
 msgid "Cancel"
@@ -605,17 +608,17 @@ msgstr "Certificates"
 msgid "Change password"
 msgstr "Change password"
 
-#: src/components/proxy-host-dialog.tsx:140
+#: src/components/proxy-host-dialog.tsx:118
 msgid "Changes apply instantly, with no restarts."
 msgstr "Changes apply instantly, with no restarts."
 
-#: src/components/site-dialog.tsx:63
+#: src/components/site-dialog.tsx:55
 msgid "Changes apply instantly."
 msgstr "Changes apply instantly."
 
 #: src/components/app-dialog.tsx:80
-#: src/components/proxy-host-dialog.tsx:128
-#: src/components/site-dialog.tsx:54
+#: src/components/proxy-host-dialog.tsx:106
+#: src/components/site-dialog.tsx:46
 #: src/components/users.tsx:158
 msgid "Changes saved"
 msgstr "Changes saved"
@@ -645,7 +648,7 @@ msgstr "Checking for updates…"
 msgid "Choose .zip"
 msgstr "Choose .zip"
 
-#: src/components/proxy-host-dialog.tsx:218
+#: src/components/container-select.tsx:96
 msgid "Choose a container…"
 msgstr "Choose a container…"
 
@@ -820,12 +823,13 @@ msgstr "connected {connectedAgo}"
 msgid "Console"
 msgstr "Console"
 
-#: src/components/proxy-host-dialog.tsx:183
-#: src/components/proxy-host-dialog.tsx:214
-#: src/components/proxy-host-dialog.tsx:248
+#: src/components/proxy-host-dialog.tsx:161
+#: src/components/proxy-host-dialog.tsx:192
+#: src/components/proxy-host-dialog.tsx:200
 #: src/components/proxy-hosts.tsx:27
-#: src/components/proxy-locations.tsx:186
-#: src/components/proxy-locations.tsx:216
+#: src/components/proxy-locations.tsx:187
+#: src/components/proxy-locations.tsx:219
+#: src/components/proxy-locations.tsx:231
 msgid "Container"
 msgstr "Container"
 
@@ -841,8 +845,8 @@ msgstr "Container not found"
 msgid "Container recovered"
 msgstr "Container recovered"
 
-#: src/components/proxy-host-dialog.tsx:259
-#: src/components/proxy-locations.tsx:222
+#: src/components/proxy-host-dialog.tsx:211
+#: src/components/proxy-locations.tsx:237
 msgid "container-name"
 msgstr "container-name"
 
@@ -985,7 +989,7 @@ msgstr "Create one and upload your <0>dist/</0>: it goes live instantly, with SS
 msgid "Create one to publish a container, an app on this server or an external service."
 msgstr "Create one to publish a container, an app on this server or an external service."
 
-#: src/components/site-dialog.tsx:69
+#: src/components/site-dialog.tsx:61
 msgid "Create site"
 msgstr "Create site"
 
@@ -1022,8 +1026,8 @@ msgstr "Custom"
 msgid "Custom certificates"
 msgstr "Custom certificates"
 
-#: src/components/proxy-host-dialog.tsx:150
-#: src/components/site-dialog.tsx:77
+#: src/components/proxy-host-dialog.tsx:128
+#: src/components/site-dialog.tsx:69
 msgid "Custom locations"
 msgstr "Custom locations"
 
@@ -1255,8 +1259,8 @@ msgstr "Deployments"
 msgid "Deploys on every push"
 msgstr "Deploys on every push"
 
-#: src/components/proxy-host-dialog.tsx:147
-#: src/components/site-dialog.tsx:74
+#: src/components/proxy-host-dialog.tsx:125
+#: src/components/site-dialog.tsx:66
 msgid "Details"
 msgstr "Details"
 
@@ -1383,10 +1387,10 @@ msgid "Domain & SSL"
 msgstr "Domain & SSL"
 
 #: src/components/app-dialog.tsx:483
-#: src/components/proxy-host-dialog.tsx:165
+#: src/components/proxy-host-dialog.tsx:143
 #: src/components/proxy-hosts.tsx:111
 #: src/components/redirects.tsx:73
-#: src/components/site-dialog.tsx:108
+#: src/components/site-dialog.tsx:100
 msgid "Domains"
 msgstr "Domains"
 
@@ -1398,7 +1402,7 @@ msgstr "Domains are already applied; everything else takes effect on the next de
 msgid "Domains must point to this server (DNS A/AAAA record) and ports 80 and 443 must be open. Dockfly issues and renews the certificate automatically."
 msgstr "Domains must point to this server (DNS A/AAAA record) and ports 80 and 443 must be open. Dockfly issues and renews the certificate automatically."
 
-#: src/components/proxy-host-dialog.tsx:317
+#: src/components/proxy-host-dialog.tsx:269
 msgid "Don't verify the target's certificate"
 msgstr "Don't verify the target's certificate"
 
@@ -1447,7 +1451,7 @@ msgstr "Edit"
 #. placeholder {0}: list.name
 #. placeholder {0}: site.name
 #: src/components/access-lists.tsx:136
-#: src/components/site-dialog.tsx:61
+#: src/components/site-dialog.tsx:53
 msgid "Edit {0}"
 msgstr "Edit {0}"
 
@@ -1463,7 +1467,7 @@ msgstr "Edit {userName}"
 msgid "Edit DNS provider"
 msgstr "Edit DNS provider"
 
-#: src/components/proxy-host-dialog.tsx:138
+#: src/components/proxy-host-dialog.tsx:116
 msgid "Edit proxy host"
 msgstr "Edit proxy host"
 
@@ -1503,7 +1507,7 @@ msgid "Enable two-step verification"
 msgstr "Enable two-step verification"
 
 #: src/components/app-jobs.tsx:210
-#: src/components/proxy-host-dialog.tsx:328
+#: src/components/proxy-host-dialog.tsx:280
 #: src/components/proxy-hosts.tsx:94
 #: src/components/proxy-hosts.tsx:121
 #: src/components/streams.tsx:85
@@ -1587,7 +1591,7 @@ msgstr "Every hour"
 msgid "Every push to a branch other than <0>{productionBranch}</0> is published at its own URL. Previews are removed automatically when the branch is deleted."
 msgstr "Every push to a branch other than <0>{productionBranch}</0> is published at its own URL. Previews are removed automatically when the branch is deleted."
 
-#: src/components/site-dialog.tsx:124
+#: src/components/site-dialog.tsx:116
 msgid "Every push to another branch is published at its own URL (branch--site.previews-domain). Set the domain in Settings."
 msgstr "Every push to another branch is published at its own URL (branch--site.previews-domain). Set the domain in Settings."
 
@@ -1630,9 +1634,9 @@ msgctxt "api:token_expiry_out_of_range"
 msgid "Expiry must be between 0 (never) and {max} days"
 msgstr "Expiry must be between 0 (never) and {max} days"
 
-#: src/components/proxy-host-dialog.tsx:189
+#: src/components/proxy-host-dialog.tsx:167
 #: src/components/proxy-hosts.tsx:29
-#: src/components/proxy-locations.tsx:192
+#: src/components/proxy-locations.tsx:193
 msgid "External"
 msgstr "External"
 
@@ -1710,7 +1714,7 @@ msgstr "For security, confirm your password and a current two-step code."
 msgid "For security, confirm your password."
 msgstr "For security, confirm your password."
 
-#: src/components/proxy-host-dialog.tsx:318
+#: src/components/proxy-host-dialog.tsx:270
 msgid "For targets with self-signed certificates."
 msgstr "For targets with self-signed certificates."
 
@@ -1722,7 +1726,7 @@ msgstr "Force HTTPS"
 msgid "Forward a port to a non-web service: databases, game servers, MQTT… Ports open and close with no restart."
 msgstr "Forward a port to a non-web service: databases, game servers, MQTT… Ports open and close with no restart."
 
-#: src/components/proxy-locations.tsx:216
+#: src/components/proxy-locations.tsx:231
 msgid "Forward hostname / IP"
 msgstr "Forward hostname / IP"
 
@@ -1834,7 +1838,7 @@ msgstr "Go to Integrations"
 msgid "Go to login"
 msgstr "Go to login"
 
-#: src/components/proxy-host-dialog.tsx:371
+#: src/components/proxy-host-dialog.tsx:323
 msgid "Got it"
 msgstr "Got it"
 
@@ -1887,11 +1891,11 @@ msgstr "In Discord: Channel settings → Integrations → Webhooks → New webho
 msgid "In PEM format. Include the intermediate chain after the certificate."
 msgstr "In PEM format. Include the intermediate chain after the certificate."
 
-#: src/components/proxy-locations.tsx:267
+#: src/components/proxy-locations.tsx:276
 msgid "Inherit from proxy host"
 msgstr "Inherit from proxy host"
 
-#: src/components/proxy-locations.tsx:267
+#: src/components/proxy-locations.tsx:276
 msgid "Inherit from site"
 msgstr "Inherit from site"
 
@@ -2103,7 +2107,7 @@ msgstr "Invite someone"
 msgid "Invite your team with a link. Everyone signs in with their own email and password (and their own two-factor authentication)."
 msgstr "Invite your team with a link. Everyone signs in with their own email and password (and their own two-factor authentication)."
 
-#: src/components/proxy-host-dialog.tsx:252
+#: src/components/proxy-host-dialog.tsx:204
 msgid "IP or domain"
 msgstr "IP or domain"
 
@@ -2218,13 +2222,13 @@ msgstr "Loading repositories…"
 
 #: src/components/app-detail.tsx:440
 #: src/components/app-dialog.tsx:442
+#: src/components/container-select.tsx:96
 #: src/components/live-log.tsx:74
-#: src/components/proxy-host-dialog.tsx:218
 #: src/components/resource-state.tsx:33
 msgid "Loading…"
 msgstr "Loading…"
 
-#: src/components/proxy-locations.tsx:165
+#: src/components/proxy-locations.tsx:166
 msgid "Location"
 msgstr "Location"
 
@@ -2249,7 +2253,7 @@ msgstr "Log out"
 msgid "Logs"
 msgstr "Logs"
 
-#: src/components/site-dialog.tsx:103
+#: src/components/site-dialog.tsx:95
 msgid "Lowercase letters, numbers and hyphens."
 msgstr "Lowercase letters, numbers and hyphens."
 
@@ -2320,7 +2324,7 @@ msgstr "my-api"
 msgid "my-company"
 msgstr "my-company"
 
-#: src/components/site-dialog.tsx:98
+#: src/components/site-dialog.tsx:90
 msgid "my-site"
 msgstr "my-site"
 
@@ -2331,7 +2335,7 @@ msgstr "my-site"
 #: src/components/certificates-settings.tsx:329
 #: src/components/notifications.tsx:310
 #: src/components/servers.tsx:194
-#: src/components/site-dialog.tsx:92
+#: src/components/site-dialog.tsx:84
 #: src/components/users.tsx:178
 msgid "Name"
 msgstr "Name"
@@ -2407,7 +2411,7 @@ msgstr "New notification channel"
 msgid "New password"
 msgstr "New password"
 
-#: src/components/proxy-host-dialog.tsx:138
+#: src/components/proxy-host-dialog.tsx:116
 msgid "New proxy host"
 msgstr "New proxy host"
 
@@ -2423,7 +2427,7 @@ msgstr "New redirect"
 msgid "New scheduled task"
 msgstr "New scheduled task"
 
-#: src/components/site-dialog.tsx:61
+#: src/components/site-dialog.tsx:53
 #: src/components/sites.tsx:29
 #: src/components/sites.tsx:65
 msgid "New site"
@@ -2475,7 +2479,7 @@ msgstr "No backups yet."
 msgid "No builds yet. Push to {0} or click Deploy now."
 msgstr "No builds yet. Push to {0} or click Deploy now."
 
-#: src/components/proxy-locations.tsx:82
+#: src/components/proxy-locations.tsx:83
 msgid "No custom locations."
 msgstr "No custom locations."
 
@@ -2540,7 +2544,7 @@ msgstr "No scheduled tasks yet."
 msgid "No sites yet"
 msgstr "No sites yet"
 
-#: src/components/proxy-locations.tsx:127
+#: src/components/proxy-locations.tsx:128
 msgid "no target yet"
 msgstr "no target yet"
 
@@ -2741,8 +2745,8 @@ msgstr "Plain HTML (no build)"
 
 #: src/components/app-dialog.tsx:232
 #: src/components/notifications.tsx:98
-#: src/components/proxy-host-dialog.tsx:268
-#: src/components/proxy-locations.tsx:236
+#: src/components/proxy-host-dialog.tsx:220
+#: src/components/proxy-locations.tsx:245
 #: src/components/streams.tsx:76
 #: src/components/streams.tsx:202
 msgid "Port"
@@ -2762,7 +2766,7 @@ msgstr "Ports must be between 1 and 65535"
 msgid "Preserve path"
 msgstr "Preserve path"
 
-#: src/components/proxy-host-dialog.tsx:325
+#: src/components/proxy-host-dialog.tsx:277
 msgid "Preserve the original Host"
 msgstr "Preserve the original Host"
 
@@ -2834,7 +2838,7 @@ msgctxt "domain owner"
 msgid "proxy host"
 msgstr "proxy host"
 
-#: src/components/proxy-host-dialog.tsx:128
+#: src/components/proxy-host-dialog.tsx:106
 msgid "Proxy host created"
 msgstr "Proxy host created"
 
@@ -2854,7 +2858,7 @@ msgid "Proxy stopped"
 msgstr "Proxy stopped"
 
 #: src/components/access-select.tsx:26
-#: src/components/proxy-locations.tsx:270
+#: src/components/proxy-locations.tsx:279
 msgid "Public"
 msgstr "Public"
 
@@ -2988,7 +2992,7 @@ msgid "Remove app"
 msgstr "Remove app"
 
 #. placeholder {0}: l.path
-#: src/components/proxy-locations.tsx:153
+#: src/components/proxy-locations.tsx:154
 msgid "Remove location {0}"
 msgstr "Remove location {0}"
 
@@ -3179,8 +3183,8 @@ msgstr "S3 bucket"
 #: src/components/integrations.tsx:426
 #: src/components/integrations.tsx:552
 #: src/components/preview-settings.tsx:92
-#: src/components/proxy-host-dialog.tsx:380
-#: src/components/site-dialog.tsx:69
+#: src/components/proxy-host-dialog.tsx:332
+#: src/components/site-dialog.tsx:61
 #: src/components/users.tsx:174
 msgid "Save"
 msgstr "Save"
@@ -3197,7 +3201,7 @@ msgstr "Save your recovery codes"
 msgid "Save, then copy the Application ID and Secret here:"
 msgstr "Save, then copy the Application ID and Secret here:"
 
-#: src/components/proxy-host-dialog.tsx:356
+#: src/components/proxy-host-dialog.tsx:308
 msgid "Saved, with warnings"
 msgstr "Saved, with warnings"
 
@@ -3227,8 +3231,8 @@ msgstr "Scheduled task not found"
 msgid "Scheduled tasks"
 msgstr "Scheduled tasks"
 
-#: src/components/proxy-host-dialog.tsx:197
-#: src/components/proxy-locations.tsx:202
+#: src/components/proxy-host-dialog.tsx:175
+#: src/components/proxy-locations.tsx:203
 msgid "Scheme"
 msgstr "Scheme"
 
@@ -3265,11 +3269,11 @@ msgstr "seen {ago}"
 msgid "Send a domain to another URL: www → apex, an old domain to a new one…"
 msgstr "Send a domain to another URL: www → apex, an old domain to a new one…"
 
-#: src/components/proxy-locations.tsx:69
+#: src/components/proxy-locations.tsx:70
 msgid "Send part of the domain to another target: for example <0>/api</0> to your API container. The rest of the domain keeps going to the main target."
 msgstr "Send part of the domain to another target: for example <0>/api</0> to your API container. The rest of the domain keeps going to the main target."
 
-#: src/components/proxy-locations.tsx:64
+#: src/components/proxy-locations.tsx:65
 msgid "Send part of the domain to another target: for example <0>/api</0> to your API container. The site keeps serving the rest of the domain."
 msgstr "Send part of the domain to another target: for example <0>/api</0> to your API container. The site keeps serving the rest of the domain."
 
@@ -3307,7 +3311,7 @@ msgstr "Server reconnected"
 msgid "Servers"
 msgstr "Servers"
 
-#: src/components/site-dialog.tsx:117
+#: src/components/site-dialog.tsx:109
 msgid "Serves index.html for any path that doesn't exist. Turn it on for React Router, Vue Router, etc."
 msgstr "Serves index.html for any path that doesn't exist. Turn it on for React Router, Vue Router, etc."
 
@@ -3362,7 +3366,7 @@ msgstr "Sign in to the admin dashboard."
 msgid "since {since}"
 msgstr "since {since}"
 
-#: src/components/site-dialog.tsx:116
+#: src/components/site-dialog.tsx:108
 msgid "Single-page application (SPA)"
 msgstr "Single-page application (SPA)"
 
@@ -3371,7 +3375,7 @@ msgctxt "domain owner"
 msgid "site"
 msgstr "site"
 
-#: src/components/site-dialog.tsx:54
+#: src/components/site-dialog.tsx:46
 msgid "Site created"
 msgstr "Site created"
 
@@ -3424,11 +3428,11 @@ msgctxt "api:app_compose_service_required"
 msgid "Specify which docker-compose.yml service receives the web traffic"
 msgstr "Specify which docker-compose.yml service receives the web traffic"
 
-#: src/components/proxy-host-dialog.tsx:158
+#: src/components/proxy-host-dialog.tsx:136
 msgid "SSL & access"
 msgstr "SSL & access"
 
-#: src/components/site-dialog.tsx:85
+#: src/components/site-dialog.tsx:77
 msgid "SSL and access"
 msgstr "SSL and access"
 
@@ -3502,7 +3506,7 @@ msgstr "Stream not found"
 msgid "Stream saved"
 msgstr "Stream saved"
 
-#: src/components/proxy-locations.tsx:285
+#: src/components/proxy-locations.tsx:294
 msgid "Strip the location from the path"
 msgstr "Strip the location from the path"
 
@@ -3519,9 +3523,9 @@ msgstr "Swap"
 msgid "System"
 msgstr "System"
 
-#: src/components/proxy-host-dialog.tsx:172
+#: src/components/proxy-host-dialog.tsx:150
 #: src/components/proxy-hosts.tsx:114
-#: src/components/proxy-locations.tsx:178
+#: src/components/proxy-locations.tsx:179
 #: src/components/redirects.tsx:76
 #: src/components/redirects.tsx:178
 #: src/components/streams.tsx:79
@@ -3865,11 +3869,11 @@ msgid "The target must be a full URL, e.g. https://new.com"
 msgstr "The target must be a full URL, e.g. https://new.com"
 
 #. placeholder {0}: l.path
-#: src/components/proxy-locations.tsx:288
+#: src/components/proxy-locations.tsx:297
 msgid "The target receives {0}/users as /users. Leave it off if the target expects the full path."
 msgstr "The target receives {0}/users as /users. Leave it off if the target expects the full path."
 
-#: src/components/proxy-locations.tsx:289
+#: src/components/proxy-locations.tsx:298
 msgid "The target receives the path without the location. Leave it off if the target expects the full path."
 msgstr "The target receives the path without the location. Leave it off if the target expects the full path."
 
@@ -3934,7 +3938,7 @@ msgctxt "api:panel_only"
 msgid "This can only be done from the panel, not with an API token"
 msgstr "This can only be done from the panel, not with an API token"
 
-#: src/components/proxy-host-dialog.tsx:294
+#: src/components/proxy-host-dialog.tsx:246
 msgid "This container isn't on the Dockfly network. Saving will connect it automatically so the proxy can reach it."
 msgstr "This container isn't on the Dockfly network. Saving will connect it automatically so the proxy can reach it."
 
@@ -3966,13 +3970,13 @@ msgstr "This is the only administrator: make someone else an administrator first
 msgid "This page doesn't exist."
 msgstr "This page doesn't exist."
 
-#: src/components/proxy-host-dialog.tsx:227
+#: src/components/container-select.tsx:110
 msgid "this panel"
 msgstr "this panel"
 
-#: src/components/proxy-host-dialog.tsx:186
+#: src/components/proxy-host-dialog.tsx:164
 #: src/components/proxy-hosts.tsx:28
-#: src/components/proxy-locations.tsx:189
+#: src/components/proxy-locations.tsx:190
 #: src/components/servers.tsx:84
 msgid "This server"
 msgstr "This server"
@@ -4056,7 +4060,7 @@ msgstr "Traffic (24 h)"
 msgid "Trigger"
 msgstr "Trigger"
 
-#: src/components/proxy-host-dialog.tsx:326
+#: src/components/proxy-host-dialog.tsx:278
 msgid "Turn it off if the target is an external site that requires its own domain."
 msgstr "Turn it off if the target is an external site that requires its own domain."
 
@@ -4142,7 +4146,7 @@ msgctxt "api:cert_unreadable"
 msgid "Unreadable certificate"
 msgstr "Unreadable certificate"
 
-#: src/components/proxy-host-dialog.tsx:43
+#: src/components/container-select.tsx:38
 msgid "untagged image ({digest})"
 msgstr "untagged image ({digest})"
 
@@ -4381,7 +4385,7 @@ msgstr "Wrong setup code: find it in Dockfly's logs (docker logs dockfly) or in 
 msgid "Yes"
 msgstr "Yes"
 
-#: src/components/site-dialog.tsx:63
+#: src/components/site-dialog.tsx:55
 msgid "You can upload your build files afterwards."
 msgstr "You can upload your build files afterwards."
 

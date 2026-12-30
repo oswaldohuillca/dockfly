@@ -1,11 +1,10 @@
 import { useEffect, useState } from 'react';
 import { Box, Globe, Info, Loader2, Server, TriangleAlert } from 'lucide-react';
 import { toast } from 'sonner';
-import { i18n } from '@lingui/core';
-import { msg } from '@lingui/core/macro';
 import { Trans, useLingui } from '@lingui/react/macro';
 
 import { AccessSelect } from '@/components/access-select';
+import { ContainerSelect, useDockerTargets, type DockerTarget } from '@/components/container-select';
 import { CheckField } from '@/components/check-field';
 import { DomainsInput } from '@/components/domains-input';
 import { ProxyLocations } from '@/components/proxy-locations';
@@ -21,8 +20,6 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
 import {
   api,
-  errorMessage,
-  type Container,
   type ProxyHost,
   type ProxyHostInput,
   type Scheme,
@@ -32,16 +29,6 @@ import { useForm, useSubmit } from '@/lib/use-form';
 
 // The active option has to stand out clearly: the default style is far too subtle.
 const segmentClass = 'flex-1 data-[state=on]:bg-primary data-[state=on]:text-primary-foreground';
-
-/**
- * Docker shows "sha256:…" when the image tag has moved to another version
- * (after a pull, for instance) or was deleted: we shorten it.
- */
-function imageLabel(image: string) {
-  if (!image.startsWith('sha256:')) return image;
-  const digest = image.slice(7, 14);
-  return i18n._(msg`untagged image (${digest})`);
-}
 
 interface Props {
   /** The host to edit, or an empty object to create a new one. */
@@ -76,30 +63,22 @@ export function ProxyHostDialog({ host, dockerAvailable, onClose, onSaved }: Pro
   const { form, set, setForm } = useForm(() => initialForm(host, dockerAvailable));
   const [warnings, setWarnings] = useState<string[]>([]);
 
-  const [containers, setContainers] = useState<Container[]>([]);
-  const [selfNetworks, setSelfNetworks] = useState<string[]>([]);
-  const [containersLoaded, setContainersLoaded] = useState(false);
-
   // The containers are loaded if the target or any location needs them.
-  const wantsContainers = form.target_type === 'docker' || form.locations.some((l) => l.target_type === 'docker');
+  const wantsContainers =
+    dockerAvailable && (form.target_type === 'docker' || form.locations.some((l) => l.target_type === 'docker'));
+  const docker = useDockerTargets(wantsContainers);
   useEffect(() => {
-    if (!wantsContainers || containersLoaded || !dockerAvailable) return;
-    api
-      .listContainers()
-      .then((res) => {
-        setContainers(res.containers);
-        setSelfNetworks(res.self_networks ?? []);
-      })
-      .catch((e) => setError(errorMessage(e)))
-      .finally(() => setContainersLoaded(true));
-  }, [wantsContainers, containersLoaded, dockerAvailable]);
+    if (docker.error) setError(docker.error);
+  }, [docker.error]);
 
-  const selected = containers.find((c) => c.name === form.forward_host);
+  const selected = docker.targets.find((c) => c.name === form.forward_host);
+  // An app joins Dockfly's network on every deploy: only plain containers may need connecting.
   const needsNetwork =
     form.target_type === 'docker' &&
     selected !== undefined &&
-    selfNetworks.length > 0 &&
-    !selected.networks.some((n) => selfNetworks.includes(n));
+    !selected.app &&
+    docker.selfNetworks.length > 0 &&
+    !selected.networks.some((n) => docker.selfNetworks.includes(n));
 
   function setTarget(type: TargetType) {
     setForm((f) =>
@@ -115,8 +94,7 @@ export function ProxyHostDialog({ host, dockerAvailable, onClose, onSaved }: Pro
     );
   }
 
-  function pickContainer(name: string) {
-    const c = containers.find((c) => c.name === name);
+  function pickContainer(name: string, c?: DockerTarget) {
     setForm((f) => ({ ...f, forward_host: name, forward_port: c?.ports[0] ?? f.forward_port }));
   }
 
@@ -213,33 +191,7 @@ export function ProxyHostDialog({ host, dockerAvailable, onClose, onSaved }: Pro
                       <Label>
                         <Trans>Container</Trans>
                       </Label>
-                      <Select value={form.forward_host} onValueChange={pickContainer}>
-                        <SelectTrigger className="w-full">
-                          <SelectValue placeholder={containersLoaded ? t`Choose a container…` : t`Loading…`} />
-                        </SelectTrigger>
-                        {/* popper + max width: the dropdown stays inside the dialog. */}
-                        <SelectContent position="popper" className="max-w-[min(30rem,calc(100vw-2rem))]">
-                          {containers.map((c) => (
-                            <SelectItem key={c.id} value={c.name}>
-                              <span className="shrink-0">{c.name}</span>
-                              {c.self && (
-                                <Badge variant="secondary" className="shrink-0">
-                                  <Trans>this panel</Trans>
-                                </Badge>
-                              )}
-                              <span className="min-w-0 truncate text-xs text-muted-foreground">
-                                {imageLabel(c.image)}
-                                {c.state !== 'running' && ` · ${c.state}`}
-                              </span>
-                            </SelectItem>
-                          ))}
-                          {form.forward_host && !selected && containersLoaded && (
-                            <SelectItem value={form.forward_host}>
-                              <Trans>{form.forward_host} (not found)</Trans>
-                            </SelectItem>
-                          )}
-                        </SelectContent>
-                      </Select>
+                      <ContainerSelect value={form.forward_host} onChange={pickContainer} targets={docker.targets} loaded={docker.loaded} />
                     </>
                   ) : (
                     <>
@@ -333,7 +285,7 @@ export function ProxyHostDialog({ host, dockerAvailable, onClose, onSaved }: Pro
               <ProxyLocations
                 value={form.locations}
                 onChange={(l) => set('locations', l)}
-                containers={containers.map((c) => c.name)}
+                docker={dockerAvailable ? docker : null}
               />
             </TabsContent>
 
