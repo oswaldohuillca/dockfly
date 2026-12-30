@@ -707,6 +707,15 @@ async fn rolling_deploy_has_no_downtime() {
     assert_eq!(d1.status, store::DEPLOY_LIVE, "first deployment: {}\n{log}", d1.error);
     assert!(log.contains("HTTP response on port 80/"), "the health path must be checked:\n{log}");
 
+    // A container a cut-short deploy left behind: the next successful deploy removes it.
+    let orphan = dockfly::docker::ContainerSpec {
+        name: "dockfly-app-web-rolling-orphan".into(),
+        image: "traefik/whoami".into(),
+        labels: std::collections::HashMap::from([("dockfly.app".to_string(), app.id.to_string())]),
+        ..Default::default()
+    };
+    e.dc.create_container(&orphan).await.unwrap();
+
     // During the second deploy there are always one or two containers running: never zero.
     let saw_zero = std::sync::atomic::AtomicBool::new(false);
     let done = std::sync::atomic::AtomicBool::new(false);
@@ -727,6 +736,8 @@ async fn rolling_deploy_has_no_downtime() {
     assert_eq!(d2.status, store::DEPLOY_LIVE, "second deployment: {}\n{log}", d2.error);
     assert!(!saw_zero.load(Ordering::SeqCst), "there was a moment with no container running");
     assert_eq!(e.running(app.id).await, vec![apps::container_name(&app, d2.id)], "{log}");
+    let left = e.dc.containers_with_label(&format!("dockfly.app={}", app.id)).await.unwrap();
+    assert_eq!(left.len(), 1, "only the live container must be left: {left:?}\n{log}");
     let old = e.st.get_app_deployment(d1.id).await.unwrap().unwrap();
     let got = e.st.get_app(app.id).await.unwrap().unwrap();
     assert_eq!(old.status, store::DEPLOY_REPLACED);

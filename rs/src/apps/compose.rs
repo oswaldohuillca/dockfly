@@ -107,9 +107,11 @@ impl Manager {
         let _ = st.update_app_deployment(d).await;
         st.go_live(app.id, d.id).await?;
         if let Err(e) = self.apply().await {
-            say!(log, "⚠ Traefik could not be updated: {e:#}");
+            say!(log, "⚠ The proxy could not be updated: {e:#}");
         }
-        Ok(()) // Compose takes care of the rest
+        // Compose takes care of the containers; a rebuilt or pulled image leaves the old one untagged.
+        super::deploy::prune_dangling(&dc, log).await;
+        Ok(())
     }
 
     /// `compose down` for the app's project, with `--volumes` when its data goes too. The caller

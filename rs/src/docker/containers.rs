@@ -10,7 +10,7 @@ use bollard::models::{
 };
 use bollard::query_parameters::{
     CreateContainerOptions, CreateImageOptions, DownloadFromContainerOptions, InspectImageOptions, ListContainersOptions,
-    LogsOptions, RemoveContainerOptions, RemoveImageOptions, RemoveVolumeOptions, UploadToContainerOptions, WaitContainerOptions,
+    LogsOptions, PruneImagesOptionsBuilder, RemoveContainerOptions, RemoveImageOptions, RemoveVolumeOptions, UploadToContainerOptions, WaitContainerOptions,
 };
 use futures_util::{Stream, StreamExt, TryStreamExt};
 use hyper::body::Bytes;
@@ -163,6 +163,15 @@ impl Docker {
             Err(e) if e.is_not_found() => Ok(()),
             r => r.map(|_| ()),
         }
+    }
+
+    /// Deletes the untagged images no container uses: what a moved tag (`:latest` pulled again)
+    /// and the stages of a multi-stage build leave behind. Returns the bytes freed.
+    pub async fn prune_dangling_images(&self) -> Result<u64, Error> {
+        let filters = HashMap::from([("dangling", vec!["true"])]);
+        let options = PruneImagesOptionsBuilder::new().filters(&filters).build();
+        let res = self.long.prune_images(Some(options)).await?;
+        Ok(res.space_reclaimed.unwrap_or(0).max(0) as u64)
     }
 
     pub async fn start_container(&self, id: &str) -> Result<(), Error> {

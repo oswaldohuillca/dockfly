@@ -170,7 +170,7 @@ impl Manager {
             return Err(e);
         }
         if let Err(e) = self.apply().await {
-            say!(log, "⚠ Traefik could not be updated: {e:#}");
+            say!(log, "⚠ The proxy could not be updated: {e:#}");
         }
 
         // 6. Retire the previous version, giving the proxy a moment to reload (without it,
@@ -187,7 +187,7 @@ impl Manager {
             .await;
             say!(log, "▶ Previous version ({old}) retired");
         }
-        self.prune_images(&dc, &app).await;
+        self.clean_up(&dc, &app, &cid, log).await;
         Ok(())
     }
 
@@ -335,13 +335,27 @@ impl Manager {
         }
     }
 
-    /// Deletes the images built by old deployments, keeping those of the most recent ones so a
-    /// rollback is still possible.
-    async fn prune_images(&self, dc: &Docker, app: &store::App) {
-        if app.source != store::APP_SOURCE_GIT {
-            return;
+    /// After a deploy: removes the app's containers other than `live` (left by a deploy that was cut
+    /// short), the images built by old deployments (keeping the most recent ones, so a rollback is
+    /// still possible) and Docker's untagged images.
+    async fn clean_up(&self, dc: &Docker, app: &store::App, live: &str, log: &mut CappedWriter) {
+        let containers = async {
+            for id in dc.containers_with_label(&format!("{LABEL_APP}={}", app.id)).await.unwrap_or_default() {
+                if id != live {
+                    let _ = dc.remove_container(&id).await;
+                }
+            }
+        };
+        let _ = tokio::time::timeout(MINUTE, containers).await;
+        if app.source == store::APP_SOURCE_GIT {
+            let _ = tokio::time::timeout(MINUTE, self.prune_built_images(dc, app)).await;
         }
-        let prune = async {
+        prune_dangling(dc, log).await;
+    }
+
+    /// Deletes the images built by old deployments, keeping the most recent ones.
+    async fn prune_built_images(&self, dc: &Docker, app: &store::App) {
+        {
             let Ok(deps) = self.cfg.store.list_app_deployments(app.id, 100).await else { return };
             let mut kept = 0;
             for d in deps.iter().filter(|d| d.image.starts_with("dockfly/")) {
@@ -351,8 +365,16 @@ impl Manager {
                 }
                 let _ = dc.remove_image(&d.image).await;
             }
-        };
-        let _ = tokio::time::timeout(MINUTE, prune).await;
+        }
+    }
+}
+
+/// Deletes Docker's untagged, unused images, and says how much it freed.
+pub(super) async fn prune_dangling(dc: &Docker, log: &mut CappedWriter) {
+    if let Ok(Ok(freed)) = tokio::time::timeout(MINUTE, dc.prune_dangling_images()).await
+        && freed >= 1 << 20
+    {
+        say!(log, "▶ Unused images removed ({} MB freed)", freed >> 20);
     }
 }
 
