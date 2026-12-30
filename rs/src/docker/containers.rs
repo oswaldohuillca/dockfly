@@ -10,7 +10,7 @@ use bollard::models::{
 };
 use bollard::query_parameters::{
     CreateContainerOptions, CreateImageOptions, DownloadFromContainerOptions, InspectImageOptions, ListContainersOptions,
-    LogsOptions, PruneImagesOptionsBuilder, RemoveContainerOptions, RemoveImageOptions, RemoveVolumeOptions, UploadToContainerOptions, WaitContainerOptions,
+    LogsOptions, PruneBuildOptionsBuilder, PruneImagesOptionsBuilder, RemoveContainerOptions, RemoveImageOptions, RemoveVolumeOptions, UploadToContainerOptions, WaitContainerOptions,
 };
 use futures_util::{Stream, StreamExt, TryStreamExt};
 use hyper::body::Bytes;
@@ -171,6 +171,15 @@ impl Docker {
         let filters = HashMap::from([("dangling", vec!["true"])]);
         let options = PruneImagesOptionsBuilder::new().filters(&filters).build();
         let res = self.long.prune_images(Some(options)).await?;
+        Ok(res.space_reclaimed.unwrap_or(0).max(0) as u64)
+    }
+
+    /// Deletes the build cache entries matching `until` (a duration such as `168h`: unused for
+    /// that long). Returns the bytes freed.
+    pub async fn prune_build_cache(&self, until: &str) -> Result<u64, Error> {
+        let filters = HashMap::from([("until", vec![until])]);
+        let options = PruneBuildOptionsBuilder::new().filters(&filters).build();
+        let res = self.long.prune_build(Some(options)).await?;
         Ok(res.space_reclaimed.unwrap_or(0).max(0) as u64)
     }
 
