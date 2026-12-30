@@ -2813,8 +2813,8 @@ msgid "production"
 msgstr "production"
 
 #: src/components/access-select.tsx:36
-msgid "Protect it with a username and password, or restrict it to certain IPs. Lists are created in <0>Settings</0>."
-msgstr "Protect it with a username and password, or restrict it to certain IPs. Lists are created in <0>Settings</0>."
+msgid "Protect it with a username and password, or restrict it to certain IPs. Lists are created in <0>Settings → Access lists</0>."
+msgstr "Protect it with a username and password, or restrict it to certain IPs. Lists are created in <0>Settings → Access lists</0>."
 
 #: src/components/access-lists.tsx:39
 msgid "Protect proxy hosts, sites and apps with a username and password, or allow only certain IPs. If a list has both, both are required."

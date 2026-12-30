@@ -35,8 +35,8 @@ export function AccessSelect({ value, onChange }: { value: number | null; onChan
       <p className="text-xs text-muted-foreground">
         <Trans>
           Protect it with a username and password, or restrict it to certain IPs. Lists are created in{' '}
-          <Link to="/settings" className="underline">
-            Settings
+          <Link to="/settings" hash="access-lists" className="underline">
+            Settings → Access lists
           </Link>
           .
         </Trans>

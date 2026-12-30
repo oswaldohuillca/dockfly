@@ -30,7 +30,7 @@ export function AccessLists() {
   }
 
   return (
-    <Card>
+    <Card id="access-lists" className="scroll-mt-6">
       <CardHeader>
         <CardTitle className="text-lg">
           <Trans>Access lists</Trans>
