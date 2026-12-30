@@ -13,14 +13,19 @@ RUN npm run build
 # --- 2. Backend (static musl binary with the panel embedded) ---
 FROM rust:1-alpine AS api
 RUN apk add --no-cache musl-dev cmake build-base
-WORKDIR /src
-COPY --from=web /src/web/dist ./web/dist
-COPY rs ./rs
 WORKDIR /src/rs
+# Dependencies first, with an empty crate: this layer stays cached until Cargo.toml or
+# Cargo.lock change, so a code change only rebuilds Dockfly itself.
+COPY rs/Cargo.toml rs/Cargo.lock ./
+COPY rs/vendor ./vendor
+RUN mkdir src && echo 'fn main() {}' > src/main.rs && touch src/lib.rs \
+    && cargo build --release --locked && rm -rf src
+COPY --from=web /src/web/dist /src/web/dist
+COPY rs ./
 # Compiled in (`dockfly::VERSION`): the panel compares it with the latest release.
 ARG VERSION=dev
 ENV DOCKFLY_VERSION=$VERSION
-RUN cargo build --release --locked
+RUN touch src/main.rs src/lib.rs && cargo build --release --locked
 
 # --- 3. Final image ---
 FROM scratch

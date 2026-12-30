@@ -63,6 +63,8 @@ jobs:
 
   image:
     name: Docker image
+    # Only on pull requests: when publishing, release.yml builds it anyway.
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     needs: [web, rust]
     steps:
@@ -74,5 +76,5 @@ jobs:
         with:
           context: .
           platforms: linux/amd64
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=linux/amd64
+          cache-to: type=gha,mode=max,scope=linux/amd64
