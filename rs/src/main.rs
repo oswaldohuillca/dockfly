@@ -16,6 +16,21 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::task::AbortHandle;
 use tokio_util::sync::CancellationToken;
 
+const USAGE: &str = "usage: dockfly [command]
+
+Without a command, starts the panel.
+
+  agent        connect this server to a panel
+  backup       write a backup of the data directory
+  restore      restore a backup on the next start
+  deploy       publish a directory as a new deployment of a site
+  reset-2fa    turn off a user's two-factor authentication
+  healthcheck  exit 0 when the panel answers
+  egress       the build proxy (run by Dockfly itself)
+  self-update  the update helper (run by Dockfly itself)
+  version      print the version
+  help         print this text";
+
 /// The first cleanup waits for the startup work; then once a day.
 const CLEANUP_DELAY: Duration = Duration::from_secs(5 * 60);
 const CLEANUP_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -43,7 +58,20 @@ async fn main() {
             std::process::exit(dockfly::cli::deploy(rest.to_vec(), &mut std::io::stdout(), &mut std::io::stderr()).await)
         }
         Some("self-update") => std::process::exit(dockfly::commands::self_update(rest).await),
-        _ => {}
+        Some("version" | "--version" | "-V") => {
+            println!("dockfly {}", dockfly::VERSION);
+            std::process::exit(0);
+        }
+        Some("help" | "--help" | "-h") => {
+            println!("{USAGE}");
+            std::process::exit(0);
+        }
+        // Handled below, once the logger is up; no argument starts the panel.
+        Some("agent" | "egress") | None => {}
+        Some(other) => {
+            eprintln!("unknown command {other:?}\n{USAGE}");
+            std::process::exit(2);
+        }
     }
     tracing_subscriber::fmt().with_max_level(dockfly::commands::log_level()).init();
     if args.first().map(String::as_str) == Some("agent") {

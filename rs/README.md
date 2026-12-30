@@ -38,6 +38,7 @@ Phases 1 to 6 of the Rust port. The binary reads the same data directory as the 
 | `dockfly self-update <container> <image>` | The helper that the panel's update runs (backup, pull, recreate, health check, rollback). Not for hand use |
 | `dockfly backup`, `dockfly restore` | See below |
 | `dockfly egress` | The build egress proxy's container command |
+| `dockfly version` (`--version`, `-V`), `dockfly help` (`--help`, `-h`) | Print the version or the usage. Any other unknown command exits 2 |
 
 The panel also frees disk on its own Docker, 5 minutes after it starts and then daily: build cache
 unused for 7 days and dangling images.

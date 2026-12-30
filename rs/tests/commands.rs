@@ -23,6 +23,25 @@ async fn panel(status: StatusCode) -> String {
     addr
 }
 
+#[test]
+fn version_help_and_unknown_commands_exit_without_starting_the_panel() {
+    let run = |arg: &str| std::process::Command::new(env!("CARGO_BIN_EXE_dockfly")).arg(arg).output().unwrap();
+    for arg in ["version", "--version", "-V"] {
+        let out = run(arg);
+        assert_eq!(out.status.code(), Some(0), "{arg}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), format!("dockfly {}\n", dockfly::VERSION));
+    }
+    for arg in ["help", "--help", "-h"] {
+        let out = run(arg);
+        assert_eq!(out.status.code(), Some(0), "{arg}");
+        assert!(String::from_utf8_lossy(&out.stdout).starts_with("usage: dockfly"), "{arg}");
+    }
+    let out = run("serve");
+    assert_eq!(out.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("unknown command \"serve\"") && err.contains("usage: dockfly"), "{err}");
+}
+
 #[tokio::test]
 async fn healthcheck_ok_and_failing() {
     assert_eq!(commands::healthcheck(&panel(StatusCode::OK).await).await, 0);
