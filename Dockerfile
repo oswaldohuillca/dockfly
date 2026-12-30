@@ -14,6 +14,11 @@ RUN npm run build
 FROM rust:1-alpine AS api
 RUN apk add --no-cache musl-dev cmake build-base
 WORKDIR /src/rs
+# Link-time optimization: full by default (smallest binary, slowest link); release.yml passes
+# LTO=thin CODEGEN_UNITS=16 for edge images, which link several times faster.
+ARG LTO=true
+ARG CODEGEN_UNITS=1
+ENV CARGO_PROFILE_RELEASE_LTO=$LTO CARGO_PROFILE_RELEASE_CODEGEN_UNITS=$CODEGEN_UNITS
 # Dependencies first, with an empty crate: this layer stays cached until Cargo.toml or
 # Cargo.lock change, so a code change only rebuilds Dockfly itself.
 COPY rs/Cargo.toml rs/Cargo.lock ./

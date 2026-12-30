@@ -53,10 +53,14 @@ jobs:
           context: .
           platforms: ${{ matrix.platform }}
           labels: ${{ steps.meta.outputs.labels }}
-          build-args: VERSION=${{ steps.meta.outputs.version }}
+          # Versions get full LTO (smallest binary); edge links faster with thin LTO.
+          build-args: |
+            VERSION=${{ steps.meta.outputs.version }}
+            LTO=${{ startsWith(github.ref, 'refs/tags/v') && 'true' || 'thin' }}
+            CODEGEN_UNITS=${{ startsWith(github.ref, 'refs/tags/v') && '1' || '16' }}
           outputs: type=image,name=ghcr.io/${{ github.repository_owner }}/dockfly,push-by-digest=true,name-canonical=true,push=true
-          cache-from: type=gha,scope=${{ matrix.platform }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.platform }}
+          cache-from: type=gha,scope=${{ matrix.platform }}-${{ startsWith(github.ref, 'refs/tags/v') && 'release' || 'edge' }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.platform }}-${{ startsWith(github.ref, 'refs/tags/v') && 'release' || 'edge' }}
       - run: mkdir -p digests && touch "digests/${DIGEST#sha256:}"
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
