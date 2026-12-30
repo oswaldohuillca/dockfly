@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail};
 use include_dir::{Dir, include_dir};
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, Statement, TransactionTrait};
 
-static FILES: Dir = include_dir!("$CARGO_MANIFEST_DIR/../internal/store/migrations");
+static FILES: Dir = include_dir!("$CARGO_MANIFEST_DIR/migrations");
 
 const LOCK_NAME: &str = "schema_migrations";
 
@@ -16,7 +16,7 @@ pub struct Migration {
     pub sql: String,
 }
 
-/// The `*.up.sql` files of `internal/store/migrations`, sorted by name.
+/// The `*.up.sql` files of `rs/migrations`, sorted by name.
 pub fn embedded() -> Vec<Migration> {
     let mut ms: Vec<Migration> = FILES
         .files()

@@ -1,8 +1,9 @@
 # Dockfly
 
-A panel to publish applications behind **Traefik** with automatic SSL, in the style of
-Nginx Proxy Manager. Everything ships in **a single image** (`scratch`, ~54 MB compressed) with
-two binaries: `dockfly` (Go API + embedded React frontend) and `traefik`.
+A panel to publish applications with automatic SSL, in the style of Nginx Proxy Manager.
+Everything ships in **a single image** (`scratch`, ~30 MB) with one static binary: `dockfly`
+(Rust API, the built-in [Pingora](https://github.com/cloudflare/pingora) reverse proxy and the
+embedded React frontend).
 
 ## Installation
 
@@ -17,8 +18,8 @@ services:
 
     ports:
       # Format <host-port>:<container-port>
-      - '80:80'   # Public HTTP (Traefik)
-      - '443:443' # Public HTTPS (Traefik)
+      - '80:80'   # Public HTTP
+      - '443:443' # Public HTTPS
       - '127.0.0.1:81:81' # Dockfly panel (local only; publish it over HTTPS, see below)
       # Add the ports of any TCP/UDP streams you want to expose
       # - '5432:5432' # PostgreSQL
@@ -74,7 +75,7 @@ docker compose pull && docker compose up -d
 
 | Port | Use |
 |---|---|
-| 80 / 443 | Application traffic (Traefik) |
+| 80 / 443 | Application traffic |
 | 81 | Dockfly panel |
 
 Images live at `ghcr.io/oswaldohuillca/dockfly` for **amd64 and arm64**: `:latest` is the most
@@ -134,7 +135,7 @@ recent are kept per site.
   cookies) with no CORS. The target receives the original `Host` and skips the site's
   compression; branch previews don't carry these locations.
 
-The files are served by an internal Dockfly server (`127.0.0.1:8099`) that Traefik forwards each
+The files are served by an internal Dockfly server (`127.0.0.1:8099`) that the proxy forwards each
 site's domains to; no extra container needed.
 
 ### Deploying from GitHub and GitLab
@@ -292,8 +293,8 @@ docker exec dockfly dockfly reset-2fa you@email.com
 
 Every proxy host, site and app shows its **requests** (by status: 2xx/3xx, 4xx, 5xx) and its
 **latency** (p50 and p95) over the last hour, day or week; the proxy host list includes a
-sparkline for the last 24 hours. The data comes from Traefik's metrics (which only listen on
-`127.0.0.1` inside the container), is collected every minute and kept for 7 days.
+sparkline for the last 24 hours. The proxy counts it in memory; it is saved every minute and kept for
+7 days.
 
 ### Multiple servers
 
@@ -307,7 +308,7 @@ docker run -d --name dockfly-agent --restart unless-stopped \
 ```
 
 The **agent** connects to the panel (no ports to open on the server, it works behind NAT) and
-runs its own Traefik. When you create an app you choose which server it runs on: the panel
+runs its own proxy. When you create an app you choose which server it runs on: the panel
 deploys it there through the agent's tunnel (Dockerfile builds, zero-downtime deployments, logs,
 database backups…) and sends it its routes. Its domains must point at that server's IP, which
 requests its own certificates. **If the panel goes down, apps on those servers keep serving**;
@@ -375,46 +376,45 @@ to it.
 
 | Variable | Default | Description |
 |---|---|---|
-| `DOCKFLY_DATA_DIR` | `/data` | Database, session key, Traefik config and certificates |
-| `DOCKFLY_DATABASE_URL` | — | The panel's database. Without it, SQLite in the data directory. See [The panel's database](#the-panels-database) |
+| `DOCKFLY_DATA_DIR` | `/data` | Database, keys and certificates |
+| `DOCKFLY_DATABASE_URL` | — | Path of the SQLite database (only SQLite is supported) |
 | `DOCKFLY_LISTEN` | `:81` | Panel address |
 | `DOCKFLY_ACME_EMAIL` | — | Email for Let's Encrypt (optional) |
 | `DOCKFLY_ACME_STAGING` | `false` | Use Let's Encrypt's staging environment |
 | `DOCKFLY_NETWORK` | `dockfly` | Docker network shared with the apps |
 | `DOCKFLY_DOCKER_SOCKET` | `/var/run/docker.sock` | Docker socket, or `tcp://host:port` behind a socket proxy |
 | `DOCKFLY_COMPOSE_PROXY` | `1` | `0` disables the least-privilege proxy for Compose apps (not recommended) |
-| `DOCKFLY_TRAEFIK` | `on` | `off` to not launch Traefik (development) |
-| `DOCKFLY_TRUSTED_PROXIES` | — | CIDR ranges (comma separated) of the proxies sitting in front of the panel and Traefik (Cloudflare's, for instance). `X-Forwarded-For` is only accepted from them, so rate limiting and access lists see the real IP. Empty = directly exposed |
+| `DOCKFLY_PROXY` | `on` | `off` for development: no listeners on 80/443, no ACME |
+| `DOCKFLY_HTTP_ADDR` / `DOCKFLY_HTTPS_ADDR` | `:80` / `:443` | Proxy addresses |
+| `DOCKFLY_TRUSTED_PROXIES` | — | CIDR ranges (comma separated) of the proxies sitting in front of the panel and the proxy (Cloudflare's, for instance). `X-Forwarded-For` is only accepted from them, so rate limiting and access lists see the real IP. Empty = directly exposed |
 | `DOCKFLY_BUILD_TIMEOUT_MIN` | `15` | Maximum time for a build |
 | `DOCKFLY_BUILD_MEMORY_MB` / `DOCKFLY_BUILD_CPUS` | `2048` / `2` | Resources for each build |
 | `DOCKFLY_BUILD_CONCURRENCY` | `1` | Concurrent builds |
 | `DOCKFLY_BUILD_EGRESS` | `filtered` | `filtered`: builds reach the internet only through an HTTP(S) proxy (the `dockfly-egress` container) that blocks the local network, the host and cloud metadata; connections that aren't HTTP(S) through the proxy (`git+ssh`, for instance) fail. `open`: unrestricted egress, as before |
 | `DOCKFLY_MAX_UPLOAD_MB` | `512` | Maximum size of a static site upload |
 | `DOCKFLY_STATIC_ADDR` | `127.0.0.1:8099` | Internal address of the static site server |
-| `DOCKFLY_LOG_LEVEL` / `DOCKFLY_TRAEFIK_LOG_LEVEL` | `info` / `warn` | Log level |
+| `DOCKFLY_LOG_LEVEL` | `info` | Log level |
 
 ## Architecture
 
 ```
-cmd/dockfly        entry point: API, Traefik supervisor, healthcheck
-internal/api       REST API (chi) + serves the frontend
-internal/store     models and queries with Bun over SQLite, PostgreSQL or MySQL (pure Go, no CGO)
-  └─ migrations/   versioned SQL migrations, embedded in the binary
-internal/pages     static sites: safe uploads (zip/folder), deployments and server
-internal/apps      apps: zero-downtime deployments, health, volumes and lifecycle
-internal/builder   build queue and execution in ephemeral containers
-internal/gitprovider  GitHub/GitLab APIs: repos, code, webhooks, GitHub App and OAuth
-internal/gitauth   fresh credentials per connection (installation tokens, OAuth refresh)
-internal/secrets   AES-GCM encryption of tokens and environment variables
-internal/traefik   generates traefik.yml (static) and dockfly.yml (dynamic); supervises the process
-internal/docker    minimal Docker socket client (no SDK)
-web/               React 19 + TypeScript + Tailwind 4 + shadcn/ui frontend, embedded with go:embed
+rs/                the Rust backend (one crate, binary `dockfly`); see rs/README.md
+  ├─ src/api/      REST API (axum) + serves the frontend
+  ├─ src/proxy/    reverse proxy (Pingora): routes, TLS, ACME certificates, TCP/UDP streams
+  ├─ src/store/    models and queries (SeaORM over SQLite)
+  ├─ migrations/   versioned SQL migrations, embedded in the binary
+  ├─ src/pages/    static sites: safe uploads (zip/folder), deployments and server
+  ├─ src/apps/     apps: zero-downtime deployments, health, volumes, Compose
+  ├─ src/builder.rs  build queue and execution in ephemeral containers
+  ├─ src/gitprovider/  GitHub/GitLab APIs: repos, code, webhooks, GitHub App and OAuth
+  ├─ src/agent/ + src/tunnel/  remote servers: the agent and its tunnel to the panel
+  └─ vendor/       patched pingora-proxy (WebSocket upgrades)
+web/               React 19 + TypeScript + Tailwind 4 + shadcn/ui frontend, embedded in the binary
   └─ src/routes/   file-based TanStack Router routes (one folder = one URL segment)
 ```
 
-The database is the single source of truth: on every change (and at startup)
-`/data/traefik/dynamic/dockfly.yml` is regenerated atomically and Traefik hot-reloads it
-(~200 ms) without restarting.
+The database is the single source of truth: on every change (and at startup) the proxy's routing
+table is rebuilt and swapped in place, with no restart.
 
 > ⚠️ Mounting the Docker socket grants full control of the host. Protect port 81 (firewall or
 > VPN, or publish the panel behind a proxy host with SSL).
@@ -422,26 +422,8 @@ The database is the single source of truth: on every change (and at startup)
 ## The panel's database
 
 Dockfly stores its state in **SQLite** (`dockfly.db`, in the data directory) with no
-configuration. To use a separate server, set `DOCKFLY_DATABASE_URL` before the first start:
-
-```yaml
-environment:
-  # PostgreSQL (add ?sslmode=disable if the server doesn't use TLS)
-  DOCKFLY_DATABASE_URL: postgres://dockfly:secret@db.example.com:5432/dockfly
-  # MySQL 8 or MariaDB 10.11+ (add ?tls=true to encrypt the connection)
-  # DOCKFLY_DATABASE_URL: mysql://dockfly:secret@db.example.com:3306/dockfly
-```
-
-The database must exist and be empty; Dockfly creates the tables at startup. Keep in mind:
-
-- **Backups**: the panel's backup only carries the files (keys, sites, certificates). The
-  database is backed up with `pg_dump` or `mysqldump`, and restoring from the panel is not
-  available. Always keep the data directory together with the database: without `encryption.key`
-  the stored secrets cannot be read.
-- **Switching engines** does not migrate the data: an installation already on SQLite starts empty
-  if you point it at `DOCKFLY_DATABASE_URL`.
-- Don't use an app deployed by Dockfly itself as the panel's database: the panel needs it to
-  start.
+configuration. Always keep the whole data directory together: without `encryption.key` the stored
+secrets cannot be read.
 
 ## Publishing a release
 
@@ -455,7 +437,7 @@ git tag v0.1.0 && git push origin v0.1.0
 ## Development
 
 ```bash
-make dev                  # backend on :8181 without Traefik
+make dev                  # backend on :8181 with the proxy off
 cd web && npm run dev     # frontend with hot reload (proxies /api → :8181)
 make test
 ```
@@ -476,13 +458,9 @@ cd web && npm run extract   # adds new strings to the catalogues (and drops unus
 
 API errors are translated in the panel too: each one carries a stable code
 (`{"error": "Wrong email or password", "code": "bad_credentials"}`) with the English message as a
-fallback. The codes are defined in Go with `newError` and exported to
-`web/src/lib/api-errors.gen.ts`:
-
-```bash
-go test ./internal/api -run TestAPIErrorsTS -update   # after adding or changing a code
-cd web && npm run extract                              # then translate the new ones in the .po
-```
+fallback. The codes are defined in the backend (`rs/src/api/`) and listed in
+`web/src/lib/api-errors.gen.ts`, which is kept by hand: add a new code there too, then run
+`cd web && npm run extract` and translate it in the `.po`.
 
 The build fails if a language is missing any translation. To add another language, list it in
 `web/lingui.config.ts` and `web/src/lib/i18n.ts`, run `npm run extract` and translate its `.po`.

@@ -6,11 +6,11 @@ web:
 	cd web && npm ci && npm run build
 
 build: web
-	CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.version=$(VERSION)" -o bin/dockfly ./cmd/dockfly
+	cd rs && DOCKFLY_VERSION=$(VERSION) cargo build --release --locked
 
-# Backend on :8181 without Traefik; serve the frontend with `cd web && npm run dev`.
+# Backend on :8181 with the proxy off; serve the frontend with `cd web && npm run dev`.
 dev:
-	DOCKFLY_DATA_DIR=./data DOCKFLY_LISTEN=:8181 DOCKFLY_TRAEFIK=off go run ./cmd/dockfly
+	cd rs && DOCKFLY_DATA_DIR=../data DOCKFLY_LISTEN=:8181 DOCKFLY_PROXY=off cargo run
 
 dev-web:
 	cd web && npm run dev
@@ -20,7 +20,7 @@ dev-all:
 	$(MAKE) -j2 dev dev-web
 
 test:
-	go test ./...
+	cd rs && cargo test
 
 image:
 	docker build --build-arg VERSION=$(VERSION) -t dockfly:$(VERSION) .

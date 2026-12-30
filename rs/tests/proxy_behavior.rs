@@ -1287,12 +1287,19 @@ async fn every_upstream_address_is_tried() {
     }
     proxy.handle.shutdown().await;
 
-    // Nothing listens on either: 502, as Traefik.
-    let proxy = start_proxy(dual_address(free_port()));
+    // Nothing listens on either: 502, as Traefik. The port stays bound (without listening, so
+    // connections are refused) to keep another test from taking it meanwhile.
+    let unused = tokio::net::TcpSocket::new_v4().unwrap();
+    unused.bind(([127, 0, 0, 1], 0).into()).unwrap();
+    let port = unused.local_addr().unwrap().port();
+    let unused2 = tokio::net::TcpSocket::new_v4().unwrap();
+    unused2.bind(([127, 0, 0, 2], port).into()).unwrap();
+    let proxy = start_proxy(dual_address(port));
     let http = proxy.http.clone();
     let r = blocking(move || send(&http, None, "GET", "dual.test", "/", &[])).await;
     assert_eq!(r.status, 502);
     proxy.handle.shutdown().await;
+    drop((unused, unused2));
 }
 
 #[tokio::test]

@@ -2,10 +2,10 @@ use dockfly::store::{Store, api_token, migrate, user};
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait, Statement};
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/go-v0.9.0/dockfly.db");
-const INIT_SQL: &str = include_str!("../../internal/store/migrations/20261020000001_init.up.sql");
+const INIT_SQL: &str = include_str!("../migrations/20261020000001_init.up.sql");
 
 fn up_files() -> usize {
-    std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../internal/store/migrations"))
+    std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/migrations"))
         .unwrap()
         .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".up.sql"))
         .count()

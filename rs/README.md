@@ -64,7 +64,7 @@ database opens, and the replaced data is kept in `<data>/before-restore-<date>`.
 
 ## Build and run
 
-The crate embeds `../web/dist` and `../internal/store/migrations`, so build the panel first.
+The crate embeds `../web/dist` and `migrations/`, so build the panel first.
 
     (cd web && npm ci && npm run build)
     cd rs && cargo build --release
@@ -75,8 +75,8 @@ The build needs `cmake` (zlib-ng, through Pingora) and a C toolchain. Without th
 
 Image (build from the repo root):
 
-    docker build -f rs/Dockerfile --build-arg VERSION=dev -t dockfly-rs .
-    docker run -v dockfly-data:/data -p 80:80 -p 443:443 -p 81:81 dockfly-rs
+    docker build --build-arg VERSION=dev -t dockfly .
+    docker run -v dockfly-data:/data -p 80:80 -p 443:443 -p 81:81 dockfly
 
 ## Environment
 

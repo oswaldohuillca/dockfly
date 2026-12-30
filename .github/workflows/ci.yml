@@ -30,36 +30,49 @@ jobs:
       # Generates the routes, type-checks and builds.
       - run: npm run build
 
-  go:
+  rust:
     name: Backend
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-node@v5
         with:
-          go-version-file: go.mod
-      - name: Formato
-        run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
-      - run: go vet ./...
-      # GitHub runners have Docker, so the builds are exercised too
-      # reales en contenedores (oven/bun).
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      # The crate embeds web/dist.
+      - name: Frontend
+        working-directory: web
+        run: npm ci && npm run build
+      - run: rustup toolchain install stable --profile minimal -c clippy && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rs
+      - name: Clippy
+        working-directory: rs
+        run: cargo clippy --all-targets -- -D warnings
       - name: Tests
-        run: go test -race ./...
+        working-directory: rs
+        run: cargo test
+      # GitHub runners have Docker. These tests share container names: one at a time.
+      - name: Tests against Docker
+        working-directory: rs
         env:
           DOCKFLY_DOCKER_TESTS: "1"
+        run: cargo test --lib --test serve --test apps --test apps_serving --test docker_api --test build_container --test db_backups --test compose -- --test-threads=1
 
   image:
     name: Docker image
     runs-on: ubuntu-latest
-    needs: [web, go]
+    needs: [web, rust]
     steps:
       - uses: actions/checkout@v5
       - uses: docker/setup-buildx-action@v3
-      # Checks that the image builds for both architectures (without
-      # publicarla: de eso se encarga release.yml).
+      # Checks that the image builds (amd64 only: arm64 under emulation is slow,
+      # release.yml builds both when publishing).
       - uses: docker/build-push-action@v6
         with:
           context: .
-          platforms: linux/amd64,linux/arm64
+          platforms: linux/amd64
           cache-from: type=gha
           cache-to: type=gha,mode=max
