@@ -444,6 +444,7 @@ mod tests {
 
     const MANIFEST_V1: &str = r#"{"version":1}"#;
 
+    #[allow(clippy::type_complexity)]
     #[test]
     fn stage_rejects_bad_archives() {
         let cases: [(&str, &[(&str, &str)], &str); 3] = [

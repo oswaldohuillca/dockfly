@@ -260,6 +260,7 @@ mod tests {
         assert!(table.find(false, "a.test", "/").is_some());
     }
 
+    #[allow(clippy::type_complexity)]
     #[test]
     fn hostile_fields_are_refused() {
         let cases: Vec<Box<dyn Fn(&mut Route)>> = vec![

@@ -77,6 +77,7 @@ struct State {
 #[derive(Default)]
 struct Shared {
     state: Mutex<State>,
+    #[allow(clippy::type_complexity)]
     on_connect: Mutex<Option<Arc<dyn Fn(i64) + Send + Sync>>>,
 }
 

@@ -188,6 +188,7 @@ async fn build(base: &str, git: &FakeGit, name: &str, build_command: &str) -> Va
 
 #[tokio::test]
 async fn startup_without_docker() {
+    dockfly::install_crypto_provider();
     let data = seeded().await;
     let git = fake_git::start().await;
     // Missing even with DOCKFLY_DOCKER_TESTS=1.
@@ -234,6 +235,7 @@ fn networks_created(fake: &FakeDocker) -> Vec<String> {
 
 #[tokio::test]
 async fn egress_off_or_missing() {
+    dockfly::install_crypto_provider();
     const WARNING: &str = "builds will have unrestricted network access";
     // DOCKFLY_BUILD_EGRESS=open, inside a container: no proxy and, as in Go, no warning. Filtered
     // but outside a container: no proxy, and the warning says why.

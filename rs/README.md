@@ -129,6 +129,9 @@ outside Docker. `dockfly egress` is the subcommand the egress container runs (it
     cd rs && cargo test && cargo clippy --all-targets -- -D warnings
 
 `tests/proxy_behavior.rs` replays the requests recorded against Traefik v3.7 running Go's config.
+Tests that use the machine's real Docker are skipped unless `DOCKFLY_DOCKER_TESTS=1`, and they
+share container and network names, so run them one at a time (`DOCKFLY_DOCKER_TESTS=1 cargo test
+-- --test-threads=1`, with `/var/run/docker.sock` mounted when inside the dev container).
 `tests/acme_pebble.rs` is ignored by default and needs a running Pebble
 (`PEBBLE_DIRECTORY=… cargo test --test acme_pebble -- --ignored`).
 

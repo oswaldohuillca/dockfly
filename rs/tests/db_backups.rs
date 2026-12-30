@@ -260,7 +260,7 @@ async fn backup_and_restore() {
         let want = exec(case.read).await.0;
         assert!(want.starts_with("hello from"), "written value: {want:?}");
 
-        let mut app = App { name: case.engine.into(), source: APP_SOURCE_IMAGE.into(), image: case.image.into(), ..Default::default() };
+        let mut app = App { name: format!("{}-{}", case.engine, case.image.replace([':', '/', '.'], "-")), source: APP_SOURCE_IMAGE.into(), image: case.image.into(), ..Default::default() };
         store.create_app(&mut app).await.unwrap();
         let mut d = AppDeployment { app_id: app.id, status: DEPLOY_QUEUED.into(), container: name.clone(), ..Default::default() };
         store.create_app_deployment(&mut d).await.unwrap();
@@ -300,7 +300,8 @@ async fn backup_and_restore() {
 
 #[tokio::test]
 async fn api_without_docker() {
-    let app = common::start().await;
+    // Never the machine's Docker, even with DOCKFLY_DOCKER_TESTS=1.
+    let app = common::start_configured(|c| c.docker_socket = "/nonexistent/docker.sock".into()).await;
     let c = login(&app).await;
     let mut a = App { name: "db".into(), source: APP_SOURCE_IMAGE.into(), image: "postgres:17".into(), ..Default::default() };
     app.state.store.create_app(&mut a).await.unwrap();
